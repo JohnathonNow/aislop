@@ -1,0 +1,193 @@
+use crate::model::{DrawingTool, MediaKind};
+use crate::ui::{CanvasMode, EditorApp};
+use eframe::egui;
+use std::path::PathBuf;
+
+pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
+    ui.heading("Media & Layers");
+    ui.add_space(4.0);
+
+    // Primary import button (native file picker on Linux/Windows)
+    if ui
+        .add_sized(
+            [ui.available_width(), 30.0],
+            egui::Button::new("Import Video / Audio / Image..."),
+        )
+        .clicked()
+    {
+        if let Some(files) = rfd::FileDialog::new()
+            .add_filter(
+                "Media Files",
+                &[
+                    "mp4", "mkv", "webm", "mov", "avi", "gif", "png", "jpg", "jpeg", "bmp", "webp",
+                    "wav", "mp3", "ogg", "flac", "m4a", "aac",
+                ],
+            )
+            .pick_files()
+        {
+            for path in files {
+                app.import_media_path(path);
+            }
+        }
+    }
+
+    // Direct path import fallback (handy on minimal Linux desktops without xdg-desktop-portal)
+    ui.horizontal(|ui| {
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut app.manual_import_path)
+                .hint_text("or paste file path...")
+                .desired_width(ui.available_width() - 52.0),
+        );
+        let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if ui.button("Load").clicked() || enter_pressed {
+            let trimmed = app.manual_import_path.trim().to_string();
+            if !trimmed.is_empty() {
+                app.import_media_path(PathBuf::from(trimmed));
+                app.manual_import_path.clear();
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.label(egui::RichText::new("Create Overlays").strong());
+    ui.add_space(4.0);
+
+    ui.columns(2, |cols| {
+        if cols[0]
+            .add_sized([cols[0].available_width(), 26.0], egui::Button::new("+ Text"))
+            .clicked()
+        {
+            app.add_text_layer();
+        }
+        if cols[1]
+            .add_sized(
+                [cols[1].available_width(), 26.0],
+                egui::Button::new("+ Drawing"),
+            )
+            .clicked()
+        {
+            app.add_drawing_overlay();
+        }
+    });
+
+    if ui
+        .add_sized(
+            [ui.available_width(), 24.0],
+            egui::Button::new("+ Sample Trackable Sticker"),
+        )
+        .on_hover_text("Adds a transparent badge image you can animate with Record Mouse Tracking")
+        .clicked()
+    {
+        app.add_sample_sticker();
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+
+    // Quick Drawing Palette when DrawOverlay mode is active
+    if app.canvas_mode == CanvasMode::DrawOverlay {
+        ui.label(
+            egui::RichText::new("Drawing Brush Palette")
+                .strong()
+                .color(egui::Color32::from_rgb(200, 145, 255)),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for &tool in DrawingTool::ALL {
+                let selected = app.drawing.tool == tool;
+                if ui.selectable_label(selected, tool.label()).clicked() {
+                    app.drawing.tool = tool;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Color:");
+            ui.color_edit_button_srgba_unmultiplied(&mut app.drawing.color);
+            for preset in [
+                [255, 65, 85, 255],
+                [65, 225, 165, 255],
+                [60, 175, 255, 255],
+                [255, 225, 60, 255],
+                [255, 255, 255, 255],
+            ] {
+                let c = egui::Color32::from_rgba_unmultiplied(
+                    preset[0], preset[1], preset[2], preset[3],
+                );
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                ui.painter().rect_filled(rect, 3.0, c);
+                if resp.clicked() {
+                    app.drawing.color = preset;
+                }
+            }
+        });
+        let mut thickness_px = app.drawing.width_rel * 1000.0;
+        if ui
+            .add(egui::Slider::new(&mut thickness_px, 2.0..=50.0).text("Width"))
+            .changed()
+        {
+            app.drawing.width_rel = thickness_px / 1000.0;
+        }
+        ui.separator();
+    }
+
+    ui.label(egui::RichText::new("Project Media Bin").strong());
+    ui.add_space(4.0);
+
+    let assets: Vec<_> = app.project.assets.clone();
+    if assets.is_empty() {
+        ui.label(
+            egui::RichText::new("No media imported yet.\nImport video, audio, or images above.")
+                .small()
+                .weak(),
+        );
+    } else {
+        egui::ScrollArea::vertical()
+            .id_salt("media_bin_scroll")
+            .show(ui, |ui| {
+                for asset in assets {
+                    let (badge, badge_color) = match asset.kind {
+                        MediaKind::Video => ("VID", egui::Color32::from_rgb(70, 145, 235)),
+                        MediaKind::Image => ("IMG", egui::Color32::from_rgb(55, 185, 165)),
+                        MediaKind::Audio => ("AUD", egui::Color32::from_rgb(80, 195, 105)),
+                        MediaKind::ProceduralDemo => {
+                            ("DEMO", egui::Color32::from_rgb(185, 130, 240))
+                        }
+                    };
+                    egui::Frame::group(ui.style())
+                        .fill(egui::Color32::from_rgb(30, 33, 42))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(badge)
+                                        .small()
+                                        .strong()
+                                        .color(badge_color),
+                                );
+                                ui.label(egui::RichText::new(&asset.name).strong());
+                            });
+                            ui.horizontal(|ui| {
+                                let info = if asset.width > 0 {
+                                    format!(
+                                        "{}x{}  {:.1}s",
+                                        asset.width, asset.height, asset.duration
+                                    )
+                                } else {
+                                    format!("{:.1}s audio", asset.duration)
+                                };
+                                ui.label(egui::RichText::new(info).small().weak());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("+ Timeline").clicked() {
+                                            app.add_asset_to_timeline(asset.id, app.playhead);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+    }
+}
