@@ -2,17 +2,25 @@ use crate::audio::{f32_to_pcm16, mix_audio_range};
 use crate::compositor::{render_frame, FontRegistry};
 use crate::media::MediaCache;
 use crate::model::{ExportFormat, ExportSettings, Project};
-use anyhow::{anyhow, Context, Result};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::Context;
+use anyhow::{anyhow, Result};
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::codecs::jpeg::JpegEncoder;
 use image::{Delay, Frame, RgbaImage};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, File};
-use std::io::{BufWriter, Cursor, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::BufWriter;
+use std::io::{Cursor, Seek, SeekFrom, Write};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use web_time::Instant;
 
 #[derive(Debug)]
 pub struct ExportProgress {
@@ -72,6 +80,7 @@ impl ExportProgress {
 }
 
 /// Runs a complete project export synchronously (typically called from a worker thread or CLI).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn export_project_sync(
     project: &Project,
     cache: &MediaCache,
@@ -163,6 +172,7 @@ pub fn export_project_sync(
     res
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn export_avi_mjpeg(
     project: &Project,
     cache: &MediaCache,
@@ -490,6 +500,7 @@ fn write_pcm_strf<W: Write>(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn export_animated_gif(
     project: &Project,
     cache: &MediaCache,
@@ -525,6 +536,7 @@ fn export_animated_gif(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn export_png_sequence(
     project: &Project,
     cache: &MediaCache,
@@ -571,6 +583,7 @@ fn export_png_sequence(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn export_via_ffmpeg(
     project: &Project,
     cache: &MediaCache,
@@ -730,12 +743,24 @@ fn export_via_ffmpeg(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_mixed_wav(
     project: &Project,
     cache: &MediaCache,
     duration: f64,
     wav_path: &Path,
 ) -> Result<()> {
+    let bytes = encode_mixed_wav_bytes(project, cache, duration)?;
+    fs::write(wav_path, bytes)?;
+    Ok(())
+}
+
+/// Encodes the mixed stereo 16-bit PCM soundtrack into an in-memory WAV buffer.
+pub fn encode_mixed_wav_bytes(
+    project: &Project,
+    cache: &MediaCache,
+    duration: f64,
+) -> Result<Vec<u8>> {
     let sr = project.sample_rate.max(8000);
     let total_frames = (duration * sr as f64).ceil() as usize;
     let mixed = mix_audio_range(project, cache, 0.0, total_frames, sr);
@@ -747,10 +772,655 @@ pub fn write_mixed_wav(
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    let mut writer = hound::WavWriter::create(wav_path, spec)?;
-    for sample in pcm16 {
-        writer.write_sample(sample)?;
+    let mut wav_bytes = Vec::with_capacity(pcm16.len() * 2 + 64);
+    {
+        let mut writer = hound::WavWriter::new(Cursor::new(&mut wav_bytes), spec)?;
+        for sample in pcm16 {
+            writer.write_sample(sample)?;
+        }
+        writer.finalize()?;
     }
-    writer.finalize()?;
-    Ok(())
+    Ok(wav_bytes)
+}
+
+/// Completed in-memory export payload (ready for browser Blob download or saving to disk).
+#[derive(Debug, Clone)]
+pub struct ExportedBytes {
+    pub filename: String,
+    pub mime_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+enum IncrementalEncoder {
+    Avi {
+        cursor: Cursor<Vec<u8>>,
+        riff_size_pos: u64,
+        avih_pos: u64,
+        vstrh_pos: u64,
+        astrh_len_pos: Option<u64>,
+        movi_size_pos: u64,
+        movi_start: u64,
+        usec_per_frame: u32,
+        fps_num: u32,
+        fps_den: u32,
+        streams_count: u32,
+        include_audio: bool,
+        sample_rate: u32,
+        pcm16_audio: Vec<i16>,
+        audio_frame_cursor: usize,
+        written_video_frames: u32,
+        index_entries: Vec<([u8; 4], u32, u32, u32)>,
+        rgb_buf: Vec<u8>,
+        jpeg_buf: Vec<u8>,
+    },
+    Gif {
+        encoder: Option<GifEncoder<SharedVecWriter>>,
+        out: Arc<Mutex<Vec<u8>>>,
+        delay: Delay,
+    },
+    PngZip {
+        zip: StoreZipWriter,
+        include_audio: bool,
+    },
+}
+
+/// Frame-by-frame in-memory exporter that keeps single-threaded WebAssembly UIs responsive
+/// while updating `ExportProgress` and honoring cancellation.
+pub struct IncrementalExporter {
+    project: Project,
+    cache: Arc<MediaCache>,
+    fonts: Arc<FontRegistry>,
+    settings: ExportSettings,
+    progress: Arc<ExportProgress>,
+    out_w: u32,
+    out_h: u32,
+    fps: f64,
+    total_frames: u64,
+    next_frame: u64,
+    filename: String,
+    encoder: IncrementalEncoder,
+}
+
+impl IncrementalExporter {
+    pub fn start(
+        project: Project,
+        cache: Arc<MediaCache>,
+        fonts: Arc<FontRegistry>,
+        settings: ExportSettings,
+        progress: Arc<ExportProgress>,
+    ) -> Result<Self> {
+        let duration = project.total_duration().max(0.5);
+        let fps = settings.fps.clamp(1.0, 120.0);
+        let total_frames = ((duration * fps).ceil() as u64).max(1);
+        progress.total_frames.store(total_frames, Ordering::Relaxed);
+
+        let out_w = (settings.width.max(16) / 2) * 2;
+        let out_h = (settings.height.max(16) / 2) * 2;
+
+        let raw_name = settings
+            .output_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("exported_video");
+        let base_path = PathBuf::from(raw_name).with_extension(settings.format.web_extension());
+        let filename = base_path.to_string_lossy().to_string();
+
+        let encoder = match settings.format {
+            ExportFormat::AviMjpeg => {
+                let sample_rate = project.sample_rate.max(8000);
+                let include_audio = settings.include_audio;
+                let pcm16_audio = if include_audio {
+                    progress.set_status("Mixing multi-track audio...");
+                    let total_audio_frames =
+                        ((total_frames as f64 / fps) * sample_rate as f64).ceil() as usize;
+                    let mixed =
+                        mix_audio_range(&project, &cache, 0.0, total_audio_frames, sample_rate);
+                    f32_to_pcm16(&mixed)
+                } else {
+                    Vec::new()
+                };
+
+                let mut cursor = Cursor::new(Vec::with_capacity(256 * 1024));
+                let streams_count: u32 = if include_audio { 2 } else { 1 };
+                let usec_per_frame: u32 = (1_000_000.0 / fps).round() as u32;
+                let fps_num: u32 = (fps * 1000.0).round() as u32;
+                let fps_den: u32 = 1000;
+
+                cursor.write_all(b"RIFF")?;
+                let riff_size_pos = cursor.stream_position()?;
+                cursor.write_all(&0u32.to_le_bytes())?;
+                cursor.write_all(b"AVI ")?;
+
+                cursor.write_all(b"LIST")?;
+                let hdrl_size_pos = cursor.stream_position()?;
+                cursor.write_all(&0u32.to_le_bytes())?;
+                let hdrl_start = cursor.stream_position()?;
+                cursor.write_all(b"hdrl")?;
+
+                cursor.write_all(b"avih")?;
+                cursor.write_all(&56u32.to_le_bytes())?;
+                let avih_pos = cursor.stream_position()?;
+                write_avih(
+                    &mut cursor,
+                    usec_per_frame,
+                    total_frames as u32,
+                    streams_count,
+                    out_w,
+                    out_h,
+                )?;
+
+                cursor.write_all(b"LIST")?;
+                let vstrl_size_pos = cursor.stream_position()?;
+                cursor.write_all(&0u32.to_le_bytes())?;
+                let vstrl_start = cursor.stream_position()?;
+                cursor.write_all(b"strl")?;
+
+                cursor.write_all(b"strh")?;
+                cursor.write_all(&56u32.to_le_bytes())?;
+                let vstrh_pos = cursor.stream_position()?;
+                write_video_strh(
+                    &mut cursor,
+                    fps_den,
+                    fps_num,
+                    total_frames as u32,
+                    out_w,
+                    out_h,
+                )?;
+
+                cursor.write_all(b"strf")?;
+                cursor.write_all(&40u32.to_le_bytes())?;
+                write_mjpg_strf(&mut cursor, out_w, out_h)?;
+
+                let vstrl_end = cursor.stream_position()?;
+                patch_u32(&mut cursor, vstrl_size_pos, (vstrl_end - vstrl_start) as u32)?;
+
+                let mut astrh_len_pos = None;
+                if include_audio {
+                    cursor.write_all(b"LIST")?;
+                    let astrl_size_pos = cursor.stream_position()?;
+                    cursor.write_all(&0u32.to_le_bytes())?;
+                    let astrl_start = cursor.stream_position()?;
+                    cursor.write_all(b"strl")?;
+
+                    cursor.write_all(b"strh")?;
+                    cursor.write_all(&56u32.to_le_bytes())?;
+                    let pos = cursor.stream_position()?;
+                    astrh_len_pos = Some(pos + 32);
+                    let total_audio_samples = (pcm16_audio.len() / 2) as u32;
+                    write_audio_strh(&mut cursor, sample_rate, total_audio_samples)?;
+
+                    cursor.write_all(b"strf")?;
+                    cursor.write_all(&16u32.to_le_bytes())?;
+                    write_pcm_strf(&mut cursor, sample_rate, 2, 16)?;
+
+                    let astrl_end = cursor.stream_position()?;
+                    patch_u32(&mut cursor, astrl_size_pos, (astrl_end - astrl_start) as u32)?;
+                }
+
+                let hdrl_end = cursor.stream_position()?;
+                patch_u32(&mut cursor, hdrl_size_pos, (hdrl_end - hdrl_start) as u32)?;
+
+                cursor.write_all(b"LIST")?;
+                let movi_size_pos = cursor.stream_position()?;
+                cursor.write_all(&0u32.to_le_bytes())?;
+                let movi_start = cursor.stream_position()?;
+                cursor.write_all(b"movi")?;
+
+                IncrementalEncoder::Avi {
+                    cursor,
+                    riff_size_pos,
+                    avih_pos,
+                    vstrh_pos,
+                    astrh_len_pos,
+                    movi_size_pos,
+                    movi_start,
+                    usec_per_frame,
+                    fps_num,
+                    fps_den,
+                    streams_count,
+                    include_audio,
+                    sample_rate,
+                    pcm16_audio,
+                    audio_frame_cursor: 0,
+                    written_video_frames: 0,
+                    index_entries: Vec::with_capacity(total_frames as usize * 2),
+                    rgb_buf: vec![0u8; (out_w as usize) * (out_h as usize) * 3],
+                    jpeg_buf: Vec::with_capacity(64 * 1024),
+                }
+            }
+            ExportFormat::AnimatedGif => {
+                let out = Arc::new(Mutex::new(Vec::with_capacity(128 * 1024)));
+                let mut enc = GifEncoder::new_with_speed(SharedVecWriter(out.clone()), 10);
+                enc.set_repeat(Repeat::Infinite)?;
+                let delay_ms = (1000.0 / fps.clamp(1.0, 50.0)).round() as u32;
+                let delay = Delay::from_numer_denom_ms(delay_ms.max(20), 1);
+                IncrementalEncoder::Gif {
+                    encoder: Some(enc),
+                    out,
+                    delay,
+                }
+            }
+            ExportFormat::PngSequence => IncrementalEncoder::PngZip {
+                zip: StoreZipWriter::new(),
+                include_audio: settings.include_audio,
+            },
+            ExportFormat::Mp4H264 | ExportFormat::WebmVp9 | ExportFormat::MovH264 => {
+                let err = format!(
+                    "{} requires desktop FFmpeg and is not available in the browser. Choose AVI (MJPEG + PCM), Animated GIF, or PNG Sequence (.zip).",
+                    settings.format.label()
+                );
+                progress.set_error(err.clone());
+                progress.set_status("Export failed.");
+                progress.finished.store(true, Ordering::SeqCst);
+                return Err(anyhow!(err));
+            }
+        };
+
+        Ok(Self {
+            project,
+            cache,
+            fonts,
+            settings,
+            progress,
+            out_w,
+            out_h,
+            fps,
+            total_frames,
+            next_frame: 0,
+            filename,
+            encoder,
+        })
+    }
+
+    /// Encodes frames for up to `budget_ms` milliseconds (at least 1 frame per call).
+    /// Returns `Ok(None)` while still in progress, `Ok(Some(payload))` when finished (or empty payload if cancelled).
+    pub fn step_for_ms(&mut self, budget_ms: u64) -> Result<Option<ExportedBytes>> {
+        let slice_start = Instant::now();
+
+        loop {
+            if self.progress.is_cancelled() {
+                self.progress.set_status("Export cancelled.");
+                self.progress.finished.store(true, Ordering::SeqCst);
+                return Ok(Some(ExportedBytes {
+                    filename: self.filename.clone(),
+                    mime_type: self.settings.format.mime_type(),
+                    bytes: Vec::new(),
+                }));
+            }
+
+            if self.next_frame >= self.total_frames {
+                let res = self.finish();
+                match &res {
+                    Ok(payload) => {
+                        self.progress.set_status(format!(
+                            "Export complete: {} ({:.1} KB)",
+                            payload.filename,
+                            payload.bytes.len() as f64 / 1024.0
+                        ));
+                    }
+                    Err(e) => {
+                        self.progress.set_error(format!("{e:#}"));
+                        self.progress.set_status("Export failed.");
+                    }
+                }
+                self.progress.finished.store(true, Ordering::SeqCst);
+                return res.map(Some);
+            }
+
+            let f_idx = self.next_frame;
+            if let Err(e) = self.encode_single_frame(f_idx) {
+                self.progress.set_error(format!("{e:#}"));
+                self.progress.set_status("Export failed.");
+                self.progress.finished.store(true, Ordering::SeqCst);
+                return Err(e);
+            }
+            self.next_frame += 1;
+            self.progress
+                .current_frame
+                .store(self.next_frame, Ordering::Relaxed);
+
+            if slice_start.elapsed().as_millis() >= budget_ms as u128 {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn encode_single_frame(&mut self, f_idx: u64) -> Result<()> {
+        let t = f_idx as f64 / self.fps;
+        match &mut self.encoder {
+            IncrementalEncoder::Avi {
+                cursor,
+                movi_start,
+                include_audio,
+                sample_rate,
+                pcm16_audio,
+                audio_frame_cursor,
+                written_video_frames,
+                index_entries,
+                rgb_buf,
+                jpeg_buf,
+                ..
+            } => {
+                self.progress.set_status(format!(
+                    "Rendering frame {}/{} ({}x{})...",
+                    f_idx + 1,
+                    self.total_frames,
+                    self.out_w,
+                    self.out_h
+                ));
+                let rgba = render_frame(
+                    &self.project,
+                    &self.cache,
+                    &self.fonts,
+                    t,
+                    self.out_w,
+                    self.out_h,
+                );
+                for (i, px) in rgba.data.chunks_exact(4).enumerate() {
+                    rgb_buf[i * 3] = px[0];
+                    rgb_buf[i * 3 + 1] = px[1];
+                    rgb_buf[i * 3 + 2] = px[2];
+                }
+                jpeg_buf.clear();
+                {
+                    let mut enc = JpegEncoder::new_with_quality(
+                        Cursor::new(&mut *jpeg_buf),
+                        self.settings.quality.clamp(10, 100),
+                    );
+                    enc.encode(
+                        rgb_buf,
+                        self.out_w,
+                        self.out_h,
+                        image::ExtendedColorType::Rgb8,
+                    )?;
+                }
+
+                let chunk_offset = (cursor.stream_position()? - *movi_start) as u32;
+                let chunk_len = jpeg_buf.len() as u32;
+                cursor.write_all(b"00dc")?;
+                cursor.write_all(&chunk_len.to_le_bytes())?;
+                cursor.write_all(jpeg_buf)?;
+                if chunk_len & 1 == 1 {
+                    cursor.write_all(&[0u8])?;
+                }
+                index_entries.push((*b"00dc", 0x10, chunk_offset, chunk_len));
+                *written_video_frames += 1;
+
+                let total_audio_frames = pcm16_audio.len() / 2;
+                if *include_audio && *audio_frame_cursor < total_audio_frames {
+                    let target_audio_frame =
+                        ((((f_idx + 1) as f64 / self.fps) * *sample_rate as f64).round() as usize)
+                            .min(total_audio_frames);
+                    if target_audio_frame > *audio_frame_cursor {
+                        let slice = &pcm16_audio[*audio_frame_cursor * 2..target_audio_frame * 2];
+                        let byte_len = (slice.len() * 2) as u32;
+                        let a_off = (cursor.stream_position()? - *movi_start) as u32;
+                        cursor.write_all(b"01wb")?;
+                        cursor.write_all(&byte_len.to_le_bytes())?;
+                        for &sample in slice {
+                            cursor.write_all(&sample.to_le_bytes())?;
+                        }
+                        if byte_len & 1 == 1 {
+                            cursor.write_all(&[0u8])?;
+                        }
+                        index_entries.push((*b"01wb", 0x10, a_off, byte_len));
+                        *audio_frame_cursor = target_audio_frame;
+                    }
+                }
+            }
+            IncrementalEncoder::Gif { encoder, delay, .. } => {
+                self.progress.set_status(format!(
+                    "Encoding GIF frame {}/{}...",
+                    f_idx + 1,
+                    self.total_frames
+                ));
+                let rgba = render_frame(
+                    &self.project,
+                    &self.cache,
+                    &self.fonts,
+                    t,
+                    self.out_w,
+                    self.out_h,
+                );
+                let img = RgbaImage::from_raw(self.out_w, self.out_h, rgba.data)
+                    .ok_or_else(|| anyhow!("Invalid RGBA buffer size"))?;
+                let gif_frame = Frame::from_parts(img, 0, 0, *delay);
+                if let Some(enc) = encoder.as_mut() {
+                    enc.encode_frame(gif_frame)?;
+                }
+            }
+            IncrementalEncoder::PngZip { zip, .. } => {
+                self.progress.set_status(format!(
+                    "Encoding PNG frame {}/{} ({}x{})...",
+                    f_idx + 1,
+                    self.total_frames,
+                    self.out_w,
+                    self.out_h
+                ));
+                let rgba = render_frame(
+                    &self.project,
+                    &self.cache,
+                    &self.fonts,
+                    t,
+                    self.out_w,
+                    self.out_h,
+                );
+                let img = RgbaImage::from_raw(self.out_w, self.out_h, rgba.data)
+                    .ok_or_else(|| anyhow!("Invalid RGBA buffer size"))?;
+                let mut png_bytes = Vec::new();
+                img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
+                let name = format!("frame_{:06}.png", f_idx + 1);
+                zip.add_stored_file(&name, &png_bytes);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<ExportedBytes> {
+        let bytes = match &mut self.encoder {
+            IncrementalEncoder::Avi {
+                cursor,
+                riff_size_pos,
+                avih_pos,
+                vstrh_pos,
+                astrh_len_pos,
+                movi_size_pos,
+                movi_start,
+                usec_per_frame,
+                fps_num,
+                fps_den,
+                streams_count,
+                audio_frame_cursor,
+                written_video_frames,
+                index_entries,
+                ..
+            } => {
+                let movi_end = cursor.stream_position()?;
+                patch_u32(cursor, *movi_size_pos, (movi_end - *movi_start) as u32)?;
+
+                cursor.write_all(b"idx1")?;
+                let idx_bytes = (index_entries.len() * 16) as u32;
+                cursor.write_all(&idx_bytes.to_le_bytes())?;
+                for &(fourcc, flags, offset, size) in index_entries.iter() {
+                    cursor.write_all(&fourcc)?;
+                    cursor.write_all(&flags.to_le_bytes())?;
+                    cursor.write_all(&offset.to_le_bytes())?;
+                    cursor.write_all(&size.to_le_bytes())?;
+                }
+
+                let file_end = cursor.stream_position()?;
+                patch_u32(cursor, *riff_size_pos, (file_end - 8) as u32)?;
+
+                cursor.seek(SeekFrom::Start(*avih_pos))?;
+                write_avih(
+                    cursor,
+                    *usec_per_frame,
+                    *written_video_frames,
+                    *streams_count,
+                    self.out_w,
+                    self.out_h,
+                )?;
+                cursor.seek(SeekFrom::Start(*vstrh_pos))?;
+                write_video_strh(
+                    cursor,
+                    *fps_den,
+                    *fps_num,
+                    *written_video_frames,
+                    self.out_w,
+                    self.out_h,
+                )?;
+                if let Some(apos) = *astrh_len_pos {
+                    patch_u32(cursor, apos, *audio_frame_cursor as u32)?;
+                }
+                cursor.flush()?;
+                std::mem::take(cursor.get_mut())
+            }
+            IncrementalEncoder::Gif { encoder, out, .. } => {
+                // Dropping GifEncoder flushes the GIF trailer byte (0x3B)
+                drop(encoder.take());
+                let mut guard = out.lock().map_err(|_| anyhow!("GIF buffer lock poisoned"))?;
+                std::mem::take(&mut *guard)
+            }
+            IncrementalEncoder::PngZip { zip, include_audio } => {
+                if *include_audio {
+                    self.progress.set_status("Mixing WAV audio for archive...");
+                    let wav = encode_mixed_wav_bytes(
+                        &self.project,
+                        &self.cache,
+                        self.total_frames as f64 / self.fps,
+                    )?;
+                    zip.add_stored_file("audio.wav", &wav);
+                }
+                zip.finish()
+            }
+        };
+
+        Ok(ExportedBytes {
+            filename: self.filename.clone(),
+            mime_type: self.settings.format.mime_type(),
+            bytes,
+        })
+    }
+}
+
+struct SharedVecWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedVecWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("buffer lock poisoned"))?;
+        guard.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Minimal pure-Rust ZIP (STORE method) writer for bundling PNG sequences + WAV in the browser.
+struct ZipEntryMeta {
+    name: Vec<u8>,
+    crc32: u32,
+    size: u32,
+    local_header_offset: u32,
+}
+
+struct StoreZipWriter {
+    buf: Vec<u8>,
+    entries: Vec<ZipEntryMeta>,
+}
+
+impl StoreZipWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(64 * 1024),
+            entries: Vec::new(),
+        }
+    }
+
+    fn add_stored_file(&mut self, name: &str, data: &[u8]) {
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(data);
+        let size = data.len() as u32;
+        let offset = self.buf.len() as u32;
+
+        // Local file header
+        self.buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        self.buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // method = STORE
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        self.buf.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date
+        self.buf.extend_from_slice(&crc.to_le_bytes());
+        self.buf.extend_from_slice(&size.to_le_bytes());
+        self.buf.extend_from_slice(&size.to_le_bytes());
+        self.buf
+            .extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        self.buf.extend_from_slice(name_bytes);
+        self.buf.extend_from_slice(data);
+
+        self.entries.push(ZipEntryMeta {
+            name: name_bytes.to_vec(),
+            crc32: crc,
+            size,
+            local_header_offset: offset,
+        });
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        let cd_offset = self.buf.len() as u32;
+        for entry in &self.entries {
+            self.buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            self.buf.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            self.buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            self.buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+            self.buf.extend_from_slice(&0u16.to_le_bytes()); // method = STORE
+            self.buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            self.buf.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date
+            self.buf.extend_from_slice(&entry.crc32.to_le_bytes());
+            self.buf.extend_from_slice(&entry.size.to_le_bytes());
+            self.buf.extend_from_slice(&entry.size.to_le_bytes());
+            self.buf
+                .extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+            self.buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            self.buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            self.buf.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            self.buf.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            self.buf.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            self.buf
+                .extend_from_slice(&entry.local_header_offset.to_le_bytes());
+            self.buf.extend_from_slice(&entry.name);
+        }
+        let cd_size = self.buf.len() as u32 - cd_offset;
+        let count = self.entries.len() as u16;
+
+        // End of central directory record
+        self.buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+        self.buf.extend_from_slice(&count.to_le_bytes());
+        self.buf.extend_from_slice(&count.to_le_bytes());
+        self.buf.extend_from_slice(&cd_size.to_le_bytes());
+        self.buf.extend_from_slice(&cd_offset.to_le_bytes());
+        self.buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+        std::mem::take(&mut self.buf)
+    }
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }

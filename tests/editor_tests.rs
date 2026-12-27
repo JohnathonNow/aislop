@@ -1,7 +1,7 @@
 use rust_video_editor::audio::mix_audio_range;
 use rust_video_editor::compositor::{render_frame, FontRegistry};
-use rust_video_editor::export::{export_project_sync, ExportProgress};
-use rust_video_editor::media::{decode_mjpeg_avi, MediaCache};
+use rust_video_editor::export::{export_project_sync, ExportProgress, IncrementalExporter};
+use rust_video_editor::media::{decode_mjpeg_avi, decode_mjpeg_avi_bytes, MediaCache};
 use rust_video_editor::model::{
     Clip, ClipContent, DrawingProperties, DrawingStroke, DrawingTool, Easing, ExportFormat,
     ExportSettings, MotionKeyframe, Project, ResolutionPreset, TextProperties, Transform,
@@ -287,4 +287,127 @@ fn test_audio_mixer_and_export_avi_roundtrip_and_png_sequence() {
     assert_eq!(loaded.tracks.len(), project.tracks.len());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_incremental_in_memory_export_and_bytes_import() {
+    use std::sync::Arc;
+
+    let mut cache = MediaCache::new();
+    let (mut project, _) = build_demo_project(&mut cache);
+    for track in &mut project.tracks {
+        for clip in &mut track.clips {
+            clip.start_time = clip.start_time.min(0.1);
+            clip.duration = (0.5 - clip.start_time).max(0.3);
+        }
+    }
+    let cache = Arc::new(cache);
+    let fonts = Arc::new(FontRegistry::new());
+
+    // 1. Incremental in-memory AVI export + round-trip bytes decode & import_bytes
+    let avi_settings = ExportSettings {
+        preset: ResolutionPreset::Custom,
+        width: 320,
+        height: 180,
+        fps: 8.0,
+        format: ExportFormat::AviMjpeg,
+        quality: 80,
+        include_audio: true,
+        output_path: PathBuf::from("web_demo.avi"),
+    };
+    let avi_prog = ExportProgress::new(4, avi_settings.output_path.clone());
+    let mut avi_exp = IncrementalExporter::start(
+        project.clone(),
+        cache.clone(),
+        fonts.clone(),
+        avi_settings,
+        avi_prog.clone(),
+    )
+    .expect("Incremental AVI start failed");
+    let avi_payload = loop {
+        if let Some(done) = avi_exp.step_for_ms(5).expect("AVI step failed") {
+            break done;
+        }
+    };
+    assert_eq!(avi_payload.filename, "web_demo.avi");
+    assert_eq!(avi_payload.mime_type, "video/x-msvideo");
+    assert!(avi_prog.is_finished());
+
+    let (frames, fps, w, h, audio_opt) =
+        decode_mjpeg_avi_bytes(&avi_payload.bytes).expect("In-memory AVI decode failed");
+    assert_eq!((w, h), (320, 180));
+    assert_eq!(frames.len(), 4);
+    assert!((fps - 8.0).abs() < 0.2);
+    assert!(audio_opt.is_some());
+
+    let mut import_cache = MediaCache::new();
+    let imported = import_cache
+        .import_bytes(99, avi_payload.filename.clone(), avi_payload.bytes)
+        .expect("import_bytes AVI failed");
+    assert_eq!((imported.width, imported.height), (320, 180));
+    assert!(imported.has_audio);
+
+    // 2. Incremental in-memory Animated GIF export
+    let gif_settings = ExportSettings {
+        preset: ResolutionPreset::Custom,
+        width: 160,
+        height: 90,
+        fps: 6.0,
+        format: ExportFormat::AnimatedGif,
+        quality: 80,
+        include_audio: false,
+        output_path: PathBuf::from("clip.gif"),
+    };
+    let gif_prog = ExportProgress::new(3, gif_settings.output_path.clone());
+    let mut gif_exp = IncrementalExporter::start(
+        project.clone(),
+        cache.clone(),
+        fonts.clone(),
+        gif_settings,
+        gif_prog,
+    )
+    .expect("Incremental GIF start failed");
+    let gif_payload = loop {
+        if let Some(done) = gif_exp.step_for_ms(5).expect("GIF step failed") {
+            break done;
+        }
+    };
+    assert!(gif_payload.bytes.starts_with(b"GIF89a"));
+    assert_eq!(*gif_payload.bytes.last().unwrap(), 0x3B);
+
+    // 3. Incremental in-memory PNG Sequence + WAV ZIP export
+    let zip_settings = ExportSettings {
+        preset: ResolutionPreset::Custom,
+        width: 160,
+        height: 160,
+        fps: 4.0,
+        format: ExportFormat::PngSequence,
+        quality: 90,
+        include_audio: true,
+        output_path: PathBuf::from("frames.png"),
+    };
+    let zip_prog = ExportProgress::new(2, zip_settings.output_path.clone());
+    let mut zip_exp = IncrementalExporter::start(
+        project.clone(),
+        cache.clone(),
+        fonts.clone(),
+        zip_settings,
+        zip_prog,
+    )
+    .expect("Incremental PNG ZIP start failed");
+    let zip_payload = loop {
+        if let Some(done) = zip_exp.step_for_ms(5).expect("ZIP step failed") {
+            break done;
+        }
+    };
+    assert_eq!(zip_payload.filename, "frames.zip");
+    assert!(zip_payload.bytes.starts_with(b"PK\x03\x04"));
+    assert!(zip_payload
+        .bytes
+        .windows(b"frame_000001.png".len())
+        .any(|w| w == b"frame_000001.png"));
+    assert!(zip_payload
+        .bytes
+        .windows(b"audio.wav".len())
+        .any(|w| w == b"audio.wav"));
 }

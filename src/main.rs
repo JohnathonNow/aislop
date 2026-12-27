@@ -1,11 +1,27 @@
 use eframe::egui;
+use rust_video_editor::ui::EditorApp;
+
+#[cfg(not(target_arch = "wasm32"))]
 use rust_video_editor::compositor::FontRegistry;
+#[cfg(not(target_arch = "wasm32"))]
 use rust_video_editor::export::{export_project_sync, ExportProgress};
+#[cfg(not(target_arch = "wasm32"))]
 use rust_video_editor::media::MediaCache;
+#[cfg(not(target_arch = "wasm32"))]
 use rust_video_editor::model::{ExportFormat, ExportSettings, Project};
-use rust_video_editor::ui::{build_demo_project, EditorApp};
+#[cfg(not(target_arch = "wasm32"))]
+use rust_video_editor::ui::build_demo_project;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
+fn configure_visuals(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = egui::Color32::from_rgb(22, 24, 31);
+    visuals.window_fill = egui::Color32::from_rgb(26, 29, 38);
+    ctx.set_visuals(visuals);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
     env_logger::init();
 
@@ -39,16 +55,73 @@ fn main() -> eframe::Result<()> {
         "Rust Video Editor",
         native_options,
         Box::new(move |cc| {
-            let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = egui::Color32::from_rgb(22, 24, 31);
-            visuals.window_fill = egui::Color32::from_rgb(26, 29, 38);
-            cc.egui_ctx.set_visuals(visuals);
+            configure_visuals(&cc.egui_ctx);
             Ok(Box::new(EditorApp::new(load_demo)))
         }),
     )
 }
 
-fn run_headless_demo_export(out_path: PathBuf, width: u32, height: u32, fps: f64) -> anyhow::Result<()> {
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    use wasm_bindgen::JsCast;
+
+    eframe::WebLogger::init(log::LevelFilter::Info).ok();
+
+    let web_options = eframe::WebOptions::default();
+
+    wasm_bindgen_futures::spawn_local(async {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let Some(document) = window.document() else {
+            return;
+        };
+        let load_demo = !window
+            .location()
+            .search()
+            .map(|q| q.contains("blank"))
+            .unwrap_or(false);
+
+        let canvas = document
+            .get_element_by_id("the_canvas_id")
+            .expect("Failed to find #the_canvas_id")
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .expect("#the_canvas_id is not an HtmlCanvasElement");
+
+        let start_result = eframe::WebRunner::new()
+            .start(
+                canvas,
+                web_options,
+                Box::new(move |cc| {
+                    configure_visuals(&cc.egui_ctx);
+                    Ok(Box::new(EditorApp::new(load_demo)))
+                }),
+            )
+            .await;
+
+        if let Some(loading_el) = document.get_element_by_id("loading_text") {
+            match start_result {
+                Ok(_) => {
+                    loading_el.remove();
+                }
+                Err(e) => {
+                    loading_el.set_inner_html(&format!(
+                        "<p>Failed to start Rust Video Editor (WebGL2 required): {e:?}</p>"
+                    ));
+                    log::error!("Failed to start eframe: {e:?}");
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_headless_demo_export(
+    out_path: PathBuf,
+    width: u32,
+    height: u32,
+    fps: f64,
+) -> anyhow::Result<()> {
     let mut cache = MediaCache::new();
     let (project, _) = build_demo_project(&mut cache);
     let fonts = FontRegistry::new();
@@ -90,6 +163,7 @@ fn run_headless_demo_export(out_path: PathBuf, width: u32, height: u32, fps: f64
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(dead_code)]
 fn _assert_project_send() {
     fn assert_clone<T: Clone>() {}

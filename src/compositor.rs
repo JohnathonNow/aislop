@@ -5,6 +5,7 @@ use crate::model::{
 };
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 /// Holds loaded TrueType/OpenType fonts for cross-platform text rendering (Linux & Windows).
@@ -39,61 +40,64 @@ impl FontRegistry {
             }
         }
 
-        // 2. Probe common system fonts on Linux and Windows.
-        let candidates: &[(&str, &[&str])] = &[
-            (
-                "Sans Bold",
-                &[
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-                    "C:\\Windows\\Fonts\\arialbd.ttf",
-                    "C:\\Windows\\Fonts\\segoeuib.ttf",
-                ],
-            ),
-            (
-                "Sans Regular",
-                &[
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                    "/usr/share/fonts/TTF/DejaVuSans.ttf",
-                    "C:\\Windows\\Fonts\\arial.ttf",
-                    "C:\\Windows\\Fonts\\segoeui.ttf",
-                ],
-            ),
-            (
-                "Serif Bold",
-                &[
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
-                    "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf",
-                    "C:\\Windows\\Fonts\\timesbd.ttf",
-                    "C:\\Windows\\Fonts\\georgiab.ttf",
-                ],
-            ),
-            (
-                "Serif Regular",
-                &[
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
-                    "/usr/share/fonts/TTF/DejaVuSerif.ttf",
-                    "C:\\Windows\\Fonts\\times.ttf",
-                    "C:\\Windows\\Fonts\\georgia.ttf",
-                ],
-            ),
-            (
-                "Mono Bold",
-                &[
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
-                    "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
-                    "C:\\Windows\\Fonts\\consolab.ttf",
-                ],
-            ),
-        ];
+        // 2. Probe common system fonts on Linux and Windows (native only).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let candidates: &[(&str, &[&str])] = &[
+                (
+                    "Sans Bold",
+                    &[
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                        "C:\\Windows\\Fonts\\arialbd.ttf",
+                        "C:\\Windows\\Fonts\\segoeuib.ttf",
+                    ],
+                ),
+                (
+                    "Sans Regular",
+                    &[
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                        "C:\\Windows\\Fonts\\arial.ttf",
+                        "C:\\Windows\\Fonts\\segoeui.ttf",
+                    ],
+                ),
+                (
+                    "Serif Bold",
+                    &[
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+                        "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf",
+                        "C:\\Windows\\Fonts\\timesbd.ttf",
+                        "C:\\Windows\\Fonts\\georgiab.ttf",
+                    ],
+                ),
+                (
+                    "Serif Regular",
+                    &[
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+                        "/usr/share/fonts/TTF/DejaVuSerif.ttf",
+                        "C:\\Windows\\Fonts\\times.ttf",
+                        "C:\\Windows\\Fonts\\georgia.ttf",
+                    ],
+                ),
+                (
+                    "Mono Bold",
+                    &[
+                        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+                        "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+                        "C:\\Windows\\Fonts\\consolab.ttf",
+                    ],
+                ),
+            ];
 
-        for (label, paths) in candidates {
-            for p in *paths {
-                if Path::new(p).is_file() {
-                    if let Ok(bytes) = std::fs::read(p) {
-                        if let Ok(font) = FontArc::try_from_vec(bytes) {
-                            reg.insert(label, font);
-                            break;
+            for (label, paths) in candidates {
+                for p in *paths {
+                    if Path::new(p).is_file() {
+                        if let Ok(bytes) = std::fs::read(p) {
+                            if let Ok(font) = FontArc::try_from_vec(bytes) {
+                                reg.insert(label, font);
+                                break;
+                            }
                         }
                     }
                 }

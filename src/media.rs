@@ -1,12 +1,22 @@
 use crate::model::{AssetId, MediaAsset, MediaKind};
 use anyhow::{anyhow, Context, Result};
 use image::AnimationDecoder;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::BufReader;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -136,12 +146,14 @@ pub struct DecodedVideoFrames {
     pub frames: Vec<Arc<RgbaFrame>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct FrameLru {
     capacity: usize,
     map: HashMap<(AssetId, u64), Arc<RgbaFrame>>,
     order: VecDeque<(AssetId, u64)>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl FrameLru {
     fn new(capacity: usize) -> Self {
         Self {
@@ -174,6 +186,7 @@ pub struct MediaCache {
     pub images: HashMap<AssetId, Arc<RgbaFrame>>,
     pub audio: HashMap<AssetId, Arc<AudioBuffer>>,
     pub predecoded_videos: HashMap<AssetId, Arc<DecodedVideoFrames>>,
+    #[cfg(not(target_arch = "wasm32"))]
     ffmpeg_frame_cache: Mutex<FrameLru>,
     pub ffmpeg_path: Option<PathBuf>,
     pub ffprobe_path: Option<PathBuf>,
@@ -191,6 +204,7 @@ impl Clone for MediaCache {
             images: self.images.clone(),
             audio: self.audio.clone(),
             predecoded_videos: self.predecoded_videos.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
             ffmpeg_frame_cache: Mutex::new(FrameLru::new(120)),
             ffmpeg_path: self.ffmpeg_path.clone(),
             ffprobe_path: self.ffprobe_path.clone(),
@@ -204,6 +218,7 @@ impl MediaCache {
             images: HashMap::new(),
             audio: HashMap::new(),
             predecoded_videos: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             ffmpeg_frame_cache: Mutex::new(FrameLru::new(120)),
             ffmpeg_path: find_executable("ffmpeg"),
             ffprobe_path: find_executable("ffprobe"),
@@ -214,6 +229,155 @@ impl MediaCache {
         self.ffmpeg_path.is_some()
     }
 
+    /// Imports an in-memory media file (used by browser file pickers, drag-and-drop, and tests).
+    pub fn import_bytes(&mut self, id: AssetId, name: String, bytes: Vec<u8>) -> Result<MediaAsset> {
+        let ext = PathBuf::from(&name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "bmp" | "webp" | "tif" | "tiff" => {
+                self.load_image_bytes(id, name, &bytes)
+            }
+            "gif" => self.load_gif_bytes(id, name, &bytes),
+            "wav" | "mp3" | "ogg" | "flac" | "m4a" | "aac" => {
+                self.load_audio_bytes(id, name, bytes, &ext)
+            }
+            "avi" => self.load_mjpeg_avi_bytes(id, name, &bytes),
+            "mp4" | "mkv" | "webm" | "mov" | "m4v" | "flv" | "wmv" => Err(anyhow!(
+                "Browser/in-memory import does not support {ext} video without FFmpeg. Supported formats: PNG/JPEG/WebP/BMP, animated GIF, MJPEG AVI, and WAV/MP3/OGG/FLAC/AAC/M4A."
+            )),
+            _ => {
+                if let Ok(asset) = self.load_image_bytes(id, name.clone(), &bytes) {
+                    return Ok(asset);
+                }
+                if let Ok(asset) = self.load_mjpeg_avi_bytes(id, name.clone(), &bytes) {
+                    return Ok(asset);
+                }
+                self.load_audio_bytes(id, name, bytes, &ext)
+            }
+        }
+    }
+
+    fn load_image_bytes(&mut self, id: AssetId, name: String, bytes: &[u8]) -> Result<MediaAsset> {
+        let img = image::load_from_memory(bytes)
+            .with_context(|| format!("Failed to decode image '{name}'"))?
+            .to_rgba8();
+        let (width, height) = img.dimensions();
+        let frame = Arc::new(RgbaFrame::from_rgba_image(img));
+        self.images.insert(id, frame);
+        Ok(MediaAsset {
+            id,
+            path: PathBuf::from(&name),
+            name,
+            kind: MediaKind::Image,
+            duration: 5.0,
+            width,
+            height,
+            fps: 30.0,
+            has_audio: false,
+            procedural_tag: None,
+        })
+    }
+
+    fn load_gif_bytes(&mut self, id: AssetId, name: String, bytes: &[u8]) -> Result<MediaAsset> {
+        let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
+        let raw_frames = decoder.into_frames().collect_frames()?;
+        if raw_frames.len() <= 1 {
+            return self.load_image_bytes(id, name, bytes);
+        }
+        let mut frames = Vec::with_capacity(raw_frames.len());
+        let mut total_ms = 0.0_f64;
+        let (mut w, mut h) = (1, 1);
+        for rf in raw_frames {
+            let (num, den) = rf.delay().numer_denom_ms();
+            let ms = if den > 0 && num > 0 {
+                num as f64 / den as f64
+            } else {
+                100.0
+            };
+            total_ms += ms;
+            let rgba = rf.into_buffer();
+            w = rgba.width();
+            h = rgba.height();
+            frames.push(Arc::new(RgbaFrame::from_rgba_image(rgba)));
+        }
+        let duration = (total_ms / 1000.0).max(0.1);
+        let fps = (frames.len() as f64 / duration).clamp(1.0, 60.0);
+        self.predecoded_videos
+            .insert(id, Arc::new(DecodedVideoFrames { fps, frames }));
+        Ok(MediaAsset {
+            id,
+            path: PathBuf::from(&name),
+            name,
+            kind: MediaKind::Video,
+            duration,
+            width: w,
+            height: h,
+            fps,
+            has_audio: false,
+            procedural_tag: None,
+        })
+    }
+
+    fn load_audio_bytes(
+        &mut self,
+        id: AssetId,
+        name: String,
+        bytes: Vec<u8>,
+        ext: &str,
+    ) -> Result<MediaAsset> {
+        let buf = decode_audio_bytes(bytes, if ext.is_empty() { None } else { Some(ext) })?;
+        let duration = buf.duration();
+        self.audio.insert(id, Arc::new(buf));
+        Ok(MediaAsset {
+            id,
+            path: PathBuf::from(&name),
+            name,
+            kind: MediaKind::Audio,
+            duration,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            has_audio: true,
+            procedural_tag: None,
+        })
+    }
+
+    fn load_mjpeg_avi_bytes(
+        &mut self,
+        id: AssetId,
+        name: String,
+        bytes: &[u8],
+    ) -> Result<MediaAsset> {
+        let (frames, fps, w, h, audio_opt) = decode_mjpeg_avi_bytes(bytes)?;
+        if frames.is_empty() {
+            return Err(anyhow!("AVI contains no MJPEG frames"));
+        }
+        let duration = frames.len() as f64 / fps.max(1.0);
+        let has_audio = audio_opt.is_some();
+        if let Some(abuf) = audio_opt {
+            self.audio.insert(id, Arc::new(abuf));
+        }
+        self.predecoded_videos
+            .insert(id, Arc::new(DecodedVideoFrames { fps, frames }));
+        Ok(MediaAsset {
+            id,
+            path: PathBuf::from(&name),
+            name,
+            kind: MediaKind::Video,
+            duration,
+            width: w,
+            height: h,
+            fps,
+            has_audio,
+            procedural_tag: None,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn import_file(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
         let ext = path
             .extension()
@@ -272,18 +436,21 @@ impl MediaCache {
                 Ok(())
             }
             MediaKind::Image => {
+                #[cfg(not(target_arch = "wasm32"))]
                 if !self.images.contains_key(&asset.id) && asset.path.exists() {
                     let _ = self.load_image_asset(asset.id, &asset.path)?;
                 }
                 Ok(())
             }
             MediaKind::Audio => {
+                #[cfg(not(target_arch = "wasm32"))]
                 if !self.audio.contains_key(&asset.id) && asset.path.exists() {
                     let _ = self.load_audio_asset(asset.id, &asset.path)?;
                 }
                 Ok(())
             }
             MediaKind::Video => {
+                #[cfg(not(target_arch = "wasm32"))]
                 if asset.path.exists() {
                     let ext = asset
                         .path
@@ -306,6 +473,7 @@ impl MediaCache {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn load_image_asset(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
         let img = image::open(path)
             .with_context(|| format!("Failed to open image {}", path.display()))?
@@ -331,6 +499,7 @@ impl MediaCache {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn load_gif_asset(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
         let file = File::open(path)?;
         let decoder = image::codecs::gif::GifDecoder::new(BufReader::new(file))?;
@@ -376,6 +545,7 @@ impl MediaCache {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn load_audio_asset(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
         let buf = decode_audio_file(path)?;
         let duration = buf.duration();
@@ -398,6 +568,7 @@ impl MediaCache {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn load_mjpeg_avi_asset(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
         let (frames, fps, w, h, audio_opt) = decode_mjpeg_avi(path)?;
         if frames.is_empty() {
@@ -428,6 +599,7 @@ impl MediaCache {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn load_ffmpeg_video_asset(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
         let ffprobe = self.ffprobe_path.clone().ok_or_else(|| {
             anyhow!(
@@ -519,6 +691,7 @@ impl MediaCache {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn extract_audio_via_ffmpeg(&self, path: &Path) -> Result<AudioBuffer> {
         let ffmpeg = self
             .ffmpeg_path
@@ -632,25 +805,35 @@ impl MediaCache {
                         .min(pre.frames.len() - 1);
                     return Some(pre.frames[idx].clone());
                 }
-                // Decode on demand via ffmpeg with LRU cache
-                let fps = asset.fps.max(1.0);
-                let frame_idx = (source_time.max(0.0) * fps).floor() as u64;
-                if let Ok(cache) = self.ffmpeg_frame_cache.lock() {
-                    if let Some(hit) = cache.get(&(asset.id, frame_idx)) {
-                        return Some(hit);
+                // Decode on demand via ffmpeg with LRU cache (native only)
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let fps = asset.fps.max(1.0);
+                    let frame_idx = (source_time.max(0.0) * fps).floor() as u64;
+                    if let Ok(cache) = self.ffmpeg_frame_cache.lock() {
+                        if let Some(hit) = cache.get(&(asset.id, frame_idx)) {
+                            return Some(hit);
+                        }
                     }
+                    let decoded =
+                        self.decode_ffmpeg_frame(asset, frame_idx as f64 / fps, max_w, max_h)?;
+                    let arc = Arc::new(decoded);
+                    if let Ok(mut cache) = self.ffmpeg_frame_cache.lock() {
+                        cache.insert((asset.id, frame_idx), arc.clone());
+                    }
+                    Some(arc)
                 }
-                let decoded = self.decode_ffmpeg_frame(asset, frame_idx as f64 / fps, max_w, max_h)?;
-                let arc = Arc::new(decoded);
-                if let Ok(mut cache) = self.ffmpeg_frame_cache.lock() {
-                    cache.insert((asset.id, frame_idx), arc.clone());
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (max_w, max_h);
+                    None
                 }
-                Some(arc)
             }
             MediaKind::Audio => None,
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn decode_ffmpeg_frame(
         &self,
         asset: &MediaAsset,
@@ -691,6 +874,7 @@ impl MediaCache {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if src_w == 0 || src_h == 0 {
         return (max_w.max(2), max_h.max(2));
@@ -703,6 +887,7 @@ fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) 
     (w - (w % 2), h - (h % 2))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_fraction(s: &str) -> Option<f64> {
     if let Some((a, b)) = s.split_once('/') {
         let num = a.trim().parse::<f64>().ok()?;
@@ -715,23 +900,43 @@ fn parse_fraction(s: &str) -> Option<f64> {
 }
 
 pub fn find_executable(name: &str) -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
-    };
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(&exe_name);
-            if candidate.is_file() {
-                return Some(candidate);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = name;
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let exe_name = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        };
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(&exe_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
+        None
     }
-    None
+}
+
+/// Decodes in-memory WAV, MP3, OGG, FLAC, AAC, M4A via Hound / Symphonia (pure Rust).
+pub fn decode_audio_bytes(bytes: Vec<u8>, ext: Option<&str>) -> Result<AudioBuffer> {
+    if ext.map(|s| s.eq_ignore_ascii_case("wav")).unwrap_or(false) {
+        if let Ok(buf) = decode_wav_hound_reader(Cursor::new(bytes.as_slice())) {
+            return Ok(buf);
+        }
+    }
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+    decode_audio_from_source(mss, ext)
 }
 
 /// Decodes WAV, MP3, OGG, FLAC, AAC, M4A via Symphonia (pure Rust) into interleaved f32 AudioBuffer.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn decode_audio_file(path: &Path) -> Result<AudioBuffer> {
     // Fast path for PCM WAV via hound if symphonia fails or for direct reliability
     if path
@@ -747,8 +952,14 @@ pub fn decode_audio_file(path: &Path) -> Result<AudioBuffer> {
 
     let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let ext = path.extension().and_then(|s| s.to_str());
+    decode_audio_from_source(mss, ext)
+        .with_context(|| format!("Unsupported audio format: {}", path.display()))
+}
+
+fn decode_audio_from_source(mss: MediaSourceStream, ext: Option<&str>) -> Result<AudioBuffer> {
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+    if let Some(ext) = ext {
         hint.with_extension(ext);
     }
 
@@ -759,7 +970,7 @@ pub fn decode_audio_file(path: &Path) -> Result<AudioBuffer> {
             &FormatOptions::default(),
             &MetadataOptions::default(),
         )
-        .with_context(|| format!("Unsupported audio format: {}", path.display()))?;
+        .context("Unsupported audio format")?;
 
     let mut format = probed.format;
     let track = format
@@ -814,8 +1025,14 @@ pub fn decode_audio_file(path: &Path) -> Result<AudioBuffer> {
     Ok(AudioBuffer::new(sample_rate, channels, samples))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_wav_hound(path: &Path) -> Result<AudioBuffer> {
-    let mut reader = hound::WavReader::open(path)?;
+    let reader = BufReader::new(File::open(path)?);
+    decode_wav_hound_reader(reader)
+}
+
+fn decode_wav_hound_reader<R: Read>(r: R) -> Result<AudioBuffer> {
+    let mut reader = hound::WavReader::new(r)?;
     let spec = reader.spec();
     let samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader.samples::<f32>().filter_map(|s| s.ok()).collect(),
@@ -831,18 +1048,34 @@ fn decode_wav_hound(path: &Path) -> Result<AudioBuffer> {
     Ok(AudioBuffer::new(spec.sample_rate, spec.channels, samples))
 }
 
+/// Pure-Rust RIFF AVI parser for MJPEG video frames (00dc/00db) + optional PCM audio (01wb) from bytes.
+pub fn decode_mjpeg_avi_bytes(
+    bytes: &[u8],
+) -> Result<(Vec<Arc<RgbaFrame>>, f64, u32, u32, Option<AudioBuffer>)> {
+    let mut cursor = Cursor::new(bytes);
+    decode_mjpeg_avi_reader(&mut cursor, bytes.len() as u64)
+}
+
 /// Pure-Rust RIFF AVI parser for MJPEG video frames (00dc/00db) + optional PCM audio (01wb).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn decode_mjpeg_avi(
     path: &Path,
 ) -> Result<(Vec<Arc<RgbaFrame>>, f64, u32, u32, Option<AudioBuffer>)> {
     let mut f = File::open(path)?;
+    let file_len = f.metadata()?.len();
+    decode_mjpeg_avi_reader(&mut f, file_len)
+}
+
+fn decode_mjpeg_avi_reader<R: Read + Seek>(
+    f: &mut R,
+    file_len: u64,
+) -> Result<(Vec<Arc<RgbaFrame>>, f64, u32, u32, Option<AudioBuffer>)> {
     let mut header = [0u8; 12];
     f.read_exact(&mut header)?;
     if &header[0..4] != b"RIFF" || &header[8..12] != b"AVI " {
         return Err(anyhow!("Not an AVI file"));
     }
 
-    let file_len = f.metadata()?.len();
     let mut fps = 30.0_f64;
     let mut width = 0_u32;
     let mut height = 0_u32;
@@ -852,8 +1085,8 @@ pub fn decode_mjpeg_avi(
     let mut frames = Vec::new();
     let mut pcm_bytes = Vec::new();
 
-    fn parse_chunks(
-        f: &mut File,
+    fn parse_chunks<R: Read + Seek>(
+        f: &mut R,
         end: u64,
         fps: &mut f64,
         width: &mut u32,
@@ -932,7 +1165,7 @@ pub fn decode_mjpeg_avi(
     }
 
     parse_chunks(
-        &mut f,
+        f,
         file_len,
         &mut fps,
         &mut width,

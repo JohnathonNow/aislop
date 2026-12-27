@@ -1,6 +1,6 @@
 # Rust Video Editor
 
-A cross-platform graphical non-linear video editor written in Rust for **Linux** and **Windows** using `eframe`/`egui`.
+A cross-platform graphical non-linear video editor written in Rust for **Linux**, **Windows**, and **WebAssembly (Browser)** using `eframe`/`egui`.
 
 ## Features
 
@@ -38,6 +38,24 @@ cargo run --release -- --blank
 # Headless CLI demo export (e.g., 720p AVI)
 cargo run --release -- --export-demo demo_720p.avi 1280 720 30
 ```
+
+## WebAssembly (WASM) Build & GitHub Pages
+
+The editor compiles to `wasm32-unknown-unknown` with [Trunk](https://trunkrs.dev/), supporting in-browser WebGL2 preview, Web Audio API playback, drag-and-drop/file-picker media import (PNG/JPEG/WebP/BMP, animated GIF, MJPEG AVI, WAV/MP3/OGG/FLAC/AAC/M4A), and pure-Rust in-browser export (AVI MJPEG+PCM, Animated GIF, and PNG Sequence + WAV `.zip`).
+
+```bash
+# Install WASM target & Trunk
+rustup target add wasm32-unknown-unknown
+cargo install --locked trunk
+
+# Run locally in browser (http://127.0.0.1:8080)
+trunk serve --open
+
+# Build static release bundle into dist/
+trunk build --release --public-url ./
+```
+
+Pushing to `main`, `master`, or `video-editor` (or triggering the workflow manually) runs [`.github/workflows/deploy-pages.yml`](.github/workflows/deploy-pages.yml), which builds the WASM release bundle and deploys it to the root of the `pages` branch.
 
 ## Keyboard Shortcuts
 

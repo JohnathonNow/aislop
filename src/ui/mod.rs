@@ -5,7 +5,11 @@ pub mod timeline;
 
 use crate::audio::{mix_audio_range, LiveAudioPlayer};
 use crate::compositor::{render_frame, FontRegistry};
-use crate::export::{export_project_sync, ExportProgress};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::export::export_project_sync;
+#[cfg(target_arch = "wasm32")]
+use crate::export::{ExportedBytes, IncrementalExporter};
+use crate::export::ExportProgress;
 use crate::media::MediaCache;
 use crate::model::{
     AssetId, AudioProperties, Clip, ClipContent, ClipId, DrawingProperties, DrawingStroke,
@@ -15,7 +19,13 @@ use crate::model::{
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use web_time::Instant;
+
+#[cfg(target_arch = "wasm32")]
+pub enum WebMessage {
+    ImportMedia { name: String, bytes: Vec<u8> },
+    OpenProject { name: String, bytes: Vec<u8> },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanvasMode {
@@ -140,6 +150,15 @@ pub struct EditorApp {
     pub show_export_dialog: bool,
     pub export_settings: ExportSettings,
     pub active_export: Option<Arc<ExportProgress>>,
+
+    #[cfg(target_arch = "wasm32")]
+    pub web_exporter: Option<IncrementalExporter>,
+    #[cfg(target_arch = "wasm32")]
+    pub last_exported_bytes: Option<ExportedBytes>,
+    #[cfg(target_arch = "wasm32")]
+    pub web_tx: std::sync::mpsc::Sender<WebMessage>,
+    #[cfg(target_arch = "wasm32")]
+    pub web_rx: std::sync::mpsc::Receiver<WebMessage>,
 }
 
 impl EditorApp {
@@ -151,7 +170,11 @@ impl EditorApp {
         } else {
             ExportFormat::AviMjpeg
         };
-        let default_ext = default_export_format.extension();
+        let default_ext = if cfg!(target_arch = "wasm32") {
+            default_export_format.web_extension()
+        } else {
+            default_export_format.extension()
+        };
 
         let (project, initial_selected) = if load_demo {
             build_demo_project(&mut cache)
@@ -160,15 +183,25 @@ impl EditorApp {
         };
 
         let audio_player = LiveAudioPlayer::new();
-        let status_toast = format!(
-            "Ready | Audio: {} | FFmpeg: {}",
-            audio_player.backend_name,
-            if cache.has_ffmpeg() {
-                "Detected (MP4/WebM/MOV enabled)"
-            } else {
-                "Not in PATH (built-in AVI/GIF/PNG/WAV active)"
-            }
-        );
+        let status_toast = if cfg!(target_arch = "wasm32") {
+            format!(
+                "Ready (WebAssembly) | Audio: {} | Drag & drop or Import media",
+                audio_player.backend_name
+            )
+        } else {
+            format!(
+                "Ready | Audio: {} | FFmpeg: {}",
+                audio_player.backend_name,
+                if cache.has_ffmpeg() {
+                    "Detected (MP4/WebM/MOV enabled)"
+                } else {
+                    "Not in PATH (built-in AVI/GIF/PNG/WAV active)"
+                }
+            )
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        let (web_tx, web_rx) = std::sync::mpsc::channel();
 
         Self {
             project,
@@ -186,7 +219,11 @@ impl EditorApp {
             auto_keyframe_on_drag: true,
             default_easing: Easing::EaseInOut,
             uniform_scale_lock: true,
-            preview_quality: PreviewQuality::Balanced540p,
+            preview_quality: if cfg!(target_arch = "wasm32") {
+                PreviewQuality::Fast360p
+            } else {
+                PreviewQuality::Balanced540p
+            },
             show_motion_path: true,
             mouse_recorder: MouseTrackRecorder::default(),
             drawing: DrawingToolState::default(),
@@ -207,6 +244,14 @@ impl EditorApp {
                 ..ExportSettings::default()
             },
             active_export: None,
+            #[cfg(target_arch = "wasm32")]
+            web_exporter: None,
+            #[cfg(target_arch = "wasm32")]
+            last_exported_bytes: None,
+            #[cfg(target_arch = "wasm32")]
+            web_tx,
+            #[cfg(target_arch = "wasm32")]
+            web_rx,
         }
     }
 
@@ -346,6 +391,7 @@ impl EditorApp {
         self.dirty_preview = true;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn import_media_path(&mut self, path: PathBuf) {
         let id = self.project.alloc_id();
         let result = {
@@ -362,6 +408,44 @@ impl EditorApp {
             Err(e) => {
                 self.status_toast = format!("Import error: {e}");
             }
+        }
+    }
+
+    pub fn import_media_bytes(&mut self, name: String, bytes: Vec<u8>) {
+        let id = self.project.alloc_id();
+        let result = {
+            let cache = self.cache_mut();
+            cache.import_bytes(id, name, bytes)
+        };
+        match result {
+            Ok(asset) => {
+                let asset_name = asset.name.clone();
+                self.project.assets.push(asset);
+                self.add_asset_to_timeline(id, self.playhead);
+                self.status_toast = format!("Imported '{asset_name}' and added to timeline.");
+            }
+            Err(e) => {
+                self.status_toast = format!("Import error: {e}");
+            }
+        }
+    }
+
+    pub fn load_project_from_bytes(&mut self, label: &str, bytes: &[u8]) {
+        match Project::from_json_bytes(bytes) {
+            Ok(proj) => {
+                self.stop_playback();
+                let mut cache = MediaCache::new();
+                for a in &proj.assets {
+                    let _ = cache.load_asset_into_cache(a);
+                }
+                self.project = proj;
+                self.media_cache = Arc::new(cache);
+                self.selected_clip = None;
+                self.playhead = 0.0;
+                self.dirty_preview = true;
+                self.status_toast = format!("Opened {label}");
+            }
+            Err(e) => self.status_toast = format!("Open failed: {e}"),
         }
     }
 
@@ -528,16 +612,106 @@ impl EditorApp {
         let settings_clone = self.export_settings.clone();
         let progress_clone = progress.clone();
 
-        std::thread::spawn(move || {
-            let _ = export_project_sync(
-                &project_clone,
-                &cache_clone,
-                &fonts_clone,
-                &settings_clone,
-                &progress_clone,
-            );
-        });
-        self.active_export = Some(progress);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::thread::spawn(move || {
+                let _ = export_project_sync(
+                    &project_clone,
+                    &cache_clone,
+                    &fonts_clone,
+                    &settings_clone,
+                    &progress_clone,
+                );
+            });
+            self.active_export = Some(progress);
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.last_exported_bytes = None;
+            match IncrementalExporter::start(
+                project_clone,
+                cache_clone,
+                fonts_clone,
+                settings_clone,
+                progress_clone,
+            ) {
+                Ok(exporter) => {
+                    self.web_exporter = Some(exporter);
+                }
+                Err(e) => {
+                    self.status_toast = format!("Export error: {e}");
+                }
+            }
+            self.active_export = Some(progress);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn poll_web_tasks(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.web_rx.try_recv() {
+            match msg {
+                WebMessage::ImportMedia { name, bytes } => {
+                    self.import_media_bytes(name, bytes);
+                }
+                WebMessage::OpenProject { name, bytes } => {
+                    self.load_project_from_bytes(&name, &bytes);
+                }
+            }
+        }
+
+        if let Some(mut exporter) = self.web_exporter.take() {
+            match exporter.step_for_ms(30) {
+                Ok(None) => {
+                    self.web_exporter = Some(exporter);
+                    ctx.request_repaint();
+                }
+                Ok(Some(payload)) => {
+                    if !payload.bytes.is_empty() {
+                        match crate::web::trigger_browser_download(
+                            &payload.filename,
+                            payload.mime_type,
+                            &payload.bytes,
+                        ) {
+                            Ok(()) => {
+                                self.status_toast =
+                                    format!("Downloaded {}!", payload.filename);
+                            }
+                            Err(e) => {
+                                self.status_toast = format!("Download failed: {e}");
+                            }
+                        }
+                        self.last_exported_bytes = Some(payload);
+                    }
+                }
+                Err(e) => {
+                    self.status_toast = format!("Export failed: {e}");
+                }
+            }
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Some(bytes) = file.bytes {
+                let name = if file.name.is_empty() {
+                    "dropped_file".to_string()
+                } else {
+                    file.name
+                };
+                if name.ends_with(".json") || name.ends_with(".rve") {
+                    self.load_project_from_bytes(&name, &bytes);
+                } else {
+                    self.import_media_bytes(name, bytes.to_vec());
+                }
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(path) = file.path {
+                    self.import_media_path(path);
+                }
+            }
+        }
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -743,6 +917,7 @@ impl EditorApp {
                     }
 
                     if ui.button("Open").on_hover_text("Open .rve.json project").clicked() {
+                        #[cfg(not(target_arch = "wasm32"))]
                         if let Some(path) = rfd::FileDialog::new()
                             .add_filter("Video Editor Project", &["json", "rve"])
                             .pick_file()
@@ -765,20 +940,61 @@ impl EditorApp {
                                 Err(e) => self.status_toast = format!("Open failed: {e}"),
                             }
                         }
+
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            let tx = self.web_tx.clone();
+                            wasm_bindgen_futures::spawn_local(async move {
+                                if let Some(file) = rfd::AsyncFileDialog::new()
+                                    .add_filter("Video Editor Project", &["json", "rve"])
+                                    .pick_file()
+                                    .await
+                                {
+                                    let name = file.file_name();
+                                    let bytes = file.read().await;
+                                    let _ = tx.send(WebMessage::OpenProject { name, bytes });
+                                }
+                            });
+                        }
                     }
 
                     if ui.button("Save").on_hover_text("Save .rve.json project").clicked() {
-                        let target = self.project_file_path.clone().or_else(|| {
-                            rfd::FileDialog::new()
-                                .set_file_name("project.rve.json")
-                                .add_filter("Video Editor Project", &["json"])
-                                .save_file()
-                        });
-                        if let Some(path) = target {
-                            match self.project.save_to_file(&path) {
-                                Ok(()) => {
-                                    self.project_file_path = Some(path.clone());
-                                    self.status_toast = format!("Saved {}", path.display());
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let target = self.project_file_path.clone().or_else(|| {
+                                rfd::FileDialog::new()
+                                    .set_file_name("project.rve.json")
+                                    .add_filter("Video Editor Project", &["json"])
+                                    .save_file()
+                            });
+                            if let Some(path) = target {
+                                match self.project.save_to_file(&path) {
+                                    Ok(()) => {
+                                        self.project_file_path = Some(path.clone());
+                                        self.status_toast = format!("Saved {}", path.display());
+                                    }
+                                    Err(e) => self.status_toast = format!("Save failed: {e}"),
+                                }
+                            }
+                        }
+
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            match self.project.to_json_bytes() {
+                                Ok(bytes) => {
+                                    match crate::web::trigger_browser_download(
+                                        "project.rve.json",
+                                        "application/json",
+                                        &bytes,
+                                    ) {
+                                        Ok(()) => {
+                                            self.status_toast =
+                                                "Downloaded project.rve.json".into();
+                                        }
+                                        Err(e) => {
+                                            self.status_toast = format!("Save failed: {e}");
+                                        }
+                                    }
                                 }
                                 Err(e) => self.status_toast = format!("Save failed: {e}"),
                             }
@@ -943,6 +1159,7 @@ impl EditorApp {
                             ui.end_row();
 
                             ui.label("Container / Codec:");
+                            #[cfg(not(target_arch = "wasm32"))]
                             egui::ComboBox::from_id_salt("export_format_combo")
                                 .selected_text(self.export_settings.format.label())
                                 .width(270.0)
@@ -963,6 +1180,27 @@ impl EditorApp {
                                         }
                                     }
                                 });
+                            #[cfg(target_arch = "wasm32")]
+                            egui::ComboBox::from_id_salt("export_format_combo")
+                                .selected_text(self.export_settings.format.web_label())
+                                .width(270.0)
+                                .show_ui(ui, |ui| {
+                                    for &fmt in ExportFormat::WEB_SUPPORTED {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.export_settings.format,
+                                                fmt,
+                                                fmt.web_label(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.export_settings.output_path = self
+                                                .export_settings
+                                                .output_path
+                                                .with_extension(fmt.web_extension());
+                                        }
+                                    }
+                                });
                             ui.end_row();
 
                             ui.label("Quality:");
@@ -976,7 +1214,10 @@ impl EditorApp {
                             ui.checkbox(&mut self.export_settings.include_audio, "Mix audio tracks");
                             ui.end_row();
 
+                            #[cfg(not(target_arch = "wasm32"))]
                             ui.label("Output Path:");
+                            #[cfg(target_arch = "wasm32")]
+                            ui.label("Output Filename:");
                             ui.horizontal(|ui| {
                                 let mut path_str = self
                                     .export_settings
@@ -989,6 +1230,7 @@ impl EditorApp {
                                 {
                                     self.export_settings.output_path = PathBuf::from(path_str);
                                 }
+                                #[cfg(not(target_arch = "wasm32"))]
                                 if ui.button("Browse...").clicked() {
                                     let ext = self.export_settings.format.extension();
                                     if let Some(p) = rfd::FileDialog::new()
@@ -1002,6 +1244,7 @@ impl EditorApp {
                             ui.end_row();
                         });
 
+                    #[cfg(not(target_arch = "wasm32"))]
                     if self.export_settings.format.requires_ffmpeg()
                         && !self.media_cache.has_ffmpeg()
                     {
@@ -1009,6 +1252,17 @@ impl EditorApp {
                         ui.colored_label(
                             egui::Color32::from_rgb(255, 190, 80),
                             "Note: ffmpeg was not found in PATH. Install ffmpeg for MP4/WebM/MOV, or pick built-in AVI (MJPEG + PCM), Animated GIF, or PNG Sequence.",
+                        );
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Rendered directly in your browser (WebAssembly) and downloaded automatically when finished.",
+                            )
+                            .small()
+                            .weak(),
                         );
                     }
                 });
@@ -1054,6 +1308,16 @@ impl EditorApp {
                             self.stop_playback();
                             self.start_export();
                         }
+                        #[cfg(target_arch = "wasm32")]
+                        if let Some(exported) = &self.last_exported_bytes {
+                            if !exported.bytes.is_empty() && ui.button("Download Again").clicked() {
+                                let _ = crate::web::trigger_browser_download(
+                                    &exported.filename,
+                                    exported.mime_type,
+                                    &exported.bytes,
+                                );
+                            }
+                        }
                     }
                     ui.label(format!(
                         "Duration: {:.2}s ({} frames)",
@@ -1069,6 +1333,9 @@ impl EditorApp {
 
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_arch = "wasm32")]
+        self.poll_web_tasks(ctx);
+        self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
         self.update_playback_clock(ctx);
         self.refresh_preview_texture(ctx);
@@ -1249,7 +1516,11 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             mouse_track_armed: false,
             content: ClipContent::Text(TextProperties {
                 text: "Rust Graphical Video Editor\nPress 'Record Mouse' to trace live!".to_string(),
-                font_name: "Sans Bold".to_string(),
+                font_name: if cfg!(target_arch = "wasm32") {
+                    "Default Sans".to_string()
+                } else {
+                    "Sans Bold".to_string()
+                },
                 font_size_rel: 0.058,
                 color: [255, 255, 255, 255],
                 outline_enabled: true,

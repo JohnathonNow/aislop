@@ -88,6 +88,12 @@ impl ExportFormat {
         ExportFormat::PngSequence,
     ];
 
+    pub const WEB_SUPPORTED: &'static [ExportFormat] = &[
+        ExportFormat::AviMjpeg,
+        ExportFormat::AnimatedGif,
+        ExportFormat::PngSequence,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Mp4H264 => "MP4 (H.264 + AAC, requires ffmpeg)",
@@ -99,6 +105,15 @@ impl ExportFormat {
         }
     }
 
+    pub fn web_label(self) -> &'static str {
+        match self {
+            Self::AviMjpeg => "AVI (MJPEG + PCM Audio)",
+            Self::AnimatedGif => "Animated GIF",
+            Self::PngSequence => "PNG Frame Sequence + WAV (.zip)",
+            other => other.label(),
+        }
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Mp4H264 => "mp4",
@@ -107,6 +122,24 @@ impl ExportFormat {
             Self::MovH264 => "mov",
             Self::AnimatedGif => "gif",
             Self::PngSequence => "png",
+        }
+    }
+
+    pub fn web_extension(self) -> &'static str {
+        match self {
+            Self::PngSequence => "zip",
+            other => other.extension(),
+        }
+    }
+
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::AviMjpeg => "video/x-msvideo",
+            Self::AnimatedGif => "image/gif",
+            Self::PngSequence => "application/zip",
+            Self::Mp4H264 => "video/mp4",
+            Self::WebmVp9 => "video/webm",
+            Self::MovH264 => "video/quicktime",
         }
     }
 
@@ -833,12 +866,22 @@ impl Project {
         false
     }
 
+    pub fn to_json_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(serde_json::to_vec_pretty(self)?)
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        Ok(serde_json::from_slice(bytes)?)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn save_to_file(&self, path: &std::path::Path) -> anyhow::Result<()> {
         let json = serde_json::to_string_pretty(self)?;
         std::fs::write(path, json)?;
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load_from_file(path: &std::path::Path) -> anyhow::Result<Self> {
         let json = std::fs::read_to_string(path)?;
         let proj = serde_json::from_str(&json)?;

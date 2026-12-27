@@ -1,7 +1,9 @@
 use crate::media::MediaCache;
 use crate::model::{AudioProperties, ClipContent, Project};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
 
 /// Mixes all active audio clips (and audio from video clips) in `[start_time, start_time + num_frames/sample_rate)`.
@@ -92,20 +94,23 @@ pub fn f32_to_pcm16(samples: &[f32]) -> Vec<i16> {
 }
 
 /// Cross-platform background audio preview player.
-/// Dynamically loads PulseAudio (`libpulse-simple.so.0`) or ALSA (`libasound.so.2`) on Linux,
-/// and `winmm.dll` on Windows — requiring ZERO C `-dev` libraries at compile time!
+/// On Linux/Windows: dynamically loads PulseAudio / ALSA / WinMM with zero C `-dev` libraries.
+/// On WebAssembly: plays stereo preview audio through the browser's Web Audio API.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct LiveAudioPlayer {
     stop_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     pub backend_name: String,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for LiveAudioPlayer {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl LiveAudioPlayer {
     pub fn new() -> Self {
         Self {
@@ -141,12 +146,112 @@ impl LiveAudioPlayer {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for LiveAudioPlayer {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub struct LiveAudioPlayer {
+    ctx: Option<web_sys::AudioContext>,
+    active_source: Option<web_sys::AudioBufferSourceNode>,
+    pub backend_name: String,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Default for LiveAudioPlayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl LiveAudioPlayer {
+    pub fn new() -> Self {
+        Self {
+            ctx: None,
+            active_source: None,
+            backend_name: "Web Audio API".to_string(),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(src) = self.active_source.take() {
+            let _ = web_sys::AudioScheduledSourceNode::stop(&src);
+            let _ = src.disconnect();
+        }
+    }
+
+    /// Plays pre-mixed stereo f32 PCM samples via the browser Web Audio API.
+    pub fn play_pcm(&mut self, stereo_f32: Vec<f32>, sample_rate: u32, master_volume: f32) {
+        self.stop();
+        if stereo_f32.is_empty() || master_volume <= 0.001 || sample_rate == 0 {
+            return;
+        }
+        let num_frames = stereo_f32.len() / 2;
+        if num_frames == 0 {
+            return;
+        }
+
+        if self.ctx.is_none() {
+            self.ctx = web_sys::AudioContext::new().ok();
+        }
+        let Some(ctx) = &self.ctx else {
+            return;
+        };
+        let _ = ctx.resume();
+
+        let Ok(audio_buf) = ctx.create_buffer(2, num_frames as u32, sample_rate as f32) else {
+            return;
+        };
+
+        let mut left = Vec::with_capacity(num_frames);
+        let mut right = Vec::with_capacity(num_frames);
+        for frame in stereo_f32.chunks_exact(2) {
+            left.push(frame[0].clamp(-1.0, 1.0));
+            right.push(frame[1].clamp(-1.0, 1.0));
+        }
+
+        if audio_buf.copy_to_channel(&left, 0).is_err()
+            || audio_buf.copy_to_channel(&right, 1).is_err()
+        {
+            return;
+        }
+
+        let Ok(source) = ctx.create_buffer_source() else {
+            return;
+        };
+        source.set_buffer(Some(&audio_buf));
+
+        if let Ok(gain) = ctx.create_gain() {
+            gain.gain().set_value(master_volume.clamp(0.0, 1.0));
+            if source.connect_with_audio_node(&gain).is_ok()
+                && gain.connect_with_audio_node(&ctx.destination()).is_ok()
+                && source.start().is_ok()
+            {
+                self.active_source = Some(source);
+            }
+        } else if source.connect_with_audio_node(&ctx.destination()).is_ok()
+            && source.start().is_ok()
+        {
+            self.active_source = Some(source);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for LiveAudioPlayer {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(ctx) = self.ctx.take() {
+            let _ = ctx.close();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn detect_audio_backend() -> String {
     #[cfg(target_os = "linux")]
     {
@@ -435,7 +540,7 @@ fn play_pcm16_blocking(pcm16: &[i16], sample_rate: u32, stop: &AtomicBool) {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_arch = "wasm32")))]
 fn play_pcm16_blocking(_pcm16: &[i16], _sample_rate: u32, _stop: &AtomicBool) {}
 
 /// Helper to keep audio state cleanly shareable if needed

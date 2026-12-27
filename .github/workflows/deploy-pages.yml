@@ -1,0 +1,51 @@
+name: Deploy WASM to pages branch
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - video-editor
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pages-deploy
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Trunk
+        uses: taiki-e/install-action@trunk
+
+      - name: Build WASM release bundle
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: trunk build --release --public-url ./
+
+      - name: Ensure .nojekyll exists
+        run: touch dist/.nojekyll
+
+      - name: Deploy to root of pages branch
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: pages
+          publish_dir: ./dist
+          force_orphan: true
+          commit_message: "Deploy WASM build (${{ github.sha }})"

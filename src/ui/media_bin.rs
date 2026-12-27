@@ -1,13 +1,14 @@
 use crate::model::{DrawingTool, MediaKind};
 use crate::ui::{CanvasMode, EditorApp};
 use eframe::egui;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
 pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
     ui.heading("Media & Layers");
     ui.add_space(4.0);
 
-    // Primary import button (native file picker on Linux/Windows)
+    // Primary import button (native file picker on Linux/Windows, async file picker in browser)
     if ui
         .add_sized(
             [ui.available_width(), 30.0],
@@ -15,6 +16,7 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
         )
         .clicked()
     {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(files) = rfd::FileDialog::new()
             .add_filter(
                 "Media Files",
@@ -29,9 +31,34 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
                 app.import_media_path(path);
             }
         }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let tx = app.web_tx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Some(files) = rfd::AsyncFileDialog::new()
+                    .add_filter(
+                        "Media Files",
+                        &[
+                            "png", "jpg", "jpeg", "bmp", "webp", "gif", "avi", "wav", "mp3", "ogg",
+                            "flac", "m4a", "aac",
+                        ],
+                    )
+                    .pick_files()
+                    .await
+                {
+                    for file in files {
+                        let name = file.file_name();
+                        let bytes = file.read().await;
+                        let _ = tx.send(crate::ui::WebMessage::ImportMedia { name, bytes });
+                    }
+                }
+            });
+        }
     }
 
-    // Direct path import fallback (handy on minimal Linux desktops without xdg-desktop-portal)
+    // Direct path import fallback on desktop; drag-and-drop hint in browser
+    #[cfg(not(target_arch = "wasm32"))]
     ui.horizontal(|ui| {
         let resp = ui.add(
             egui::TextEdit::singleline(&mut app.manual_import_path)
@@ -47,6 +74,13 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
             }
         }
     });
+
+    #[cfg(target_arch = "wasm32")]
+    ui.label(
+        egui::RichText::new("Tip: Drag & drop PNG/JPG/GIF, MJPEG AVI, or WAV/MP3/OGG/FLAC files here.")
+            .small()
+            .weak(),
+    );
 
     ui.add_space(6.0);
     ui.separator();

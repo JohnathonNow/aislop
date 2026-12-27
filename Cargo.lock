@@ -2448,12 +2448,17 @@ dependencies = [
  "env_logger",
  "hound",
  "image",
+ "js-sys",
  "libloading",
  "log",
  "rfd",
  "serde",
  "serde_json",
  "symphonia",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
 ]
 
 [[package]]
