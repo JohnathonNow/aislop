@@ -1037,6 +1037,48 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 }
                             }
 
+                            // Draw timed stroke markers & replay speed badge on recorded drawing clips
+                            if let ClipContent::Drawing(props) = &clip.content {
+                                if props.animate_reveal && props.has_recorded_timing() {
+                                    let speed = props.playback_speed.clamp(0.05, 50.0);
+                                    let step = (props.strokes.len() / 32).max(1);
+                                    for (s_i, stroke) in props.strokes.iter().enumerate() {
+                                        if s_i % step != 0 && s_i != props.strokes.len() - 1 {
+                                            continue;
+                                        }
+                                        let sx = x0 + ((stroke.appear_at / speed) as f32) * pps;
+                                        let sy = clip_rect.max.y - 6.0;
+                                        if sx >= clip_rect.min.x + 3.0
+                                            && sx <= clip_rect.max.x - 3.0
+                                        {
+                                            painter.circle_filled(
+                                                egui::pos2(sx, sy),
+                                                2.8,
+                                                egui::Color32::from_rgb(255, 165, 240),
+                                            );
+                                        }
+                                    }
+                                    if (speed - 1.0).abs() > 0.01 && clip_rect.width() >= 48.0 {
+                                        let badge = egui::Rect::from_min_size(
+                                            egui::pos2(clip_rect.max.x - 34.0, clip_rect.min.y + 3.0),
+                                            egui::vec2(30.0, 13.0),
+                                        );
+                                        painter.rect_filled(
+                                            badge,
+                                            3.0,
+                                            egui::Color32::from_rgba_unmultiplied(45, 16, 62, 210),
+                                        );
+                                        painter.text(
+                                            badge.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            format!("{speed:.1}x"),
+                                            egui::FontId::proportional(9.5),
+                                            egui::Color32::from_rgb(245, 190, 255),
+                                        );
+                                    }
+                                }
+                            }
+
                             // Clip border
                             let border = if is_selected {
                                 egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 235, 110))
@@ -1089,6 +1131,15 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         clip.transition_out.kind.label(),
                                         clip.transition_out.duration
                                     ));
+                                }
+                                if let ClipContent::Drawing(props) = &clip.content {
+                                    if props.has_recorded_timing() {
+                                        tip.push_str(&format!(
+                                            "\nTimed Drawing: {} strokes @ {:.2}x",
+                                            props.strokes.len(),
+                                            props.playback_speed
+                                        ));
+                                    }
                                 }
                                 tip.push_str("\nRight-click for quick transitions");
                                 resp.clone().on_hover_text(tip);

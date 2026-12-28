@@ -1002,17 +1002,29 @@ pub fn rasterize_drawing(
 ) {
     let w = canvas.width as f32;
     let h = canvas.height as f32;
+    let speed = props.playback_speed.clamp(0.05, 50.0);
+
+    if props.animate_reveal && props.has_recorded_timing() {
+        let eval_time = (local_time * speed).max(0.0);
+        for stroke in &props.strokes {
+            draw_stroke_at_recorded_time(canvas, stroke, w, h, layer_opacity, eval_time);
+        }
+        return;
+    }
+
     let progress = if clip_duration > 1e-4 {
-        (local_time / clip_duration).clamp(0.0, 1.0)
+        ((local_time * speed) / clip_duration).clamp(0.0, 1.0)
     } else {
         1.0
     };
 
-    let n_strokes = props.strokes.len();
-    for (idx, stroke) in props.strokes.iter().enumerate() {
-        if stroke.points.is_empty() {
-            continue;
-        }
+    let visible_strokes: Vec<&DrawingStroke> = props
+        .strokes
+        .iter()
+        .filter(|s| !s.points.is_empty() && s.disappear_at.is_none())
+        .collect();
+    let n_strokes = visible_strokes.len();
+    for (idx, stroke) in visible_strokes.iter().enumerate() {
         let stroke_progress = if props.animate_reveal && n_strokes > 0 {
             let slice = 1.0 / n_strokes as f64;
             let start_p = idx as f64 * slice;
@@ -1027,6 +1039,127 @@ pub fn rasterize_drawing(
     }
 }
 
+fn effective_stroke_color_and_radius(
+    stroke: &DrawingStroke,
+    h: f32,
+    layer_opacity: f32,
+) -> Option<([u8; 4], f32)> {
+    let mut color = stroke.color;
+    let base_alpha = (color[3] as f32 / 255.0) * layer_opacity.clamp(0.0, 1.0);
+    let alpha = match stroke.tool {
+        DrawingTool::Highlighter => (base_alpha * 0.42).min(0.65),
+        _ => base_alpha,
+    };
+    if alpha <= 0.002 {
+        return None;
+    }
+    color[3] = (alpha * 255.0) as u8;
+    let radius = (stroke.width_rel * h * 0.5).max(1.0);
+    Some((color, radius))
+}
+
+fn draw_stroke_at_recorded_time(
+    canvas: &mut RgbaFrame,
+    stroke: &DrawingStroke,
+    w: f32,
+    h: f32,
+    layer_opacity: f32,
+    eval_time: f64,
+) {
+    if stroke.points.is_empty() {
+        return;
+    }
+    if stroke.disappear_at.is_some_and(|d| eval_time >= d) {
+        return;
+    }
+    if eval_time < stroke.appear_at {
+        return;
+    }
+
+    if stroke.point_times.is_empty() || stroke.point_times.len() != stroke.points.len() {
+        draw_stroke(canvas, stroke, w, h, layer_opacity, 1.0);
+        return;
+    }
+
+    let idx = stroke.point_times.partition_point(|&t| t <= eval_time);
+    if idx == 0 {
+        return;
+    }
+
+    let Some((color, radius)) = effective_stroke_color_and_radius(stroke, h, layer_opacity) else {
+        return;
+    };
+    let to_px = |p: [f32; 2]| (p[0] * w, p[1] * h);
+
+    match stroke.tool {
+        DrawingTool::Freehand | DrawingTool::Highlighter => {
+            let pts = &stroke.points[..idx];
+            let interp_tip = if idx < stroke.points.len() {
+                let t0 = stroke.point_times[idx - 1];
+                let t1 = stroke.point_times[idx];
+                let span = t1 - t0;
+                let frac = if span > 1e-6 {
+                    ((eval_time - t0) / span).clamp(0.0, 1.0) as f32
+                } else {
+                    1.0
+                };
+                if frac > 1e-4 {
+                    let p0 = stroke.points[idx - 1];
+                    let p1 = stroke.points[idx];
+                    Some([p0[0] + (p1[0] - p0[0]) * frac, p0[1] + (p1[1] - p0[1]) * frac])
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if pts.len() == 1 && interp_tip.is_none() {
+                let (x, y) = to_px(pts[0]);
+                draw_disc(canvas, x, y, radius, color);
+            } else {
+                for seg in pts.windows(2) {
+                    let (x0, y0) = to_px(seg[0]);
+                    let (x1, y1) = to_px(seg[1]);
+                    draw_capsule(canvas, x0, y0, x1, y1, radius, color);
+                }
+                if let Some(tip) = interp_tip {
+                    let (x0, y0) = to_px(*pts.last().unwrap());
+                    let (x1, y1) = to_px(tip);
+                    draw_capsule(canvas, x0, y0, x1, y1, radius, color);
+                }
+            }
+        }
+        _ => {
+            let end_pt = if idx >= stroke.points.len() {
+                *stroke.points.last().unwrap()
+            } else {
+                let t0 = stroke.point_times[idx - 1];
+                let t1 = stroke.point_times[idx];
+                let span = t1 - t0;
+                let frac = if span > 1e-6 {
+                    ((eval_time - t0) / span).clamp(0.0, 1.0) as f32
+                } else {
+                    1.0
+                };
+                let p0 = stroke.points[idx - 1];
+                let p1 = stroke.points[idx];
+                [p0[0] + (p1[0] - p0[0]) * frac, p0[1] + (p1[1] - p0[1]) * frac]
+            };
+            draw_shape_endpoints(
+                canvas,
+                stroke.tool,
+                stroke.points[0],
+                end_pt,
+                w,
+                h,
+                radius,
+                color,
+            );
+        }
+    }
+}
+
 fn draw_stroke(
     canvas: &mut RgbaFrame,
     stroke: &DrawingStroke,
@@ -1035,18 +1168,9 @@ fn draw_stroke(
     layer_opacity: f32,
     reveal: f32,
 ) {
-    let mut color = stroke.color;
-    let base_alpha = (color[3] as f32 / 255.0) * layer_opacity.clamp(0.0, 1.0);
-    let alpha = match stroke.tool {
-        DrawingTool::Highlighter => (base_alpha * 0.42).min(0.65),
-        _ => base_alpha,
-    };
-    if alpha <= 0.002 {
+    let Some((color, radius)) = effective_stroke_color_and_radius(stroke, h, layer_opacity) else {
         return;
-    }
-    color[3] = (alpha * 255.0) as u8;
-
-    let radius = (stroke.width_rel * h * 0.5).max(1.0);
+    };
     let to_px = |p: [f32; 2]| (p[0] * w, p[1] * h);
 
     match stroke.tool {
@@ -1065,94 +1189,99 @@ fn draw_stroke(
                 }
             }
         }
-        DrawingTool::Line => {
+        _ => {
             if stroke.points.len() >= 2 {
-                let (x0, y0) = to_px(stroke.points[0]);
-                let (x1, y1) = to_px(*stroke.points.last().unwrap());
-                let rx1 = x0 + (x1 - x0) * reveal;
-                let ry1 = y0 + (y1 - y0) * reveal;
-                draw_capsule(canvas, x0, y0, rx1, ry1, radius, color);
+                let p0 = stroke.points[0];
+                let p_last = *stroke.points.last().unwrap();
+                let p1 = [
+                    p0[0] + (p_last[0] - p0[0]) * reveal,
+                    p0[1] + (p_last[1] - p0[1]) * reveal,
+                ];
+                draw_shape_endpoints(canvas, stroke.tool, p0, p1, w, h, radius, color);
             }
         }
-        DrawingTool::Arrow => {
-            if stroke.points.len() >= 2 {
-                let (x0, y0) = to_px(stroke.points[0]);
-                let (x1, y1) = to_px(*stroke.points.last().unwrap());
-                let rx1 = x0 + (x1 - x0) * reveal;
-                let ry1 = y0 + (y1 - y0) * reveal;
-                draw_capsule(canvas, x0, y0, rx1, ry1, radius, color);
+    }
+}
 
-                let dx = rx1 - x0;
-                let dy = ry1 - y0;
-                let len = (dx * dx + dy * dy).sqrt();
-                if len > 2.0 {
-                    let head_len = (radius * 5.0).clamp(12.0, len * 0.45);
-                    let angle = dy.atan2(dx);
-                    let a1 = angle + 2.55;
-                    let a2 = angle - 2.55;
-                    draw_capsule(
-                        canvas,
-                        rx1,
-                        ry1,
-                        rx1 + head_len * a1.cos(),
-                        ry1 + head_len * a1.sin(),
-                        radius,
-                        color,
-                    );
-                    draw_capsule(
-                        canvas,
-                        rx1,
-                        ry1,
-                        rx1 + head_len * a2.cos(),
-                        ry1 + head_len * a2.sin(),
-                        radius,
-                        color,
-                    );
-                }
+#[allow(clippy::too_many_arguments)]
+fn draw_shape_endpoints(
+    canvas: &mut RgbaFrame,
+    tool: DrawingTool,
+    p0: [f32; 2],
+    p1: [f32; 2],
+    w: f32,
+    h: f32,
+    radius: f32,
+    color: [u8; 4],
+) {
+    let (ax, ay) = (p0[0] * w, p0[1] * h);
+    let (bx, by) = (p1[0] * w, p1[1] * h);
+
+    match tool {
+        DrawingTool::Line => {
+            draw_capsule(canvas, ax, ay, bx, by, radius, color);
+        }
+        DrawingTool::Arrow => {
+            draw_capsule(canvas, ax, ay, bx, by, radius, color);
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 2.0 {
+                let head_len = (radius * 5.0).clamp(12.0, len * 0.45);
+                let angle = dy.atan2(dx);
+                let a1 = angle + 2.55;
+                let a2 = angle - 2.55;
+                draw_capsule(
+                    canvas,
+                    bx,
+                    by,
+                    bx + head_len * a1.cos(),
+                    by + head_len * a1.sin(),
+                    radius,
+                    color,
+                );
+                draw_capsule(
+                    canvas,
+                    bx,
+                    by,
+                    bx + head_len * a2.cos(),
+                    by + head_len * a2.sin(),
+                    radius,
+                    color,
+                );
             }
         }
         DrawingTool::Rect => {
-            if stroke.points.len() >= 2 {
-                let (ax, ay) = to_px(stroke.points[0]);
-                let (bx, by) = to_px(*stroke.points.last().unwrap());
-                let (x0, x1) = (ax.min(bx), ax.max(bx));
-                let (y0, y1) = (ay.min(by), ay.max(by));
-                draw_capsule(canvas, x0, y0, x1, y0, radius, color);
-                draw_capsule(canvas, x1, y0, x1, y1, radius, color);
-                draw_capsule(canvas, x1, y1, x0, y1, radius, color);
-                draw_capsule(canvas, x0, y1, x0, y0, radius, color);
-            }
+            let (x0, x1) = (ax.min(bx), ax.max(bx));
+            let (y0, y1) = (ay.min(by), ay.max(by));
+            draw_capsule(canvas, x0, y0, x1, y0, radius, color);
+            draw_capsule(canvas, x1, y0, x1, y1, radius, color);
+            draw_capsule(canvas, x1, y1, x0, y1, radius, color);
+            draw_capsule(canvas, x0, y1, x0, y0, radius, color);
         }
         DrawingTool::FilledRect => {
-            if stroke.points.len() >= 2 {
-                let (ax, ay) = to_px(stroke.points[0]);
-                let (bx, by) = to_px(*stroke.points.last().unwrap());
-                let x0 = (ax.min(bx).floor() as i32).max(0) as u32;
-                let x1 = (ax.max(bx).ceil() as i32).min(canvas.width as i32) as u32;
-                let y0 = (ay.min(by).floor() as i32).max(0) as u32;
-                let y1 = (ay.max(by).ceil() as i32).min(canvas.height as i32) as u32;
-                let sa = color[3] as f32 / 255.0;
-                for py in y0..y1 {
-                    let row = (py as usize) * (canvas.width as usize);
-                    for px in x0..x1 {
-                        let idx = (row + px as usize) * 4;
-                        blend_pixel(&mut canvas.data[idx..idx + 4], color[0], color[1], color[2], sa);
-                    }
+            let x0 = (ax.min(bx).floor() as i32).max(0) as u32;
+            let x1 = (ax.max(bx).ceil() as i32).min(canvas.width as i32) as u32;
+            let y0 = (ay.min(by).floor() as i32).max(0) as u32;
+            let y1 = (ay.max(by).ceil() as i32).min(canvas.height as i32) as u32;
+            let sa = color[3] as f32 / 255.0;
+            for py in y0..y1 {
+                let row = (py as usize) * (canvas.width as usize);
+                for px in x0..x1 {
+                    let idx = (row + px as usize) * 4;
+                    blend_pixel(&mut canvas.data[idx..idx + 4], color[0], color[1], color[2], sa);
                 }
             }
         }
         DrawingTool::Ellipse | DrawingTool::FilledEllipse => {
-            if stroke.points.len() >= 2 {
-                let (ax, ay) = to_px(stroke.points[0]);
-                let (bx, by) = to_px(*stroke.points.last().unwrap());
-                let cx = (ax + bx) * 0.5;
-                let cy = (ay + by) * 0.5;
-                let rx = ((bx - ax).abs() * 0.5).max(1.0);
-                let ry = ((by - ay).abs() * 0.5).max(1.0);
-                let filled = stroke.tool == DrawingTool::FilledEllipse;
-                draw_ellipse(canvas, cx, cy, rx, ry, radius * 2.0, filled, color);
-            }
+            let cx = (ax + bx) * 0.5;
+            let cy = (ay + by) * 0.5;
+            let rx = ((bx - ax).abs() * 0.5).max(1.0);
+            let ry = ((by - ay).abs() * 0.5).max(1.0);
+            let filled = tool == DrawingTool::FilledEllipse;
+            draw_ellipse(canvas, cx, cy, rx, ry, radius * 2.0, filled, color);
         }
+        DrawingTool::Freehand | DrawingTool::Highlighter => {}
     }
 }
 

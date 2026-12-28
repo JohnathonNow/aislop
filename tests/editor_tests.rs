@@ -149,6 +149,8 @@ fn test_compositor_renders_video_moving_image_text_and_drawings_at_multiple_reso
                         width_rel: 0.012,
                         points: vec![[0.1, 0.1], [0.2, 0.15], [0.3, 0.1]],
                         appear_at: 0.0,
+                        point_times: Vec::new(),
+                        disappear_at: None,
                     },
                     DrawingStroke {
                         tool: DrawingTool::Highlighter,
@@ -156,6 +158,8 @@ fn test_compositor_renders_video_moving_image_text_and_drawings_at_multiple_reso
                         width_rel: 0.03,
                         points: vec![[0.1, 0.5], [0.4, 0.5]],
                         appear_at: 0.0,
+                        point_times: Vec::new(),
+                        disappear_at: None,
                     },
                     DrawingStroke {
                         tool: DrawingTool::Line,
@@ -163,6 +167,8 @@ fn test_compositor_renders_video_moving_image_text_and_drawings_at_multiple_reso
                         width_rel: 0.01,
                         points: vec![[0.1, 0.8], [0.4, 0.9]],
                         appear_at: 0.0,
+                        point_times: Vec::new(),
+                        disappear_at: None,
                     },
                     DrawingStroke {
                         tool: DrawingTool::Rect,
@@ -170,6 +176,8 @@ fn test_compositor_renders_video_moving_image_text_and_drawings_at_multiple_reso
                         width_rel: 0.01,
                         points: vec![[0.6, 0.1], [0.9, 0.3]],
                         appear_at: 0.0,
+                        point_times: Vec::new(),
+                        disappear_at: None,
                     },
                     DrawingStroke {
                         tool: DrawingTool::FilledRect,
@@ -177,6 +185,8 @@ fn test_compositor_renders_video_moving_image_text_and_drawings_at_multiple_reso
                         width_rel: 0.01,
                         points: vec![[0.6, 0.4], [0.75, 0.55]],
                         appear_at: 0.0,
+                        point_times: Vec::new(),
+                        disappear_at: None,
                     },
                     DrawingStroke {
                         tool: DrawingTool::FilledEllipse,
@@ -184,9 +194,12 @@ fn test_compositor_renders_video_moving_image_text_and_drawings_at_multiple_reso
                         width_rel: 0.01,
                         points: vec![[0.75, 0.6], [0.9, 0.8]],
                         appear_at: 0.0,
+                        point_times: Vec::new(),
+                        disappear_at: None,
                     },
                 ],
                 animate_reveal: false,
+                playback_speed: 1.0,
             }),
         },
     );
@@ -552,4 +565,217 @@ fn test_collapsible_scene_groups_behavior_and_persistence() {
     assert_eq!(project.tracks.len(), track_count_before);
     assert_eq!(project.scene_groups.len(), 1);
     assert!(project.tracks[0].scene_group_id.is_none());
+}
+
+#[test]
+fn test_timed_drawing_recording_replay_speed_undo_and_split() {
+    use rust_video_editor::compositor::rasterize_drawing;
+    use rust_video_editor::ui::EditorApp;
+
+    // 1. Test real-time (1.0x), sped-up (2.0x), and slowed-down (0.5x) timed freehand & shape replay
+    let mut props = DrawingProperties {
+        strokes: vec![
+            // Freehand stroke drawn from t=1.0s to t=3.0s across the middle row (y=0.5, x=0.1 -> 0.9)
+            DrawingStroke {
+                tool: DrawingTool::Freehand,
+                color: [255, 40, 40, 255],
+                width_rel: 0.05,
+                points: vec![[0.1, 0.5], [0.5, 0.5], [0.9, 0.5]],
+                appear_at: 1.0,
+                point_times: vec![1.0, 2.0, 3.0],
+                disappear_at: Some(4.5), // Recorded undo/clear at t=4.5s
+            },
+            // Shape stroke dragged dynamically from t=2.0s to t=4.0s
+            DrawingStroke {
+                tool: DrawingTool::FilledRect,
+                color: [40, 220, 90, 255],
+                width_rel: 0.02,
+                points: vec![[0.1, 0.1], [0.3, 0.3], [0.5, 0.35]],
+                appear_at: 2.0,
+                point_times: vec![2.0, 3.0, 4.0],
+                disappear_at: None,
+            },
+        ],
+        animate_reveal: true,
+        playback_speed: 1.0,
+    };
+
+    assert!(props.has_recorded_timing());
+    assert!((props.recorded_duration() - 4.5).abs() < 1e-6);
+
+    let render_at = |p: &DrawingProperties, local_t: f64| -> RgbaFrame {
+        let mut frame = RgbaFrame::new(100, 100, [0, 0, 0, 255]);
+        rasterize_drawing(&mut frame, p, local_t, 6.0, 1.0);
+        frame
+    };
+
+    // At 1.0x real-time:
+    // t=0.5s: nothing drawn yet
+    let f_before = render_at(&props, 0.5);
+    assert_eq!(f_before.get_pixel(10, 50), [0, 0, 0, 255]);
+    assert_eq!(f_before.get_pixel(50, 50), [0, 0, 0, 255]);
+
+    // t=1.5s: interpolated midpoint between x=0.1 (t=1.0) and x=0.5 (t=2.0) => x=0.3 is drawn, x=0.5 is NOT yet drawn
+    let f_quarter = render_at(&props, 1.5);
+    assert!(f_quarter.get_pixel(25, 50)[0] > 200, "Expected red stroke drawn up to x=0.3");
+    assert_eq!(f_quarter.get_pixel(50, 50), [0, 0, 0, 255], "x=0.5 should not be drawn yet at t=1.5s");
+
+    // t=2.5s: x=0.5 is drawn, x=0.7 is drawn (interpolated), x=0.9 is NOT yet drawn; green rect partially dragged (up to x=0.2)
+    let f_mid = render_at(&props, 2.5);
+    assert!(f_mid.get_pixel(50, 50)[0] > 200);
+    assert!(f_mid.get_pixel(65, 50)[0] > 200);
+    assert_eq!(f_mid.get_pixel(90, 50), [0, 0, 0, 255]);
+    assert!(f_mid.get_pixel(15, 15)[1] > 180, "Green rect should have started growing at t=2.5s");
+    assert_eq!(f_mid.get_pixel(45, 25), [0, 0, 0, 255], "Green rect should not have reached x=0.45 yet");
+
+    // t=4.0s: both strokes finished
+    let f_full = render_at(&props, 4.0);
+    assert!(f_full.get_pixel(88, 50)[0] > 200);
+    assert!(f_full.get_pixel(45, 25)[1] > 180);
+
+    // t=4.6s: red stroke disappeared via recorded undo at t=4.5s, green rect remains
+    let f_after_undo = render_at(&props, 4.6);
+    assert_eq!(f_after_undo.get_pixel(50, 50), [0, 0, 0, 255], "Red stroke should disappear at t=4.5s");
+    assert!(f_after_undo.get_pixel(45, 25)[1] > 180, "Green rect should remain visible");
+
+    // 2. Sped-up replay (2.0x): t=1.0s plays recorded eval_time=2.0s; t=2.0s plays eval_time=4.0s; t=2.3s plays eval_time=4.6s
+    props.playback_speed = 2.0;
+    assert!((props.effective_playback_duration() - 2.25).abs() < 1e-6);
+    let f_fast_mid = render_at(&props, 1.0);
+    assert!(f_fast_mid.get_pixel(50, 50)[0] > 200, "At 2.0x speed, x=0.5 should be drawn by t=1.0s");
+    let f_fast_undo = render_at(&props, 2.3);
+    assert_eq!(f_fast_undo.get_pixel(50, 50), [0, 0, 0, 255], "At 2.0x speed, undo at 4.5s occurs at t=2.25s");
+
+    // 3. Slowed-down replay (0.5x): t=3.0s plays eval_time=1.5s (only up to x=0.3!)
+    props.playback_speed = 0.5;
+    assert!((props.effective_playback_duration() - 9.0).abs() < 1e-6);
+    let f_slow = render_at(&props, 3.0);
+    assert!(f_slow.get_pixel(25, 50)[0] > 200);
+    assert_eq!(f_slow.get_pixel(50, 50), [0, 0, 0, 255], "At 0.5x speed, t=3.0s corresponds to eval_time=1.5s");
+
+    // 4. Baking playback speed updates timestamps and resets playback_speed to 1.0
+    props.playback_speed = 2.0;
+    props.bake_playback_speed();
+    assert!((props.playback_speed - 1.0).abs() < 1e-6);
+    assert!((props.strokes[0].appear_at - 0.5).abs() < 1e-6);
+    assert!((props.strokes[0].point_times[2] - 1.5).abs() < 1e-6);
+    assert!((props.strokes[0].disappear_at.unwrap() - 2.25).abs() < 1e-6);
+
+    // 5. Clip splitting mid-stroke preserves visual continuity across the split boundary
+    let mut project = Project::default();
+    let v3 = project.tracks[2].id;
+    let draw_cid = project.alloc_id();
+    project.add_clip_to_track(
+        v3,
+        Clip {
+            id: draw_cid,
+            name: "Timed Sketch".into(),
+            start_time: 0.0,
+            duration: 6.0,
+            source_in: 0.0,
+            transform: Transform::default(),
+            keyframes: Vec::new(),
+            mouse_track_armed: false,
+            transition_in: ClipTransition::default(),
+            transition_out: ClipTransition::default(),
+            content: ClipContent::Drawing(DrawingProperties {
+                strokes: vec![DrawingStroke {
+                    tool: DrawingTool::Freehand,
+                    color: [255, 80, 80, 255],
+                    width_rel: 0.05,
+                    points: vec![[0.1, 0.5], [0.9, 0.5]],
+                    appear_at: 0.0,
+                    point_times: vec![0.0, 4.0],
+                    disappear_at: None,
+                }],
+                animate_reveal: true,
+                playback_speed: 1.0,
+            }),
+        },
+    );
+    let right_id = project.split_clip(draw_cid, 2.0).expect("split drawing clip");
+    let (_, right_clip) = project.find_clip(right_id).unwrap();
+    if let ClipContent::Drawing(right_props) = &right_clip.content {
+        // At right clip's t=0.0 (original t=2.0), the stroke must already reach x=0.5!
+        let f_right_start = render_at(right_props, 0.0);
+        assert!(
+            f_right_start.get_pixel(45, 50)[0] > 200,
+            "Split right clip should preserve drawn portion up to midpoint"
+        );
+        assert_eq!(
+            f_right_start.get_pixel(75, 50),
+            [0, 0, 0, 255],
+            "Split right clip should not draw beyond midpoint at t=0.0"
+        );
+        // At right clip's t=2.0 (original t=4.0), stroke finishes at x=0.9
+        let f_right_end = render_at(right_props, 2.0);
+        assert!(f_right_end.get_pixel(88, 50)[0] > 200);
+    } else {
+        panic!("Expected Drawing clip");
+    }
+
+    // 6. EditorApp drawing recorder workflow (start, commit strokes, record undo/clear, stop)
+    let mut app = EditorApp::new(false);
+    app.drawing_recorder.record_speed = 0.5; // slow-mo canvas -> 2x faster drawing
+    app.start_drawing_recording(None);
+    assert!(app.drawing_recorder.active);
+    let target_cid = app.drawing_recorder.target_clip_id.expect("target clip created");
+
+    // Simulate drawing stroke 1 at playhead 0.5s -> 1.0s
+    app.playhead = 0.5;
+    app.drawing.active_stroke = Some(DrawingStroke {
+        tool: DrawingTool::Freehand,
+        color: [255, 0, 0, 255],
+        width_rel: 0.01,
+        points: vec![[0.1, 0.1], [0.4, 0.4]],
+        appear_at: 0.5,
+        point_times: vec![0.5, 1.0],
+        disappear_at: None,
+    });
+    app.playhead = 1.0;
+    app.commit_active_drawing_stroke();
+    assert_eq!(app.drawing_recorder.recorded_strokes, 1);
+
+    // Record a timed undo at playhead 2.0s
+    app.playhead = 2.0;
+    assert!(app.record_drawing_undo_op());
+    app.stop_drawing_recording();
+    assert!(!app.drawing_recorder.active);
+
+    let (_, rec_clip) = app.project.find_clip(target_cid).unwrap();
+    if let ClipContent::Drawing(rec_props) = &rec_clip.content {
+        assert!(rec_props.animate_reveal);
+        assert_eq!(rec_props.strokes.len(), 1);
+        assert_eq!(rec_props.strokes[0].disappear_at, Some(2.0));
+    } else {
+        panic!("Expected drawing clip");
+    }
+
+    // 7. Backwards-compatible JSON deserialization (legacy DrawingProperties without new fields)
+    let legacy_json = r#"{
+        "strokes": [{
+            "tool": "Line",
+            "color": [255, 255, 255, 255],
+            "width_rel": 0.01,
+            "points": [[0.0, 0.0], [1.0, 1.0]],
+            "appear_at": 0.25
+        }],
+        "animate_reveal": true
+    }"#;
+    let parsed: DrawingProperties =
+        serde_json::from_str(legacy_json).expect("legacy drawing JSON should deserialize");
+    assert!((parsed.playback_speed - 1.0).abs() < 1e-6);
+    assert!(parsed.strokes[0].point_times.is_empty());
+    assert_eq!(parsed.strokes[0].disappear_at, None);
+
+    // Round-trip JSON with recorded timing
+    let serialized = project.to_json_bytes().expect("serialize project");
+    let reloaded = Project::from_json_bytes(&serialized).expect("reload project");
+    let (_, reloaded_clip) = reloaded.find_clip(right_id).unwrap();
+    if let ClipContent::Drawing(rp) = &reloaded_clip.content {
+        assert!(rp.has_recorded_timing());
+        assert!((rp.playback_speed - 1.0).abs() < 1e-6);
+    } else {
+        panic!("Expected Drawing clip after round-trip");
+    }
 }

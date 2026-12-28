@@ -93,6 +93,38 @@ impl Default for MouseTrackRecorder {
     }
 }
 
+pub struct DrawingRecorder {
+    pub active: bool,
+    pub target_clip_id: Option<ClipId>,
+    pub use_countdown: bool,
+    pub countdown_remaining: f64,
+    /// Timeline speed multiplier during drawing recording.
+    /// `1.0` = real time, `<1.0` = slow-mo canvas (strokes replay faster), `>1.0` = fast canvas (strokes replay slower).
+    pub record_speed: f64,
+    pub clear_existing_on_start: bool,
+    pub auto_extend_clip: bool,
+    pub recorded_strokes: usize,
+    pub recorded_points: usize,
+    pub recorded_ops: usize,
+}
+
+impl Default for DrawingRecorder {
+    fn default() -> Self {
+        Self {
+            active: false,
+            target_clip_id: None,
+            use_countdown: false,
+            countdown_remaining: 0.0,
+            record_speed: 1.0,
+            clear_existing_on_start: false,
+            auto_extend_clip: true,
+            recorded_strokes: 0,
+            recorded_points: 0,
+            recorded_ops: 0,
+        }
+    }
+}
+
 pub struct DrawingToolState {
     pub tool: DrawingTool,
     pub color: [u8; 4],
@@ -135,6 +167,7 @@ pub struct EditorApp {
     pub show_motion_path: bool,
 
     pub mouse_recorder: MouseTrackRecorder,
+    pub drawing_recorder: DrawingRecorder,
     pub drawing: DrawingToolState,
 
     pub timeline_zoom: f32, // pixels per second
@@ -231,6 +264,7 @@ impl EditorApp {
             },
             show_motion_path: true,
             mouse_recorder: MouseTrackRecorder::default(),
+            drawing_recorder: DrawingRecorder::default(),
             drawing: DrawingToolState::default(),
             timeline_zoom: 95.0,
             snap_enabled: true,
@@ -283,6 +317,12 @@ impl EditorApp {
     }
 
     pub fn stop_playback(&mut self) {
+        if self.mouse_recorder.active {
+            self.stop_mouse_tracking();
+        }
+        if self.drawing_recorder.active {
+            self.stop_drawing_recording();
+        }
         self.is_playing = false;
         self.audio_player.stop();
     }
@@ -290,6 +330,10 @@ impl EditorApp {
     pub fn toggle_playback(&mut self) {
         if self.mouse_recorder.active {
             self.stop_mouse_tracking();
+            return;
+        }
+        if self.drawing_recorder.active {
+            self.stop_drawing_recording();
             return;
         }
         if self.is_playing {
@@ -323,6 +367,9 @@ impl EditorApp {
 
     /// Starts real-time mouse-tracking recording for `clip_id`.
     pub fn start_mouse_tracking(&mut self, clip_id: ClipId) {
+        if self.drawing_recorder.active {
+            self.stop_drawing_recording();
+        }
         let Some((_, clip)) = self.project.find_clip(clip_id) else {
             self.status_toast = "Select an image, video, or text clip first to track mouse.".into();
             return;
@@ -393,6 +440,244 @@ impl EditorApp {
                 );
             }
         }
+        self.dirty_preview = true;
+    }
+
+    /// Starts live timed drawing recording (in real, slowed-down, or sped-up time) onto a drawing clip.
+    /// If `clip_id` is `None`, reuses the selected or active drawing clip at the playhead, or creates a new one.
+    pub fn start_drawing_recording(&mut self, clip_id: Option<ClipId>) {
+        if self.mouse_recorder.active {
+            self.stop_mouse_tracking();
+        }
+        self.drawing.active_stroke = None;
+
+        let mut created_new = false;
+        let target_id = clip_id
+            .filter(|&cid| {
+                self.project
+                    .find_clip(cid)
+                    .map(|(_, c)| matches!(c.content, ClipContent::Drawing(_)))
+                    .unwrap_or(false)
+            })
+            .or_else(|| {
+                self.selected_clip.filter(|&cid| {
+                    self.project
+                        .find_clip(cid)
+                        .map(|(_, c)| matches!(c.content, ClipContent::Drawing(_)))
+                        .unwrap_or(false)
+                })
+            })
+            .or_else(|| {
+                let ph = self.playhead;
+                self.project.tracks.iter().find_map(|t| {
+                    t.clips
+                        .iter()
+                        .find(|c| {
+                            matches!(c.content, ClipContent::Drawing(_)) && c.is_active_at(ph)
+                        })
+                        .map(|c| c.id)
+                })
+            })
+            .unwrap_or_else(|| {
+                created_new = true;
+                self.add_drawing_overlay()
+            });
+
+        if !created_new {
+            self.push_undo();
+        }
+
+        let (clip_start, clip_end) = match self.project.find_clip(target_id) {
+            Some((_, c)) => (c.start_time, c.end_time()),
+            None => return,
+        };
+
+        let clear_existing = self.drawing_recorder.clear_existing_on_start;
+        if let Some((_, clip)) = self.project.find_clip_mut(target_id) {
+            if let ClipContent::Drawing(props) = &mut clip.content {
+                props.animate_reveal = true;
+                if clear_existing {
+                    props.strokes.clear();
+                    props.playback_speed = 1.0;
+                } else if (props.playback_speed - 1.0).abs() > 1e-6 {
+                    props.bake_playback_speed();
+                }
+            }
+        }
+
+        if self.playhead < clip_start || self.playhead >= clip_end - 0.05 {
+            self.playhead = clip_start;
+        }
+
+        self.selected_clip = Some(target_id);
+        self.selected_scene_group = None;
+        self.canvas_mode = CanvasMode::DrawOverlay;
+        self.drawing_recorder.active = true;
+        self.drawing_recorder.target_clip_id = Some(target_id);
+        self.drawing_recorder.recorded_strokes = 0;
+        self.drawing_recorder.recorded_points = 0;
+        self.drawing_recorder.recorded_ops = 0;
+        self.drawing_recorder.countdown_remaining = if self.drawing_recorder.use_countdown {
+            3.0
+        } else {
+            0.0
+        };
+        self.last_frame_instant = Instant::now();
+        self.is_playing = !self.drawing_recorder.use_countdown;
+        if self.is_playing && (self.drawing_recorder.record_speed - 1.0).abs() < 0.01 {
+            self.start_audio_from_playhead();
+        } else {
+            self.audio_player.stop();
+        }
+        self.dirty_preview = true;
+        self.status_toast = format!(
+            "Recording drawing ({:.2}x)... Draw on preview canvas. Press Space or Stop to finish.",
+            self.drawing_recorder.record_speed
+        );
+    }
+
+    /// Commits any in-progress `active_stroke` onto the target drawing clip.
+    pub fn commit_active_drawing_stroke(&mut self) {
+        let Some(mut stroke) = self.drawing.active_stroke.take() else {
+            return;
+        };
+        let is_recording = self.drawing_recorder.active;
+        let target_draw_id = if is_recording {
+            self.drawing_recorder.target_clip_id
+        } else {
+            None
+        }
+        .filter(|&cid| {
+            self.project
+                .find_clip(cid)
+                .map(|(_, c)| matches!(c.content, ClipContent::Drawing(_)))
+                .unwrap_or(false)
+        })
+        .or_else(|| {
+            self.selected_clip.filter(|&cid| {
+                self.project
+                    .find_clip(cid)
+                    .map(|(_, c)| matches!(c.content, ClipContent::Drawing(_)))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or_else(|| self.add_drawing_overlay());
+
+        if !is_recording {
+            self.push_undo();
+        }
+
+        let playhead = self.playhead;
+        if let Some((_, clip)) = self.project.find_clip_mut(target_draw_id) {
+            let local_t = (playhead - clip.start_time).max(0.0);
+            if is_recording {
+                let end_t = local_t.max(
+                    stroke
+                        .point_times
+                        .last()
+                        .copied()
+                        .unwrap_or(stroke.appear_at),
+                );
+                if stroke.points.len() == 1 {
+                    stroke.points.push(stroke.points[0]);
+                    if stroke.point_times.len() == 1 {
+                        stroke.point_times.push(end_t);
+                    }
+                }
+                if let ClipContent::Drawing(props) = &mut clip.content {
+                    props.animate_reveal = true;
+                    props.strokes.push(stroke);
+                }
+                self.drawing_recorder.recorded_strokes += 1;
+                self.drawing_recorder.recorded_ops += 1;
+            } else {
+                if stroke.points.len() == 1 {
+                    stroke.points.push(stroke.points[0]);
+                }
+                stroke.appear_at = local_t;
+                stroke.point_times.clear();
+                stroke.disappear_at = None;
+                if let ClipContent::Drawing(props) = &mut clip.content {
+                    props.strokes.push(stroke);
+                }
+            }
+        }
+        self.dirty_preview = true;
+    }
+
+    /// Records a timed "Undo Last Stroke" operation at the current playhead during drawing recording.
+    pub fn record_drawing_undo_op(&mut self) -> bool {
+        if !self.drawing_recorder.active {
+            return false;
+        }
+        let Some(cid) = self.drawing_recorder.target_clip_id else {
+            return false;
+        };
+        let playhead = self.playhead;
+        if let Some((_, clip)) = self.project.find_clip_mut(cid) {
+            let local_t = (playhead - clip.start_time).max(0.0);
+            if let ClipContent::Drawing(props) = &mut clip.content {
+                if let Some(stroke) = props
+                    .strokes
+                    .iter_mut()
+                    .rev()
+                    .find(|s| s.appear_at <= local_t && s.disappear_at.is_none())
+                {
+                    stroke.disappear_at = Some(local_t);
+                    self.drawing_recorder.recorded_ops += 1;
+                    self.dirty_preview = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Records a timed "Clear Canvas" operation at the current playhead during drawing recording.
+    pub fn record_drawing_clear_op(&mut self) -> usize {
+        if !self.drawing_recorder.active {
+            return 0;
+        }
+        let Some(cid) = self.drawing_recorder.target_clip_id else {
+            return 0;
+        };
+        let playhead = self.playhead;
+        let mut cleared = 0usize;
+        if let Some((_, clip)) = self.project.find_clip_mut(cid) {
+            let local_t = (playhead - clip.start_time).max(0.0);
+            if let ClipContent::Drawing(props) = &mut clip.content {
+                for stroke in &mut props.strokes {
+                    if stroke.appear_at <= local_t && stroke.disappear_at.is_none() {
+                        stroke.disappear_at = Some(local_t);
+                        cleared += 1;
+                    }
+                }
+            }
+        }
+        if cleared > 0 {
+            self.drawing_recorder.recorded_ops += 1;
+            self.dirty_preview = true;
+        }
+        cleared
+    }
+
+    pub fn stop_drawing_recording(&mut self) {
+        if !self.drawing_recorder.active {
+            return;
+        }
+        if self.drawing.active_stroke.is_some() {
+            self.commit_active_drawing_stroke();
+        }
+        self.drawing_recorder.active = false;
+        self.is_playing = false;
+        self.audio_player.stop();
+
+        let strokes = self.drawing_recorder.recorded_strokes;
+        let ops = self.drawing_recorder.recorded_ops;
+        let spd = self.drawing_recorder.record_speed;
+        self.status_toast = format!(
+            "Drawing recording stopped: recorded {strokes} stroke(s) ({ops} op(s)) at {spd:.2}x."
+        );
         self.dirty_preview = true;
     }
 
@@ -737,8 +1022,13 @@ impl EditorApp {
             if i.key_pressed(egui::Key::Space) {
                 self.toggle_playback();
             }
-            if i.key_pressed(egui::Key::Escape) && self.mouse_recorder.active {
-                self.stop_mouse_tracking();
+            if i.key_pressed(egui::Key::Escape) {
+                if self.mouse_recorder.active {
+                    self.stop_mouse_tracking();
+                }
+                if self.drawing_recorder.active {
+                    self.stop_drawing_recording();
+                }
             }
             if i.key_pressed(egui::Key::ArrowLeft) {
                 let dt = 1.0 / self.project.fps.max(1.0);
@@ -779,6 +1069,13 @@ impl EditorApp {
                     self.start_mouse_tracking(cid);
                 }
             }
+            if i.key_pressed(egui::Key::D) && !i.modifiers.command {
+                if self.drawing_recorder.active {
+                    self.stop_drawing_recording();
+                } else {
+                    self.start_drawing_recording(None);
+                }
+            }
             if i.modifiers.command && i.key_pressed(egui::Key::Z) {
                 if let Some(prev) = self.undo.undo(self.project.clone()) {
                     self.project = prev;
@@ -817,9 +1114,24 @@ impl EditorApp {
             return;
         }
 
+        if self.drawing_recorder.active && self.drawing_recorder.countdown_remaining > 0.0 {
+            self.drawing_recorder.countdown_remaining -= dt;
+            if self.drawing_recorder.countdown_remaining <= 0.0 {
+                self.drawing_recorder.countdown_remaining = 0.0;
+                self.is_playing = true;
+                if (self.drawing_recorder.record_speed - 1.0).abs() < 0.01 {
+                    self.start_audio_from_playhead();
+                }
+            }
+            ctx.request_repaint();
+            return;
+        }
+
         if self.is_playing {
             let speed = if self.mouse_recorder.active {
                 self.mouse_recorder.record_speed
+            } else if self.drawing_recorder.active {
+                self.drawing_recorder.record_speed.clamp(0.05, 16.0)
             } else {
                 1.0
             };
@@ -834,6 +1146,25 @@ impl EditorApp {
                             self.playhead = clip.end_time();
                             self.stop_mouse_tracking();
                         }
+                    }
+                }
+            } else if self.drawing_recorder.active {
+                if let Some(cid) = self.drawing_recorder.target_clip_id {
+                    let auto_extend = self.drawing_recorder.auto_extend_clip;
+                    let playhead = self.playhead;
+                    let mut should_stop_at: Option<f64> = None;
+                    if let Some((_, clip)) = self.project.find_clip_mut(cid) {
+                        if playhead >= clip.end_time() {
+                            if auto_extend {
+                                clip.duration = (playhead - clip.start_time + 0.05).max(clip.duration);
+                            } else {
+                                should_stop_at = Some(clip.end_time());
+                            }
+                        }
+                    }
+                    if let Some(end_t) = should_stop_at {
+                        self.playhead = end_t;
+                        self.stop_drawing_recording();
                     }
                 }
             } else {
@@ -1610,6 +1941,8 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
                         width_rel: 0.009,
                         points: vec![[0.68, 0.78], [0.54, 0.44]],
                         appear_at: 0.0,
+                        point_times: Vec::new(),
+                        disappear_at: None,
                     },
                     DrawingStroke {
                         tool: DrawingTool::Ellipse,
@@ -1617,9 +1950,12 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
                         width_rel: 0.008,
                         points: vec![[0.42, 0.27], [0.58, 0.46]],
                         appear_at: 0.5,
+                        point_times: Vec::new(),
+                        disappear_at: None,
                     },
                 ],
                 animate_reveal: false,
+                playback_speed: 1.0,
             }),
         },
     );

@@ -20,9 +20,11 @@ A cross-platform graphical non-linear video editor written in Rust for **Linux**
 - **Text Layers**
   - Multiline text overlays rendered with TrueType fonts (`ab_glyph`), using cross-platform bundled fonts plus detected Linux/Windows system fonts.
   - Configurable size, alignment (Left/Center/Right), color, outline/stroke, background box, opacity, and full keyframe animation.
-- **Simple Drawing Overlays**
+- **Simple Drawing Overlays & Timed Drawing Recording**
   - Draw directly onto the live video preview canvas with **Brush (Freehand)**, **Highlighter**, **Line**, **Arrow**, **Rectangle**, **Filled Rect**, **Circle / Ellipse**, and **Filled Ellipse**.
-  - Custom colors, quick swatches, brush width, undo/clear strokes, layer opacity, and optional progressive stroke reveal animation.
+  - **Record Drawing Operations (`D` or "Rec Draw" button)**: plays the timeline in **real time (`1.0x`)**, **slow motion (`0.25x`, `0.5x`)**, or **sped-up time (`1.5x`, `2.0x`, `4.0x`, or custom)** with optional 3-second countdown and auto-extending clips, capturing per-point brush/shape trajectories as well as timed Undo Stroke and Clear Canvas operations.
+  - Adjust **Drawing Playback Speed (`0.1x`–`10x`)** after recording to create sped-up timelapses or slowed-down reveals, fit clip duration to the recording, bake speed into timestamps, or switch back to static overlays.
+  - Custom colors, quick swatches, brush width, undo/clear strokes, layer opacity, and seamless mid-stroke clip splitting.
 - **Multi-Resolution Export**
   - Presets: **4K UHD (3840x2160)**, **1440p QHD**, **1080p Full HD**, **720p HD**, **480p SD**, **360p Web**, **Vertical 1080x1920 (9:16)**, **Vertical 720x1280**, **Square 1080x1080**, **Cinema 2K DCI**, and **Custom W x H**, with 24/25/30/50/60 FPS.
   - **Built-in pure-Rust exporters** (no external tools required): **AVI (MJPEG + 16-bit stereo PCM audio)**, **Animated GIF**, and **PNG Sequence + WAV**.
@@ -65,8 +67,9 @@ Pushing to `main`, `master`, or `video-editor` (or triggering the workflow manua
 
 | Shortcut | Action |
 |---|---|
-| `Space` | Play / Pause (or Stop Mouse Recording) |
+| `Space` | Play / Pause (or Stop Mouse / Drawing Recording) |
 | `R` | Start / Stop Mouse-Tracking Recording on selected visual clip |
+| `D` | Start / Stop Timed Drawing Recording on drawing overlay |
 | `Left` / `Right` | Step 1 frame backward / forward |
 | `Home` / `End` | Jump to start / end |
 | `S` | Split selected clip at playhead |

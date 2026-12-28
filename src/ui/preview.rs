@@ -7,13 +7,18 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         if ui
             .selectable_label(
-                app.canvas_mode == CanvasMode::SelectAndMove && !app.mouse_recorder.active,
+                app.canvas_mode == CanvasMode::SelectAndMove
+                    && !app.mouse_recorder.active
+                    && !app.drawing_recorder.active,
                 "Move / Select",
             )
             .clicked()
         {
             if app.mouse_recorder.active {
                 app.stop_mouse_tracking();
+            }
+            if app.drawing_recorder.active {
+                app.stop_drawing_recording();
             }
             app.canvas_mode = CanvasMode::SelectAndMove;
         }
@@ -55,10 +60,10 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
 
         ui.separator();
 
-        // Prominent Mouse-Tracking Recording button!
+        // Prominent Mouse-Tracking & Timed Drawing Recording buttons!
         if app.mouse_recorder.active {
             let stop_btn = egui::Button::new(
-                egui::RichText::new("STOP Mouse Recording")
+                egui::RichText::new("STOP Mouse Rec")
                     .strong()
                     .color(egui::Color32::WHITE),
             )
@@ -70,6 +75,38 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                 egui::RichText::new(format!("{} pts", app.mouse_recorder.recorded_samples))
                     .strong()
                     .color(egui::Color32::from_rgb(255, 110, 110)),
+            );
+        } else if app.drawing_recorder.active {
+            let stop_btn = egui::Button::new(
+                egui::RichText::new("STOP Draw Rec")
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(egui::Color32::from_rgb(215, 45, 130));
+            if ui.add(stop_btn).clicked() {
+                app.stop_drawing_recording();
+            }
+            if ui
+                .small_button("Undo Stroke")
+                .on_hover_text("Record an undo operation at the current timestamp")
+                .clicked()
+            {
+                app.record_drawing_undo_op();
+            }
+            if ui
+                .small_button("Clear")
+                .on_hover_text("Record clearing all visible strokes at the current timestamp")
+                .clicked()
+            {
+                app.record_drawing_clear_op();
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} strokes ({:.2}x)",
+                    app.drawing_recorder.recorded_strokes, app.drawing_recorder.record_speed
+                ))
+                .strong()
+                .color(egui::Color32::from_rgb(255, 145, 220)),
             );
         } else {
             let track_target = app
@@ -90,7 +127,7 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                     })
                 });
             let rec_btn = egui::Button::new(
-                egui::RichText::new("Record Mouse Track (R)")
+                egui::RichText::new("Rec Mouse (R)")
                     .strong()
                     .color(egui::Color32::WHITE),
             )
@@ -106,6 +143,22 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                     app.selected_clip = Some(cid);
                     app.start_mouse_tracking(cid);
                 }
+            }
+
+            let draw_rec_btn = egui::Button::new(
+                egui::RichText::new("Rec Draw (D)")
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(egui::Color32::from_rgb(165, 54, 178));
+            if ui
+                .add(draw_rec_btn)
+                .on_hover_text(
+                    "Plays timeline at real, slowed-down, or sped-up speed while recording drawing strokes & operations live!",
+                )
+                .clicked()
+            {
+                app.start_drawing_recording(None);
             }
         }
 
@@ -168,9 +221,11 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
         );
     }
 
-    // Border around canvas (red pulsing border when recording mouse tracking!)
+    // Border around canvas (pulsing/accented when recording mouse tracking or timed drawing!)
     let border_stroke = if app.mouse_recorder.active {
         egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(245, 55, 65))
+    } else if app.drawing_recorder.active {
+        egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(235, 55, 165))
     } else if app.canvas_mode == CanvasMode::DrawOverlay {
         egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(185, 115, 255))
     } else {
@@ -265,8 +320,133 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
             egui::FontId::proportional(13.0),
             egui::Color32::WHITE,
         );
+    } else if app.drawing_recorder.active {
+        // 2. LIVE TIMED DRAWING RECORDING MODE
+        if app.drawing_recorder.countdown_remaining > 0.0 {
+            let secs = app.drawing_recorder.countdown_remaining.ceil() as i32;
+            ui.painter().rect_filled(
+                canvas_rect,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+            );
+            ui.painter().text(
+                canvas_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("Get Ready to Draw... {secs}"),
+                egui::FontId::proportional(38.0),
+                egui::Color32::from_rgb(255, 195, 245),
+            );
+        } else {
+            let clip_start = app
+                .drawing_recorder
+                .target_clip_id
+                .and_then(|cid| app.project.find_clip(cid))
+                .map(|(_, c)| c.start_time)
+                .unwrap_or(0.0);
+            let local_t = (app.playhead - clip_start).max(0.0);
+
+            if canvas_resp.drag_started() {
+                if let Some(pos) = canvas_resp.interact_pointer_pos() {
+                    let p = pos_to_norm(pos);
+                    app.drawing.active_stroke = Some(DrawingStroke {
+                        tool: app.drawing.tool,
+                        color: app.drawing.color,
+                        width_rel: app.drawing.width_rel,
+                        points: vec![p],
+                        appear_at: local_t,
+                        point_times: vec![local_t],
+                        disappear_at: None,
+                    });
+                    app.drawing_recorder.recorded_points += 1;
+                }
+            }
+            if canvas_resp.dragged() {
+                if let (Some(pos), Some(stroke)) = (
+                    canvas_resp.interact_pointer_pos(),
+                    &mut app.drawing.active_stroke,
+                ) {
+                    let p = pos_to_norm(pos);
+                    let t = local_t.max(
+                        stroke
+                            .point_times
+                            .last()
+                            .copied()
+                            .unwrap_or(stroke.appear_at),
+                    );
+                    let dist = stroke
+                        .points
+                        .last()
+                        .map(|last| {
+                            ((last[0] - p[0]).powi(2) + (last[1] - p[1]).powi(2)).sqrt()
+                        })
+                        .unwrap_or(1.0);
+                    let should_push = match stroke.tool {
+                        DrawingTool::Freehand | DrawingTool::Highlighter => dist > 0.0025,
+                        _ => stroke.points.len() == 1 || dist > 0.0025,
+                    };
+                    if should_push {
+                        stroke.points.push(p);
+                        stroke.point_times.push(t);
+                        app.drawing_recorder.recorded_points += 1;
+                    }
+                }
+            }
+            if let Some(stroke) = &app.drawing.active_stroke {
+                draw_egui_stroke_preview(ui.painter(), stroke, &norm_to_pos, canvas_rect.height());
+            }
+            if canvas_resp.drag_stopped() {
+                if let Some(stroke) = &mut app.drawing.active_stroke {
+                    if let Some(pos) = canvas_resp.interact_pointer_pos() {
+                        let p = pos_to_norm(pos);
+                        let last_t = stroke
+                            .point_times
+                            .last()
+                            .copied()
+                            .unwrap_or(stroke.appear_at);
+                        let t = local_t.max(last_t);
+                        let moved = stroke
+                            .points
+                            .last()
+                            .map(|last| {
+                                ((last[0] - p[0]).powi(2) + (last[1] - p[1]).powi(2)).sqrt()
+                                    > 0.001
+                            })
+                            .unwrap_or(false);
+                        if moved || (stroke.points.len() >= 2 && t > last_t + 0.01) {
+                            stroke.points.push(p);
+                            stroke.point_times.push(t);
+                            app.drawing_recorder.recorded_points += 1;
+                        }
+                    }
+                }
+                app.commit_active_drawing_stroke();
+            }
+        }
+
+        // REC HUD badge
+        let badge_rect = egui::Rect::from_min_size(
+            canvas_rect.min + egui::vec2(10.0, 10.0),
+            egui::vec2(290.0, 26.0),
+        );
+        ui.painter().rect_filled(
+            badge_rect,
+            5.0,
+            egui::Color32::from_rgba_unmultiplied(178, 30, 132, 225),
+        );
+        ui.painter().text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!(
+                "REC  DRAWING ({} strokes, {:.2}x · {})",
+                app.drawing_recorder.recorded_strokes,
+                app.drawing_recorder.record_speed,
+                app.drawing.tool.label()
+            ),
+            egui::FontId::proportional(12.5),
+            egui::Color32::WHITE,
+        );
     } else if app.canvas_mode == CanvasMode::DrawOverlay {
-        // 2. Interactive Drawing Overlay Mode
+        // 3. Interactive Static Drawing Overlay Mode
         if canvas_resp.drag_started() {
             if let Some(pos) = canvas_resp.interact_pointer_pos() {
                 let p = pos_to_norm(pos);
@@ -276,6 +456,8 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                     width_rel: app.drawing.width_rel,
                     points: vec![p],
                     appear_at: 0.0,
+                    point_times: Vec::new(),
+                    disappear_at: None,
                 });
             }
         }
@@ -312,31 +494,7 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
             draw_egui_stroke_preview(ui.painter(), stroke, &norm_to_pos, canvas_rect.height());
         }
         if canvas_resp.drag_stopped() {
-            if let Some(mut stroke) = app.drawing.active_stroke.take() {
-                if stroke.points.len() == 1 {
-                    stroke.points.push(stroke.points[0]);
-                }
-                // Attach to selected or active drawing clip (or auto-create one)
-                let target_draw_id = app
-                    .selected_clip
-                    .filter(|&cid| {
-                        app.project
-                            .find_clip(cid)
-                            .map(|(_, c)| matches!(c.content, ClipContent::Drawing(_)))
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or_else(|| app.add_drawing_overlay());
-
-                app.push_undo();
-                let playhead = app.playhead;
-                if let Some((_, clip)) = app.project.find_clip_mut(target_draw_id) {
-                    stroke.appear_at = (playhead - clip.start_time).max(0.0);
-                    if let ClipContent::Drawing(props) = &mut clip.content {
-                        props.strokes.push(stroke);
-                    }
-                }
-                app.dirty_preview = true;
-            }
+            app.commit_active_drawing_stroke();
         }
     } else {
         // 3. Select / Drag Selected Visual Clip directly on preview canvas
@@ -499,6 +657,19 @@ fn draw_egui_stroke_preview(
                     stroke.points.last().unwrap()[1],
                 );
                 painter.line_segment([p0, p1], egui_stroke);
+                if stroke.tool == DrawingTool::Arrow {
+                    let dx = p1.x - p0.x;
+                    let dy = p1.y - p0.y;
+                    let len = (dx * dx + dy * dy).sqrt();
+                    if len > 2.0 {
+                        let head_len = (width * 2.5).clamp(10.0, len * 0.45);
+                        let angle = dy.atan2(dx);
+                        for a in [angle + 2.55, angle - 2.55] {
+                            let tip = egui::pos2(p1.x + head_len * a.cos(), p1.y + head_len * a.sin());
+                            painter.line_segment([p1, tip], egui_stroke);
+                        }
+                    }
+                }
             }
         }
         DrawingTool::Rect | DrawingTool::FilledRect => {
@@ -524,11 +695,20 @@ fn draw_egui_stroke_preview(
                     stroke.points.last().unwrap()[1],
                 );
                 let rect = egui::Rect::from_two_pos(p0, p1);
-                let r = (rect.width().min(rect.height())) * 0.5;
+                let c = rect.center();
+                let rx = (rect.width() * 0.5).max(1.0);
+                let ry = (rect.height() * 0.5).max(1.0);
+                let segments = 40;
+                let pts: Vec<egui::Pos2> = (0..segments)
+                    .map(|i| {
+                        let theta = (i as f32 / segments as f32) * std::f32::consts::TAU;
+                        egui::pos2(c.x + rx * theta.cos(), c.y + ry * theta.sin())
+                    })
+                    .collect();
                 if stroke.tool == DrawingTool::FilledEllipse {
-                    painter.circle_filled(rect.center(), r, color);
+                    painter.add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
                 } else {
-                    painter.circle_stroke(rect.center(), r, egui_stroke);
+                    painter.add(egui::Shape::closed_line(pts, egui_stroke));
                 }
             }
         }

@@ -651,6 +651,10 @@ impl DrawingTool {
     }
 }
 
+fn default_drawing_playback_speed() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DrawingStroke {
     pub tool: DrawingTool,
@@ -659,15 +663,97 @@ pub struct DrawingStroke {
     pub width_rel: f32,
     /// Points in normalized canvas coordinates [0.0..=1.0, 0.0..=1.0]
     pub points: Vec<[f32; 2]>,
-    /// Optional timestamp (relative to clip start) when stroke was drawn for animated reveal
+    /// Timestamp (relative to clip start in recorded seconds) when stroke starts
     pub appear_at: f64,
+    /// Optional per-point timestamps (matching `points`, in clip-local recorded seconds)
+    /// captured when recording drawing operations in real, sped-up, or slowed-down time.
+    #[serde(default)]
+    pub point_times: Vec<f64>,
+    /// Optional timestamp (in clip-local recorded seconds) when this stroke was undone or cleared
+    /// during a timed recording session.
+    #[serde(default)]
+    pub disappear_at: Option<f64>,
+}
+
+impl DrawingStroke {
+    /// Returns true if this stroke carries recorded timestamps or a timed disappear operation.
+    pub fn has_recorded_timing(&self) -> bool {
+        (!self.point_times.is_empty() && self.point_times.len() == self.points.len())
+            || self.disappear_at.is_some()
+    }
+
+    /// Timestamp when the stroke finishes being drawn (ignoring `disappear_at`).
+    pub fn finish_draw_time(&self) -> f64 {
+        self.point_times
+            .last()
+            .copied()
+            .unwrap_or(self.appear_at)
+            .max(self.appear_at)
+    }
+
+    /// Latest recorded event timestamp on this stroke (including `disappear_at`).
+    pub fn end_time(&self) -> f64 {
+        let draw_end = self.finish_draw_time();
+        self.disappear_at.map(|d| d.max(draw_end)).unwrap_or(draw_end)
+    }
+
+    /// Rescales all recorded timestamps on this stroke by `1.0 / speed_multiplier`
+    /// (`speed_multiplier > 1.0` speeds up, `< 1.0` slows down).
+    pub fn retime_by_speed(&mut self, speed_multiplier: f64) {
+        let speed = speed_multiplier.clamp(0.05, 50.0);
+        self.appear_at = (self.appear_at / speed).max(0.0);
+        for t in &mut self.point_times {
+            *t = (*t / speed).max(0.0);
+        }
+        if let Some(d) = &mut self.disappear_at {
+            *d = (*d / speed).max(0.0);
+        }
+    }
+
+    /// Shifts all recorded timestamps by `delta`, clamping to `>= 0.0`.
+    pub fn shift_timing(&mut self, delta: f64) {
+        self.appear_at = (self.appear_at + delta).max(0.0);
+        for t in &mut self.point_times {
+            *t = (*t + delta).max(0.0);
+        }
+        if let Some(d) = &mut self.disappear_at {
+            *d = (*d + delta).max(0.0);
+        }
+    }
+
+    /// Inserts an interpolated point at `split_t` if `split_t` falls strictly inside a recorded segment.
+    /// Keeps mid-stroke clip splits visually continuous across the cut boundary.
+    pub fn insert_interpolated_point_at(&mut self, split_t: f64) {
+        if self.point_times.len() != self.points.len() || self.points.len() < 2 {
+            return;
+        }
+        let idx = self.point_times.partition_point(|&t| t <= split_t);
+        if idx == 0 || idx >= self.point_times.len() {
+            return;
+        }
+        let t0 = self.point_times[idx - 1];
+        let t1 = self.point_times[idx];
+        let span = t1 - t0;
+        if span <= 1e-6 || (split_t - t0).abs() <= 1e-6 {
+            return;
+        }
+        let frac = ((split_t - t0) / span).clamp(0.0, 1.0) as f32;
+        let p0 = self.points[idx - 1];
+        let p1 = self.points[idx];
+        let mid = [p0[0] + (p1[0] - p0[0]) * frac, p0[1] + (p1[1] - p0[1]) * frac];
+        self.points.insert(idx, mid);
+        self.point_times.insert(idx, split_t);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DrawingProperties {
     pub strokes: Vec<DrawingStroke>,
-    /// When true, strokes reveal progressively based on their `appear_at` timestamp or clip progress
+    /// When true, strokes reveal progressively (using recorded timestamps if present, or evenly across clip progress)
     pub animate_reveal: bool,
+    /// Playback speed multiplier for recorded drawing operations (`1.0` = recorded speed, `> 1.0` = sped up, `< 1.0` = slowed down).
+    #[serde(default = "default_drawing_playback_speed")]
+    pub playback_speed: f64,
 }
 
 impl Default for DrawingProperties {
@@ -675,7 +761,52 @@ impl Default for DrawingProperties {
         Self {
             strokes: Vec::new(),
             animate_reveal: false,
+            playback_speed: 1.0,
         }
+    }
+}
+
+impl DrawingProperties {
+    /// Returns true if any stroke has per-point recorded timing or a timed erase/clear timestamp.
+    pub fn has_recorded_timing(&self) -> bool {
+        self.strokes.iter().any(|s| s.has_recorded_timing())
+    }
+
+    /// Returns the total recorded span (in unscaled recorded seconds) across all strokes.
+    pub fn recorded_duration(&self) -> f64 {
+        self.strokes
+            .iter()
+            .map(|s| s.end_time())
+            .fold(0.0_f64, f64::max)
+    }
+
+    /// Returns how long the recorded drawing takes to play back at the current `playback_speed`.
+    pub fn effective_playback_duration(&self) -> f64 {
+        let speed = self.playback_speed.clamp(0.05, 50.0);
+        self.recorded_duration() / speed
+    }
+
+    /// Bakes `playback_speed` directly into stroke timestamps and resets `playback_speed` to `1.0`.
+    pub fn bake_playback_speed(&mut self) {
+        let speed = self.playback_speed.clamp(0.05, 50.0);
+        if (speed - 1.0).abs() > 1e-6 {
+            for s in &mut self.strokes {
+                s.retime_by_speed(speed);
+            }
+        }
+        self.playback_speed = 1.0;
+    }
+
+    /// Removes recorded timing and converts the drawing into a static overlay reflecting its final state.
+    pub fn clear_recorded_timing(&mut self) {
+        self.strokes.retain(|s| s.disappear_at.is_none());
+        for s in &mut self.strokes {
+            s.appear_at = 0.0;
+            s.point_times.clear();
+            s.disappear_at = None;
+        }
+        self.playback_speed = 1.0;
+        self.animate_reveal = false;
     }
 }
 
@@ -1257,6 +1388,12 @@ impl Project {
         if !orig.keyframes.is_empty() {
             left.upsert_keyframe(left_dur, mid_transform, Easing::Linear);
         }
+        if let ClipContent::Drawing(props) = &mut left.content {
+            if props.animate_reveal && props.has_recorded_timing() {
+                let cut_rec_t = left_dur * props.playback_speed.clamp(0.05, 50.0);
+                props.strokes.retain(|s| s.appear_at <= cut_rec_t + 1e-4);
+            }
+        }
 
         let mut right = orig;
         right.id = new_id;
@@ -1285,6 +1422,18 @@ impl Project {
             );
         }
         right.keyframes = right_kfs;
+        if let ClipContent::Drawing(props) = &mut right.content {
+            if props.animate_reveal && props.has_recorded_timing() {
+                let cut_rec_t = left_dur * props.playback_speed.clamp(0.05, 50.0);
+                props
+                    .strokes
+                    .retain(|s| !s.disappear_at.is_some_and(|d| d <= cut_rec_t + 1e-4));
+                for s in &mut props.strokes {
+                    s.insert_interpolated_point_at(cut_rec_t);
+                    s.shift_timing(-cut_rec_t);
+                }
+            }
+        }
 
         self.tracks[ti].clips[ci] = left;
         self.tracks[ti].clips.insert(ci + 1, right);

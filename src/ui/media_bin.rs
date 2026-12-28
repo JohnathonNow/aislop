@@ -255,6 +255,34 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
         {
             app.drawing.width_rel = thickness_px / 1000.0;
         }
+        ui.horizontal_wrapped(|ui| {
+            if app.drawing_recorder.active {
+                let stop_btn = egui::Button::new(
+                    egui::RichText::new("Stop Draw Rec")
+                        .small()
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(egui::Color32::from_rgb(215, 45, 130));
+                if ui.add(stop_btn).clicked() {
+                    app.stop_drawing_recording();
+                }
+            } else {
+                let rec_btn = egui::Button::new(
+                    egui::RichText::new("Record Draw (D)")
+                        .small()
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(egui::Color32::from_rgb(165, 54, 178));
+                if ui.add(rec_btn).clicked() {
+                    app.start_drawing_recording(None);
+                }
+            }
+            for (lbl, spd) in [("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0)] {
+                ui.selectable_value(&mut app.drawing_recorder.record_speed, spd, lbl);
+            }
+        });
         ui.separator();
     }
 

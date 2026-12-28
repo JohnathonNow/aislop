@@ -61,6 +61,10 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut split_requested = false;
     let mut start_mouse_track_requested = false;
     let mut stop_mouse_track_requested = false;
+    let mut start_draw_record_requested = false;
+    let mut stop_draw_record_requested = false;
+    let mut record_draw_undo_requested = false;
+    let mut record_draw_clear_requested = false;
     let mut seek_to_time: Option<f64> = None;
 
     let playhead = app.playhead;
@@ -579,17 +583,210 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                         changed = true;
                     }
 
-                    if ui
-                        .checkbox(
-                            &mut props.animate_reveal,
-                            "Animate strokes drawing progressively",
-                        )
-                        .changed()
-                    {
+                    let has_recorded = props.has_recorded_timing();
+                    let reveal_label = if has_recorded {
+                        "Play recorded drawing timing"
+                    } else {
+                        "Animate strokes drawing progressively"
+                    };
+                    if ui.checkbox(&mut props.animate_reveal, reveal_label).changed() {
                         changed = true;
                     }
 
+                    ui.add_space(4.0);
+                    let is_recording_this = app.drawing_recorder.active
+                        && app.drawing_recorder.target_clip_id == Some(clip_id);
+
+                    // Dedicated Timed Drawing Recorder section
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new("Timed Drawing Recorder")
+                            .strong()
+                            .color(egui::Color32::from_rgb(235, 140, 255)),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "Record drawing strokes and undo/clear operations live while the timeline runs in real, slow-motion, or sped-up time.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                        ui.add_space(4.0);
+
+                        if is_recording_this {
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 28.0],
+                                    egui::Button::new(
+                                        egui::RichText::new("STOP Recording Drawing")
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(egui::Color32::from_rgb(215, 45, 130)),
+                                )
+                                .clicked()
+                            {
+                                stop_draw_record_requested = true;
+                            }
+                        } else if ui
+                            .add_sized(
+                                [ui.available_width(), 28.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Record Drawing (D)")
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(egui::Color32::from_rgb(165, 54, 178)),
+                            )
+                            .clicked()
+                        {
+                            start_draw_record_requested = true;
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Record Speed:");
+                            for (lbl, spd) in [
+                                ("0.25x", 0.25),
+                                ("0.5x", 0.5),
+                                ("1.0x", 1.0),
+                                ("1.5x", 1.5),
+                                ("2.0x", 2.0),
+                                ("4.0x", 4.0),
+                            ] {
+                                ui.selectable_value(
+                                    &mut app.drawing_recorder.record_speed,
+                                    spd,
+                                    lbl,
+                                );
+                            }
+                            ui.add(
+                                egui::DragValue::new(&mut app.drawing_recorder.record_speed)
+                                    .speed(0.05)
+                                    .range(0.1..=8.0)
+                                    .suffix("x"),
+                            );
+                        });
+                        let rec_spd = app.drawing_recorder.record_speed.clamp(0.1, 8.0);
+                        let speed_hint = if (rec_spd - 1.0).abs() < 0.01 {
+                            "Real-time: 1.0s drawing = 1.0s on timeline.".to_string()
+                        } else if rec_spd < 1.0 {
+                            format!(
+                                "Slow-mo timeline ({rec_spd:.2}x) → drawing replays {:.2}x faster.",
+                                1.0 / rec_spd
+                            )
+                        } else {
+                            format!(
+                                "Fast timeline ({rec_spd:.2}x) → drawing replays {:.2}x slower.",
+                                1.0 / rec_spd
+                            )
+                        };
+                        ui.label(egui::RichText::new(speed_hint).small().weak());
+
+                        ui.checkbox(
+                            &mut app.drawing_recorder.use_countdown,
+                            "3-second countdown before recording",
+                        );
+                        ui.checkbox(
+                            &mut app.drawing_recorder.clear_existing_on_start,
+                            "Clear existing strokes on start",
+                        );
+                        ui.checkbox(
+                            &mut app.drawing_recorder.auto_extend_clip,
+                            "Auto-extend clip duration while recording",
+                        );
+                    });
+
+                    // Post-recording Playback Speed & Retiming Controls
+                    if has_recorded || props.animate_reveal {
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new("Drawing Playback Speed")
+                                .strong()
+                                .color(egui::Color32::from_rgb(135, 225, 255)),
+                        )
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for (lbl, spd) in [
+                                    ("0.25x", 0.25),
+                                    ("0.5x", 0.5),
+                                    ("1.0x", 1.0),
+                                    ("1.5x", 1.5),
+                                    ("2.0x", 2.0),
+                                    ("4.0x", 4.0),
+                                ] {
+                                    if ui
+                                        .selectable_value(&mut props.playback_speed, spd, lbl)
+                                        .clicked()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut props.playback_speed, 0.1..=10.0)
+                                        .text("Replay Speed")
+                                        .suffix("x")
+                                        .logarithmic(true),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if has_recorded {
+                                let rec_dur = props.recorded_duration();
+                                let play_dur = props.effective_playback_duration();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Recorded span: {rec_dur:.2}s → Plays in: {play_dur:.2}s"
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .small_button("Fit Clip Duration")
+                                        .on_hover_text(
+                                            "Adjusts this clip's duration to match the recorded drawing playback length",
+                                        )
+                                        .clicked()
+                                    {
+                                        clip.duration = play_dur.max(0.5);
+                                        changed = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            (props.playback_speed - 1.0).abs() > 0.01,
+                                            egui::Button::new("Bake Speed").small(),
+                                        )
+                                        .on_hover_text(
+                                            "Applies current replay speed directly into stroke timestamps and resets speed to 1.0x",
+                                        )
+                                        .clicked()
+                                    {
+                                        props.bake_playback_speed();
+                                        changed = true;
+                                    }
+                                    if ui
+                                        .small_button("Make Static")
+                                        .on_hover_text(
+                                            "Flattens recorded timing into a static drawing overlay",
+                                        )
+                                        .clicked()
+                                    {
+                                        props.clear_recorded_timing();
+                                        changed = true;
+                                    }
+                                });
+                            }
+                        });
+                    }
+
                     if app.canvas_mode != CanvasMode::DrawOverlay {
+                        ui.add_space(4.0);
                         if ui.button("Activate Draw Mode on Canvas").clicked() {
                             app.canvas_mode = CanvasMode::DrawOverlay;
                         }
@@ -621,21 +818,68 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                     }
 
                     ui.add_space(6.0);
-                    ui.label(format!("Strokes in Layer: {}", props.strokes.len()));
+                    let erased_count = props
+                        .strokes
+                        .iter()
+                        .filter(|s| s.disappear_at.is_some())
+                        .count();
+                    let stroke_summary = if erased_count > 0 {
+                        format!(
+                            "Strokes in Layer: {} ({} timed-erased)",
+                            props.strokes.len(),
+                            erased_count
+                        )
+                    } else {
+                        format!("Strokes in Layer: {}", props.strokes.len())
+                    };
+                    ui.label(stroke_summary);
                     ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(!props.strokes.is_empty(), egui::Button::new("Undo Stroke"))
-                            .clicked()
-                        {
-                            props.strokes.pop();
-                            changed = true;
-                        }
-                        if ui
-                            .add_enabled(!props.strokes.is_empty(), egui::Button::new("Clear All"))
-                            .clicked()
-                        {
-                            props.strokes.clear();
-                            changed = true;
+                        if is_recording_this {
+                            if ui
+                                .add_enabled(
+                                    !props.strokes.is_empty(),
+                                    egui::Button::new("Record Undo Stroke"),
+                                )
+                                .on_hover_text(
+                                    "Records hiding the latest visible stroke at the current playhead time",
+                                )
+                                .clicked()
+                            {
+                                record_draw_undo_requested = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    !props.strokes.is_empty(),
+                                    egui::Button::new("Record Clear"),
+                                )
+                                .on_hover_text(
+                                    "Records clearing all visible strokes at the current playhead time",
+                                )
+                                .clicked()
+                            {
+                                record_draw_clear_requested = true;
+                            }
+                        } else {
+                            if ui
+                                .add_enabled(
+                                    !props.strokes.is_empty(),
+                                    egui::Button::new("Undo Stroke"),
+                                )
+                                .clicked()
+                            {
+                                props.strokes.pop();
+                                changed = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    !props.strokes.is_empty(),
+                                    egui::Button::new("Clear All"),
+                                )
+                                .clicked()
+                            {
+                                props.strokes.clear();
+                                changed = true;
+                            }
                         }
                     });
                 }
@@ -703,6 +947,18 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if stop_mouse_track_requested {
         app.stop_mouse_tracking();
+    }
+    if start_draw_record_requested {
+        app.start_drawing_recording(Some(clip_id));
+    }
+    if stop_draw_record_requested {
+        app.stop_drawing_recording();
+    }
+    if record_draw_undo_requested {
+        app.record_drawing_undo_op();
+    }
+    if record_draw_clear_requested {
+        app.record_drawing_clear_op();
     }
 }
 
