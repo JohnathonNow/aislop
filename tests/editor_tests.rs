@@ -1,11 +1,16 @@
 use rust_video_editor::audio::mix_audio_range;
-use rust_video_editor::compositor::{composite_transition, render_frame, FontRegistry};
+use rust_video_editor::compositor::{
+    apply_chroma_key, composite_transition, render_frame, sample_clip_source_color, FontRegistry,
+};
 use rust_video_editor::export::{export_project_sync, ExportProgress, IncrementalExporter};
-use rust_video_editor::media::{decode_mjpeg_avi, decode_mjpeg_avi_bytes, MediaCache, RgbaFrame};
+use rust_video_editor::media::{
+    decode_mjpeg_avi, decode_mjpeg_avi_bytes, generate_greenscreen_demo_frame, MediaCache,
+    RgbaFrame,
+};
 use rust_video_editor::model::{
-    Clip, ClipContent, ClipTransition, DrawingProperties, DrawingStroke, DrawingTool, Easing,
-    ExportFormat, ExportSettings, MotionKeyframe, Project, ResolutionPreset, TextProperties,
-    Transform, TransitionKind,
+    AudioProperties, ChromaKeyFilter, Clip, ClipContent, ClipTransition, DrawingProperties,
+    DrawingStroke, DrawingTool, Easing, ExportFormat, ExportSettings, MediaAsset, MediaKind,
+    MotionKeyframe, Project, ResolutionPreset, TextProperties, Transform, TransitionKind,
 };
 use rust_video_editor::ui::build_demo_project;
 use std::path::PathBuf;
@@ -23,6 +28,7 @@ fn test_keyframe_motion_and_mouse_path_processing() {
         mouse_track_armed: true,
         transition_in: ClipTransition::default(),
         transition_out: ClipTransition::default(),
+        chroma_key: ChromaKeyFilter::default(),
         content: ClipContent::Image { asset_id: 10 },
     };
 
@@ -101,6 +107,7 @@ fn test_clip_split_preserves_keyframes_and_timing() {
             mouse_track_armed: false,
             transition_in: ClipTransition::new(TransitionKind::CrossDissolve, 0.5),
             transition_out: ClipTransition::new(TransitionKind::DipToBlack, 0.5),
+            chroma_key: ChromaKeyFilter::default(),
             content: ClipContent::Text(TextProperties::default()),
         },
     );
@@ -141,6 +148,7 @@ fn test_compositor_renders_video_moving_image_text_and_drawings_at_multiple_reso
             mouse_track_armed: false,
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
+            chroma_key: ChromaKeyFilter::default(),
             content: ClipContent::Drawing(DrawingProperties {
                 strokes: vec![
                     DrawingStroke {
@@ -678,6 +686,7 @@ fn test_timed_drawing_recording_replay_speed_undo_and_split() {
             mouse_track_armed: false,
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
+            chroma_key: ChromaKeyFilter::default(),
             content: ClipContent::Drawing(DrawingProperties {
                 strokes: vec![DrawingStroke {
                     tool: DrawingTool::Freehand,
@@ -778,4 +787,575 @@ fn test_timed_drawing_recording_replay_speed_undo_and_split() {
     } else {
         panic!("Expected Drawing clip after round-trip");
     }
+}
+
+#[test]
+fn test_chromakey_filter_despill_feather_compositing_eyedropper_and_persistence() {
+    use rust_video_editor::ui::EditorApp;
+    use std::sync::Arc;
+
+    // 1. Direct pixel-level chromakey test: studio green, bright green, skin tone, red, white, black, and green-spilled gray
+    let mut frame = RgbaFrame::new(8, 2, [0, 210, 40, 255]);
+    let pixels: [[u8; 4]; 8] = [
+        [0, 210, 40, 255],   // 0: exact key green -> transparent
+        [0, 255, 0, 255],    // 1: pure digital green -> transparent
+        [0, 177, 64, 255],   // 2: studio green -> transparent
+        [220, 175, 145, 255],// 3: skin tone -> opaque & untouched
+        [210, 45, 55, 255],  // 4: red foreground -> opaque & untouched
+        [255, 255, 255, 255],// 5: pure white -> opaque
+        [0, 0, 0, 255],      // 6: pure black -> opaque
+        [125, 145, 125, 255],// 7: mildly green-spilled gray hair -> opaque & despilled toward neutral gray
+    ];
+    for y in 0..2 {
+        for (x, px) in pixels.iter().enumerate() {
+            let idx = (y * 8 + x) * 4;
+            frame.data[idx..idx + 4].copy_from_slice(px);
+        }
+    }
+
+    let filter = ChromaKeyFilter {
+        spill_suppression: 1.0,
+        ..ChromaKeyFilter::green_screen()
+    };
+    let keyed = apply_chroma_key(&frame, &filter);
+
+    assert_eq!(keyed.get_pixel(0, 0)[3], 0, "Exact green should be transparent");
+    assert_eq!(keyed.get_pixel(1, 0)[3], 0, "Pure digital green should be transparent");
+    assert_eq!(keyed.get_pixel(2, 0)[3], 0, "Studio green should be transparent");
+    assert_eq!(keyed.get_pixel(3, 0)[3], 255, "Skin tone should remain opaque");
+    assert_eq!(keyed.get_pixel(4, 0)[3], 255, "Red foreground should remain opaque");
+    assert_eq!(keyed.get_pixel(5, 0)[3], 255, "White should remain opaque");
+    assert_eq!(keyed.get_pixel(6, 0)[3], 255, "Black should remain opaque");
+    assert_eq!(keyed.get_pixel(7, 0)[3], 255, "Mildly spilled gray should remain opaque");
+
+    // Skin tone & red must remain unchanged by despill
+    assert_eq!(keyed.get_pixel(3, 0), [220, 175, 145, 255]);
+    assert_eq!(keyed.get_pixel(4, 0), [210, 45, 55, 255]);
+
+    // Green-spilled gray [125, 145, 125] should have green excess significantly reduced
+    let despilled = keyed.get_pixel(7, 0);
+    let orig_green_excess = 145i32 - 125i32;
+    let new_green_excess = (despilled[1] as i32 - despilled[0] as i32).abs();
+    assert!(
+        new_green_excess < orig_green_excess / 2,
+        "Expected despill to neutralize green tint, got {:?}",
+        despilled
+    );
+
+    // 2. Smoothness produces partial alpha on transition-band colors
+    let mut smooth_frame = RgbaFrame::new(2, 1, [0, 0, 0, 255]);
+    // Distance from [0, 210, 40] to a muted sage green falls inside [similarity, similarity+smoothness]
+    smooth_frame.data[0..4].copy_from_slice(&[80, 175, 95, 255]);
+    smooth_frame.data[4..8].copy_from_slice(&[200, 40, 40, 255]);
+    let smooth_filter = ChromaKeyFilter {
+        enabled: true,
+        key_color: [0, 210, 40],
+        similarity: 0.15,
+        smoothness: 0.25,
+        spill_suppression: 0.0,
+        luma_weight: 0.20,
+        edge_feather: 0.0,
+        invert: false,
+    };
+    let smooth_keyed = apply_chroma_key(&smooth_frame, &smooth_filter);
+    let mid_a = smooth_keyed.get_pixel(0, 0)[3];
+    assert!(
+        mid_a > 0 && mid_a < 255,
+        "Expected partial alpha in smoothness band, got {mid_a}"
+    );
+    assert_eq!(smooth_keyed.get_pixel(1, 0)[3], 255);
+
+    // 3. Invert mask keeps key color and removes foreground
+    let inverted = apply_chroma_key(
+        &frame,
+        &ChromaKeyFilter {
+            invert: true,
+            ..ChromaKeyFilter::green_screen()
+        },
+    );
+    assert_eq!(inverted.get_pixel(0, 0)[3], 255, "Inverted mask keeps green");
+    assert_eq!(inverted.get_pixel(4, 0)[3], 0, "Inverted mask removes red");
+
+    // 4. Edge feather blurs hard alpha boundary
+    let mut edge_frame = RgbaFrame::new(16, 16, [0, 210, 40, 255]);
+    for y in 0..16 {
+        for x in 8..16 {
+            let idx = (y * 16 + x) * 4;
+            edge_frame.data[idx..idx + 4].copy_from_slice(&[220, 50, 50, 255]);
+        }
+    }
+    let feathered = apply_chroma_key(
+        &edge_frame,
+        &ChromaKeyFilter {
+            edge_feather: 0.8,
+            ..ChromaKeyFilter::green_screen()
+        },
+    );
+    let seam_left = feathered.get_pixel(7, 8)[3];
+    let seam_right = feathered.get_pixel(8, 8)[3];
+    assert!(
+        seam_left > 0 && seam_left < 255 && seam_right > 0 && seam_right < 255,
+        "Expected feathered alpha seam, got left={seam_left}, right={seam_right}"
+    );
+
+    // 5. Blue screen & Black luma presets
+    let mut blue_test = RgbaFrame::new(2, 1, [0, 71, 187, 255]);
+    blue_test.data[4..8].copy_from_slice(&[240, 180, 50, 255]);
+    let blue_keyed = apply_chroma_key(&blue_test, &ChromaKeyFilter::blue_screen());
+    assert_eq!(blue_keyed.get_pixel(0, 0)[3], 0);
+    assert_eq!(blue_keyed.get_pixel(1, 0)[3], 255);
+
+    let mut black_test = RgbaFrame::new(2, 1, [5, 5, 5, 255]);
+    black_test.data[4..8].copy_from_slice(&[240, 240, 240, 255]);
+    let black_keyed = apply_chroma_key(&black_test, &ChromaKeyFilter::black_luma());
+    assert_eq!(black_keyed.get_pixel(0, 0)[3], 0);
+    assert_eq!(black_keyed.get_pixel(1, 0)[3], 255);
+
+    // 6. Full multi-track compositor test: keyed green-screen video over solid blue background video
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+    let fonts = FontRegistry::new();
+
+    let bg_asset_id = project.alloc_id();
+    cache
+        .images
+        .insert(bg_asset_id, Arc::new(RgbaFrame::new(160, 90, [30, 60, 210, 255])));
+    project.assets.push(MediaAsset {
+        id: bg_asset_id,
+        name: "Blue BG".into(),
+        path: PathBuf::from("bg.png"),
+        kind: MediaKind::Image,
+        duration: 5.0,
+        width: 160,
+        height: 90,
+        fps: 30.0,
+        has_audio: false,
+        procedural_tag: None,
+    });
+
+    let gs_asset_id = project.alloc_id();
+    project.assets.push(MediaAsset {
+        id: gs_asset_id,
+        name: "Green Screen Demo".into(),
+        path: PathBuf::from("<procedural:demo_greenscreen>"),
+        kind: MediaKind::ProceduralDemo,
+        duration: 5.0,
+        width: 160,
+        height: 90,
+        fps: 30.0,
+        has_audio: false,
+        procedural_tag: Some("demo_greenscreen".into()),
+    });
+
+    let v1 = project.tracks[0].id;
+    let v2 = project.tracks[1].id;
+    let bg_cid = project.alloc_id();
+    project.add_clip_to_track(
+        v1,
+        Clip {
+            id: bg_cid,
+            name: "BG".into(),
+            start_time: 0.0,
+            duration: 5.0,
+            source_in: 0.0,
+            transform: Transform::default(),
+            keyframes: Vec::new(),
+            mouse_track_armed: false,
+            transition_in: ClipTransition::default(),
+            transition_out: ClipTransition::default(),
+            chroma_key: ChromaKeyFilter::default(),
+            content: ClipContent::Image {
+                asset_id: bg_asset_id,
+            },
+        },
+    );
+    let gs_cid = project.alloc_id();
+    project.add_clip_to_track(
+        v2,
+        Clip {
+            id: gs_cid,
+            name: "GS Video".into(),
+            start_time: 0.0,
+            duration: 5.0,
+            source_in: 0.0,
+            transform: Transform::default(),
+            keyframes: Vec::new(),
+            mouse_track_armed: false,
+            transition_in: ClipTransition::default(),
+            transition_out: ClipTransition::default(),
+            chroma_key: ChromaKeyFilter::green_screen(),
+            content: ClipContent::Video {
+                asset_id: gs_asset_id,
+                audio: AudioProperties::default(),
+            },
+        },
+    );
+
+    let rendered = render_frame(&project, &cache, &fonts, 0.0, 160, 90);
+    // Corner (5, 5) is green screen in the raw demo frame -> must reveal the blue background underneath!
+    let raw_gs = generate_greenscreen_demo_frame(160, 90, 0.0);
+    assert!(raw_gs.get_pixel(5, 5)[1] > 140, "Raw green screen corner should be green");
+    let corner = rendered.get_pixel(5, 5);
+    assert!(
+        corner[2] > 180 && corner[1] < 90,
+        "Keyed corner should reveal blue background, got {:?}",
+        corner
+    );
+    // Center torso area (80, 68) is coral/crimson subject -> must remain visible (reddish, not blue)!
+    let torso = rendered.get_pixel(80, 68);
+    assert!(
+        torso[0] > 150 && torso[0] > torso[2],
+        "Foreground subject should remain visible on top of background, got {:?}",
+        torso
+    );
+
+    // 7. Eyedropper source-color sampler samples the UN-KEYED green screen even while chromakey is enabled!
+    let (_, gs_clip) = project.find_clip(gs_cid).unwrap();
+    let sampled_corner =
+        sample_clip_source_color(&project, &cache, gs_clip, 0.0, 160, 90, 0.04, 0.05)
+            .expect("should sample inside clip");
+    assert!(
+        sampled_corner[1] > 140 && sampled_corner[0] < 40,
+        "Eyedropper should sample raw un-keyed green backdrop, got {:?}",
+        sampled_corner
+    );
+
+    // 8. Splitting a clip preserves ChromaKeyFilter on both halves, and JSON round-trips cleanly
+    let right_id = project.split_clip(gs_cid, 2.5).expect("split should succeed");
+    let (_, left_c) = project.find_clip(gs_cid).unwrap();
+    let (_, right_c) = project.find_clip(right_id).unwrap();
+    assert!(left_c.chroma_key.enabled);
+    assert_eq!(left_c.chroma_key, right_c.chroma_key);
+
+    let json = project.to_json_bytes().expect("serialize");
+    let reloaded = Project::from_json_bytes(&json).expect("deserialize");
+    let (_, reloaded_c) = reloaded.find_clip(right_id).unwrap();
+    assert_eq!(reloaded_c.chroma_key, ChromaKeyFilter::green_screen());
+
+    // Backwards compatibility: legacy Clip JSON without `chroma_key` deserializes with disabled default
+    let legacy_clip_json = r#"{
+        "id": 42,
+        "name": "Legacy Video",
+        "start_time": 0.0,
+        "duration": 3.0,
+        "source_in": 0.0,
+        "transform": {"x": 0.5, "y": 0.5, "scale_x": 1.0, "scale_y": 1.0, "rotation_deg": 0.0, "opacity": 1.0},
+        "keyframes": [],
+        "mouse_track_armed": false,
+        "content": {"Image": {"asset_id": 1}}
+    }"#;
+    let legacy_clip: Clip =
+        serde_json::from_str(legacy_clip_json).expect("legacy clip JSON should deserialize");
+    assert!(!legacy_clip.chroma_key.enabled);
+
+    // 9. EditorApp helper adds sample green-screen video with chromakey enabled
+    let mut app = EditorApp::new(false);
+    app.add_sample_greenscreen_video();
+    let sel = app.selected_clip.expect("sample green-screen clip should be selected");
+    let (_, added) = app.project.find_clip(sel).unwrap();
+    assert!(added.chroma_key.enabled);
+    assert!(added.supports_chroma_key());
+}
+
+fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let total = (8 + payload.len()) as u32;
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Builds a minimal spec-compliant ISO BMFF (MP4/MOV) file with a single video track.
+fn build_test_mp4(codec_fourcc: &[u8; 4], width: u16, height: u16, fps: u32, samples: &[Vec<u8>]) -> Vec<u8> {
+    let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41");
+
+    // mdat payload holds concatenated video frames
+    let mut mdat_payload = Vec::new();
+    for s in samples {
+        mdat_payload.extend_from_slice(s);
+    }
+    let mdat_offset = (ftyp.len() + 8) as u32;
+    let mdat = mp4_box(b"mdat", &mdat_payload);
+
+    // mdhd (v0, 24 bytes)
+    let timescale = fps * 1000;
+    let duration = (samples.len() as u32) * 1000;
+    let mut mdhd_payload = vec![0u8; 24];
+    mdhd_payload[12..16].copy_from_slice(&timescale.to_be_bytes());
+    mdhd_payload[16..20].copy_from_slice(&duration.to_be_bytes());
+    let mdhd = mp4_box(b"mdhd", &mdhd_payload);
+
+    // hdlr (vide)
+    let mut hdlr_payload = vec![0u8; 24];
+    hdlr_payload[8..12].copy_from_slice(b"vide");
+    let hdlr = mp4_box(b"hdlr", &hdlr_payload);
+
+    // stsd (VisualSampleEntry)
+    let mut entry_payload = vec![0u8; 78];
+    entry_payload[24..26].copy_from_slice(&width.to_be_bytes());
+    entry_payload[26..28].copy_from_slice(&height.to_be_bytes());
+    let sample_entry = mp4_box(codec_fourcc, &entry_payload);
+    let mut stsd_payload = Vec::new();
+    stsd_payload.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+    stsd_payload.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+    stsd_payload.extend_from_slice(&sample_entry);
+    let stsd = mp4_box(b"stsd", &stsd_payload);
+
+    // stts (all samples have delta = 1000 ticks)
+    let mut stts_payload = Vec::new();
+    stts_payload.extend_from_slice(&0u32.to_be_bytes());
+    stts_payload.extend_from_slice(&1u32.to_be_bytes());
+    stts_payload.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    stts_payload.extend_from_slice(&1000u32.to_be_bytes());
+    let stts = mp4_box(b"stts", &stts_payload);
+
+    // stsc (1 chunk containing all samples)
+    let mut stsc_payload = Vec::new();
+    stsc_payload.extend_from_slice(&0u32.to_be_bytes());
+    stsc_payload.extend_from_slice(&1u32.to_be_bytes());
+    stsc_payload.extend_from_slice(&1u32.to_be_bytes()); // first_chunk = 1
+    stsc_payload.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    stsc_payload.extend_from_slice(&1u32.to_be_bytes()); // sample_desc_idx = 1
+    let stsc = mp4_box(b"stsc", &stsc_payload);
+
+    // stsz
+    let mut stsz_payload = Vec::new();
+    stsz_payload.extend_from_slice(&0u32.to_be_bytes());
+    stsz_payload.extend_from_slice(&0u32.to_be_bytes()); // variable sizes
+    stsz_payload.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    for s in samples {
+        stsz_payload.extend_from_slice(&(s.len() as u32).to_be_bytes());
+    }
+    let stsz = mp4_box(b"stsz", &stsz_payload);
+
+    // stco (single chunk pointing to start of mdat payload)
+    let mut stco_payload = Vec::new();
+    stco_payload.extend_from_slice(&0u32.to_be_bytes());
+    stco_payload.extend_from_slice(&1u32.to_be_bytes());
+    stco_payload.extend_from_slice(&mdat_offset.to_be_bytes());
+    let stco = mp4_box(b"stco", &stco_payload);
+
+    let mut stbl_payload = Vec::new();
+    stbl_payload.extend_from_slice(&stsd);
+    stbl_payload.extend_from_slice(&stts);
+    stbl_payload.extend_from_slice(&stsc);
+    stbl_payload.extend_from_slice(&stsz);
+    stbl_payload.extend_from_slice(&stco);
+    let stbl = mp4_box(b"stbl", &stbl_payload);
+    let minf = mp4_box(b"minf", &stbl);
+
+    let mut mdia_payload = Vec::new();
+    mdia_payload.extend_from_slice(&mdhd);
+    mdia_payload.extend_from_slice(&hdlr);
+    mdia_payload.extend_from_slice(&minf);
+    let mdia = mp4_box(b"mdia", &mdia_payload);
+    let trak = mp4_box(b"trak", &mdia);
+    let moov = mp4_box(b"moov", &trak);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&ftyp);
+    out.extend_from_slice(&mdat);
+    out.extend_from_slice(&moov);
+    out
+}
+
+#[test]
+fn test_extended_media_import_formats_mp4_mov_y4m_mjpeg_images_and_aiff() {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{ImageFormat, Rgba, RgbaImage};
+    use rust_video_editor::media::{
+        SUPPORTED_AUDIO_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_MEDIA_EXTENSIONS,
+        SUPPORTED_VIDEO_EXTENSIONS,
+    };
+    use std::io::Cursor;
+
+    // Verify extension registries include mp4 and new formats
+    for ext in ["mp4", "mov", "m4v", "webm", "mkv", "ogv", "y4m", "mjpeg", "apng"] {
+        assert!(SUPPORTED_VIDEO_EXTENSIONS.contains(&ext), "missing video ext {ext}");
+        assert!(SUPPORTED_MEDIA_EXTENSIONS.contains(&ext), "missing media ext {ext}");
+    }
+    for ext in ["ico", "tga", "ppm", "hdr", "dds", "ff", "webp"] {
+        assert!(SUPPORTED_IMAGE_EXTENSIONS.contains(&ext), "missing image ext {ext}");
+    }
+    for ext in ["aiff", "aif", "mka", "weba", "mp2", "opus"] {
+        assert!(SUPPORTED_AUDIO_EXTENSIONS.contains(&ext), "missing audio ext {ext}");
+    }
+
+    let mut cache = MediaCache::new();
+
+    // Helper: encode solid-color JPEG and PNG frame bytes
+    let make_jpeg = |r: u8, g: u8, b: u8| -> Vec<u8> {
+        let mut rgb = Vec::with_capacity(16 * 12 * 3);
+        for _ in 0..(16 * 12) {
+            rgb.extend_from_slice(&[r, g, b]);
+        }
+        let mut buf = Vec::new();
+        JpegEncoder::new_with_quality(Cursor::new(&mut buf), 95)
+            .encode(&rgb, 16, 12, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        buf
+    };
+    let make_png = |r: u8, g: u8, b: u8| -> Vec<u8> {
+        let img = RgbaImage::from_pixel(16, 12, Rgba([r, g, b, 255]));
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        buf
+    };
+
+    // 1. Built-in MP4 (MJPEG) import via import_bytes AND import_file (no FFmpeg required!)
+    let mp4_samples = vec![
+        make_jpeg(220, 40, 40),
+        make_jpeg(40, 210, 50),
+        make_jpeg(40, 60, 225),
+    ];
+    let mp4_bytes = build_test_mp4(b"jpeg", 16, 12, 12, &mp4_samples);
+    let mp4_asset = cache
+        .import_bytes(101, "sample_clip.mp4".into(), mp4_bytes.clone())
+        .expect("Pure-Rust MP4 import_bytes should succeed");
+    assert_eq!(mp4_asset.kind, MediaKind::Video);
+    assert_eq!((mp4_asset.width, mp4_asset.height), (16, 12));
+    assert!((mp4_asset.fps - 12.0).abs() < 0.1);
+    assert!((mp4_asset.duration - 0.25).abs() < 0.02);
+
+    let f0 = cache.get_visual_frame(&mp4_asset, 0.01, 64, 64).unwrap();
+    let f2 = cache.get_visual_frame(&mp4_asset, 0.20, 64, 64).unwrap();
+    assert!(f0.get_pixel(8, 6)[0] > 180, "Frame 0 should be red");
+    assert!(f2.get_pixel(8, 6)[2] > 180, "Frame 2 should be blue");
+
+    // Also test MP4 import_file from disk
+    let tmp_dir = std::env::temp_dir().join(format!("rve_media_fmt_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let mp4_path = tmp_dir.join("disk_clip.mp4");
+    std::fs::write(&mp4_path, &mp4_bytes).unwrap();
+    let disk_mp4 = cache
+        .import_file(102, &mp4_path)
+        .expect("MP4 import_file should succeed");
+    assert_eq!(disk_mp4.kind, MediaKind::Video);
+    assert_eq!((disk_mp4.width, disk_mp4.height), (16, 12));
+
+    // 2. Built-in MOV (PNG frames) import
+    let mov_samples = vec![make_png(250, 200, 30), make_png(30, 200, 250)];
+    let mov_bytes = build_test_mp4(b"png ", 16, 12, 10, &mov_samples);
+    let mov_asset = cache
+        .import_bytes(103, "overlay.mov".into(), mov_bytes)
+        .expect("Pure-Rust MOV (PNG) import should succeed");
+    assert_eq!(mov_asset.kind, MediaKind::Video);
+    assert_eq!((mov_asset.width, mov_asset.height), (16, 12));
+    let mf0 = cache.get_visual_frame(&mov_asset, 0.0, 64, 64).unwrap();
+    assert_eq!(mf0.get_pixel(4, 4), [250, 200, 30, 255]);
+
+    // 3. H.264 MP4 without FFmpeg reports the exact detected codec cleanly
+    if !cache.has_ffmpeg() {
+        let avc_bytes = build_test_mp4(b"avc1", 1920, 1080, 30, &[vec![0, 0, 0, 1, 0x67]]);
+        let err = cache
+            .import_bytes(104, "h264.mp4".into(), avc_bytes)
+            .expect_err("H.264 without FFmpeg should return helpful error");
+        let msg = format!("{err}");
+        assert!(msg.contains("avc1"), "Error should mention avc1 codec: {msg}");
+    }
+
+    // 4. YUV4MPEG2 (.y4m) import
+    let mut y4m = Vec::new();
+    y4m.extend_from_slice(b"YUV4MPEG2 W8 H8 F24:1 Ip C420jpeg\n");
+    for (y_val, cb_val, cr_val) in [(235u8, 128u8, 128u8), (76u8, 84u8, 255u8)] {
+        y4m.extend_from_slice(b"FRAME\n");
+        y4m.extend(std::iter::repeat_n(y_val, 8 * 8));
+        y4m.extend(std::iter::repeat_n(cb_val, 4 * 4));
+        y4m.extend(std::iter::repeat_n(cr_val, 4 * 4));
+    }
+    let y4m_asset = cache
+        .import_bytes(105, "capture.y4m".into(), y4m)
+        .expect("Y4M import should succeed");
+    assert_eq!(y4m_asset.kind, MediaKind::Video);
+    assert_eq!((y4m_asset.width, y4m_asset.height), (8, 8));
+    assert!((y4m_asset.fps - 24.0).abs() < 0.1);
+    let yf0 = cache.get_visual_frame(&y4m_asset, 0.0, 64, 64).unwrap();
+    let yf1 = cache.get_visual_frame(&y4m_asset, 0.06, 64, 64).unwrap();
+    assert!(yf0.get_pixel(4, 4)[0] > 220 && yf0.get_pixel(4, 4)[1] > 220);
+    assert!(yf1.get_pixel(4, 4)[0] > 200 && yf1.get_pixel(4, 4)[1] < 60);
+
+    // 5. Raw MJPEG stream (.mjpeg) import
+    let mut raw_mjpeg = Vec::new();
+    for s in &mp4_samples {
+        raw_mjpeg.extend_from_slice(s);
+    }
+    let mjpeg_asset = cache
+        .import_bytes(106, "webcam.mjpeg".into(), raw_mjpeg)
+        .expect("Raw MJPEG import should succeed");
+    assert_eq!(mjpeg_asset.kind, MediaKind::Video);
+    assert_eq!((mjpeg_asset.width, mjpeg_asset.height), (16, 12));
+
+    // 6. New image formats: ICO, TGA, PPM (PNM), Farbfeld (.ff)
+    let sample_img = RgbaImage::from_pixel(16, 16, Rgba([40, 180, 230, 255]));
+    for (idx, (fname, fmt)) in [
+        ("icon.ico", ImageFormat::Ico),
+        ("sprite.tga", ImageFormat::Tga),
+        ("still.ppm", ImageFormat::Pnm),
+        ("raw.ff", ImageFormat::Farbfeld),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut buf = Vec::new();
+        if *fmt == ImageFormat::Pnm {
+            image::DynamicImage::ImageRgba8(sample_img.clone())
+                .to_rgb8()
+                .write_to(&mut Cursor::new(&mut buf), *fmt)
+                .unwrap();
+        } else if *fmt == ImageFormat::Farbfeld {
+            image::DynamicImage::ImageRgba8(sample_img.clone())
+                .to_rgba16()
+                .write_to(&mut Cursor::new(&mut buf), *fmt)
+                .unwrap();
+        } else {
+            sample_img.write_to(&mut Cursor::new(&mut buf), *fmt).unwrap();
+        }
+        let img_asset = cache
+            .import_bytes(110 + idx as u64, (*fname).to_string(), buf)
+            .unwrap_or_else(|e| panic!("Image import failed for {fname}: {e}"));
+        assert_eq!(img_asset.kind, MediaKind::Image);
+        assert_eq!((img_asset.width, img_asset.height), (16, 16));
+    }
+
+    // 7. AIFF audio import via Symphonia
+    let num_frames: u32 = 4410; // 0.1s @ 44.1kHz mono 16-bit big-endian PCM
+    let mut pcm_be = Vec::with_capacity((num_frames * 2) as usize);
+    for i in 0..num_frames {
+        let s = ((i as f32 / 44100.0 * 440.0 * std::f32::consts::TAU).sin() * 12000.0) as i16;
+        pcm_be.extend_from_slice(&s.to_be_bytes());
+    }
+    let mut comm = Vec::new();
+    comm.extend_from_slice(&1u16.to_be_bytes()); // channels = 1
+    comm.extend_from_slice(&num_frames.to_be_bytes()); // numSampleFrames
+    comm.extend_from_slice(&16u16.to_be_bytes()); // sampleSize = 16 bit
+    // 80-bit IEEE 754 extended float for 44100.0 Hz: exp = 16383 + 15 = 0x400E, mantissa = 44100 << 48 = 0xAC44_0000_0000_0000
+    comm.extend_from_slice(&[0x40, 0x0E, 0xAC, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    let mut ssnd = Vec::new();
+    ssnd.extend_from_slice(&0u32.to_be_bytes()); // offset
+    ssnd.extend_from_slice(&0u32.to_be_bytes()); // blockSize
+    ssnd.extend_from_slice(&pcm_be);
+
+    let mut form_body = Vec::new();
+    form_body.extend_from_slice(b"AIFF");
+    form_body.extend_from_slice(b"COMM");
+    form_body.extend_from_slice(&(comm.len() as u32).to_be_bytes());
+    form_body.extend_from_slice(&comm);
+    form_body.extend_from_slice(b"SSND");
+    form_body.extend_from_slice(&(ssnd.len() as u32).to_be_bytes());
+    form_body.extend_from_slice(&ssnd);
+
+    let mut aiff_bytes = Vec::new();
+    aiff_bytes.extend_from_slice(b"FORM");
+    aiff_bytes.extend_from_slice(&(form_body.len() as u32).to_be_bytes());
+    aiff_bytes.extend_from_slice(&form_body);
+
+    let aiff_asset = cache
+        .import_bytes(120, "tone.aiff".into(), aiff_bytes)
+        .expect("AIFF audio import should succeed");
+    assert_eq!(aiff_asset.kind, MediaKind::Audio);
+    assert!((aiff_asset.duration - 0.1).abs() < 0.02);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

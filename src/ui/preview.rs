@@ -1,3 +1,4 @@
+use crate::compositor::sample_clip_source_color;
 use crate::model::{ClipContent, DrawingStroke, DrawingTool, Easing};
 use crate::ui::{CanvasMode, EditorApp, PreviewQuality};
 use eframe::egui;
@@ -20,6 +21,7 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
             if app.drawing_recorder.active {
                 app.stop_drawing_recording();
             }
+            app.chroma_picker_clip = None;
             app.canvas_mode = CanvasMode::SelectAndMove;
         }
 
@@ -33,6 +35,7 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
             if app.mouse_recorder.active {
                 app.stop_mouse_tracking();
             }
+            app.chroma_picker_clip = None;
             app.canvas_mode = CanvasMode::DrawOverlay;
             // Ensure an active drawing clip exists at playhead
             let has_active_draw = app
@@ -221,8 +224,10 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
         );
     }
 
-    // Border around canvas (pulsing/accented when recording mouse tracking or timed drawing!)
-    let border_stroke = if app.mouse_recorder.active {
+    // Border around canvas (pulsing/accented when recording mouse tracking, timed drawing, or picking chroma color!)
+    let border_stroke = if app.chroma_picker_clip.is_some() {
+        egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(80, 235, 135))
+    } else if app.mouse_recorder.active {
         egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(245, 55, 65))
     } else if app.drawing_recorder.active {
         egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(235, 55, 165))
@@ -254,8 +259,116 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
         )
     };
 
-    // 1. Handle LIVE MOUSE-TRACKING RECORDING!
-    if app.mouse_recorder.active {
+    // 0. Handle CHROMA KEY EYEDROPPER PICKING MODE
+    if let Some(pick_cid) = app.chroma_picker_clip {
+        let preview_dims = if app.last_preview_dims.0 >= 64 && app.last_preview_dims.1 >= 64 {
+            app.last_preview_dims
+        } else {
+            (app.project.width.min(960), app.project.height.min(540))
+        };
+
+        if let Some(pos) = canvas_resp.hover_pos() {
+            if canvas_rect.contains(pos) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                let norm = pos_to_norm(pos);
+                let hovered_rgb = app.project.find_clip(pick_cid).and_then(|(_, clip)| {
+                    sample_clip_source_color(
+                        &app.project,
+                        &app.media_cache,
+                        clip,
+                        app.playhead,
+                        preview_dims.0,
+                        preview_dims.1,
+                        norm[0],
+                        norm[1],
+                    )
+                });
+                // Crosshair + floating swatch preview
+                ui.painter().circle_stroke(
+                    pos,
+                    10.0,
+                    egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
+                );
+                if let Some([r, g, b]) = hovered_rgb {
+                    let sw_rect = egui::Rect::from_min_size(
+                        pos + egui::vec2(14.0, -14.0),
+                        egui::vec2(78.0, 22.0),
+                    );
+                    ui.painter().rect_filled(
+                        sw_rect,
+                        4.0,
+                        egui::Color32::from_rgba_unmultiplied(18, 20, 26, 230),
+                    );
+                    let chip = egui::Rect::from_min_size(
+                        sw_rect.min + egui::vec2(4.0, 4.0),
+                        egui::vec2(14.0, 14.0),
+                    );
+                    ui.painter()
+                        .rect_filled(chip, 2.0, egui::Color32::from_rgb(r, g, b));
+                    ui.painter().text(
+                        egui::pos2(chip.max.x + 5.0, sw_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("#{r:02X}{g:02X}{b:02X}"),
+                        egui::FontId::monospace(10.5),
+                        egui::Color32::WHITE,
+                    );
+                }
+            }
+        }
+
+        if canvas_resp.clicked() {
+            if let Some(pos) = canvas_resp.interact_pointer_pos() {
+                let norm = pos_to_norm(pos);
+                let sampled = app.project.find_clip(pick_cid).and_then(|(_, clip)| {
+                    sample_clip_source_color(
+                        &app.project,
+                        &app.media_cache,
+                        clip,
+                        app.playhead,
+                        preview_dims.0,
+                        preview_dims.1,
+                        norm[0],
+                        norm[1],
+                    )
+                });
+                if let Some(rgb) = sampled {
+                    app.push_undo();
+                    if let Some((_, clip)) = app.project.find_clip_mut(pick_cid) {
+                        clip.chroma_key.key_color = rgb;
+                        clip.chroma_key.enabled = true;
+                    }
+                    app.chroma_picker_clip = None;
+                    app.dirty_preview = true;
+                    app.status_toast = format!(
+                        "Picked Chroma Key color RGB({}, {}, {}) (#{:02X}{:02X}{:02X}).",
+                        rgb[0], rgb[1], rgb[2], rgb[0], rgb[1], rgb[2]
+                    );
+                } else {
+                    app.status_toast =
+                        "Click directly inside the selected clip on the preview to sample its color."
+                            .into();
+                }
+            }
+        }
+
+        let badge_rect = egui::Rect::from_min_size(
+            canvas_rect.min + egui::vec2(10.0, 10.0),
+            egui::vec2(325.0, 26.0),
+        );
+        ui.painter().rect_filled(
+            badge_rect,
+            5.0,
+            egui::Color32::from_rgba_unmultiplied(24, 130, 68, 230),
+        );
+        ui.painter().text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "EYEDROPPER  Click clip to pick Key Color (Esc to cancel)",
+            egui::FontId::proportional(12.5),
+            egui::Color32::WHITE,
+        );
+    } else if app.mouse_recorder.active {
+        // 1. Handle LIVE MOUSE-TRACKING RECORDING!
         let pointer_pos = ui.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
         if app.mouse_recorder.countdown_remaining > 0.0 {
             let secs = app.mouse_recorder.countdown_remaining.ceil() as i32;

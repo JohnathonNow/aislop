@@ -810,6 +810,135 @@ impl DrawingProperties {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ChromaKeyFilter {
+    /// Whether the chromakey filter is active on this clip.
+    pub enabled: bool,
+    /// Target RGB color to make transparent (default: green screen `[0, 210, 40]`).
+    pub key_color: [u8; 3],
+    /// Color distance threshold (`0.0..=1.0`) below which pixels become fully transparent.
+    pub similarity: f32,
+    /// Soft transition band (`0.0..=1.0`) above `similarity` for smooth anti-aliased edges.
+    pub smoothness: f32,
+    /// Despill strength (`0.0..=1.0`) to neutralize key-color reflection on remaining foreground edges.
+    pub spill_suppression: f32,
+    /// Weight (`0.0..=1.0`) given to luminance (Y) difference alongside chrominance (Cb, Cr).
+    /// Low values tolerate shadows/highlights on a green/blue screen; high values enable luma keying.
+    #[serde(default = "default_chroma_luma_weight")]
+    pub luma_weight: f32,
+    /// Optional spatial alpha matte blur (`0.0..=1.0`) to soften jagged edges.
+    #[serde(default)]
+    pub edge_feather: f32,
+    /// When true, inverts the matte to keep only the keyed color region.
+    #[serde(default)]
+    pub invert: bool,
+}
+
+fn default_chroma_luma_weight() -> f32 {
+    0.20
+}
+
+impl Default for ChromaKeyFilter {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            key_color: [0, 210, 40],
+            similarity: 0.24,
+            smoothness: 0.10,
+            spill_suppression: 0.50,
+            luma_weight: default_chroma_luma_weight(),
+            edge_feather: 0.0,
+            invert: false,
+        }
+    }
+}
+
+impl ChromaKeyFilter {
+    /// Preset for standard bright / digital green screens.
+    pub fn green_screen() -> Self {
+        Self {
+            enabled: true,
+            key_color: [0, 210, 40],
+            similarity: 0.24,
+            smoothness: 0.10,
+            spill_suppression: 0.50,
+            luma_weight: 0.20,
+            edge_feather: 0.0,
+            invert: false,
+        }
+    }
+
+    /// Preset for classic broadcast studio green screens (`#00B140`).
+    pub fn studio_green() -> Self {
+        Self {
+            enabled: true,
+            key_color: [0, 177, 64],
+            similarity: 0.22,
+            smoothness: 0.10,
+            spill_suppression: 0.50,
+            luma_weight: 0.20,
+            edge_feather: 0.0,
+            invert: false,
+        }
+    }
+
+    /// Preset for studio blue screens (`#0047BB`).
+    pub fn blue_screen() -> Self {
+        Self {
+            enabled: true,
+            key_color: [0, 71, 187],
+            similarity: 0.24,
+            smoothness: 0.10,
+            spill_suppression: 0.50,
+            luma_weight: 0.20,
+            edge_feather: 0.0,
+            invert: false,
+        }
+    }
+
+    /// Preset for magenta screens (`#FF00FF`).
+    pub fn magenta_screen() -> Self {
+        Self {
+            enabled: true,
+            key_color: [255, 0, 255],
+            similarity: 0.26,
+            smoothness: 0.10,
+            spill_suppression: 0.50,
+            luma_weight: 0.20,
+            edge_feather: 0.0,
+            invert: false,
+        }
+    }
+
+    /// Preset for black background removal (uses high luma sensitivity).
+    pub fn black_luma() -> Self {
+        Self {
+            enabled: true,
+            key_color: [0, 0, 0],
+            similarity: 0.16,
+            smoothness: 0.10,
+            spill_suppression: 0.0,
+            luma_weight: 0.90,
+            edge_feather: 0.0,
+            invert: false,
+        }
+    }
+
+    /// Preset for white background removal (uses high luma sensitivity).
+    pub fn white_luma() -> Self {
+        Self {
+            enabled: true,
+            key_color: [255, 255, 255],
+            similarity: 0.16,
+            smoothness: 0.10,
+            spill_suppression: 0.0,
+            luma_weight: 0.90,
+            edge_feather: 0.0,
+            invert: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioProperties {
     /// Gain multiplier (0.0 ..= 2.0, default 1.0)
@@ -868,10 +997,20 @@ pub struct Clip {
     pub transition_in: ClipTransition,
     #[serde(default)]
     pub transition_out: ClipTransition,
+    #[serde(default)]
+    pub chroma_key: ChromaKeyFilter,
     pub content: ClipContent,
 }
 
 impl Clip {
+    /// Returns true if this clip supports chromakey filtering (Video and Image clips).
+    pub fn supports_chroma_key(&self) -> bool {
+        matches!(
+            self.content,
+            ClipContent::Video { .. } | ClipContent::Image { .. }
+        )
+    }
+
     pub fn end_time(&self) -> f64 {
         self.start_time + self.duration
     }

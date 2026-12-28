@@ -11,9 +11,9 @@ path = "src/main.rs"
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 egui = "0.31"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff", "ico", "tga", "pnm", "hdr", "dds", "ff"] }
 ab_glyph = "0.2"
-symphonia = { version = "0.5", features = ["wav", "mp3", "ogg", "vorbis", "flac", "aac", "isomp4", "pcm"] }
+symphonia = { version = "0.5", features = ["wav", "mp3", "mp2", "mp1", "ogg", "vorbis", "flac", "aac", "isomp4", "mkv", "aiff", "adpcm", "pcm"] }
 hound = "3.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -38,8 +38,13 @@ web-sys = { version = "0.3", features = [
     "Node",
     "Location",
     "HtmlCanvasElement",
+    "HtmlVideoElement",
+    "HtmlMediaElement",
     "HtmlAnchorElement",
     "HtmlElement",
+    "CanvasRenderingContext2d",
+    "ImageData",
+    "Event",
     "Blob",
     "BlobPropertyBag",
     "Url",

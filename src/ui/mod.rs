@@ -12,10 +12,10 @@ use crate::export::{ExportedBytes, IncrementalExporter};
 use crate::export::ExportProgress;
 use crate::media::MediaCache;
 use crate::model::{
-    AssetId, AudioProperties, Clip, ClipContent, ClipId, ClipTransition, DrawingProperties,
-    DrawingStroke, DrawingTool, Easing, ExportFormat, ExportSettings, MediaKind, MotionKeyframe,
-    Project, ResolutionPreset, SceneGroupId, TextProperties, TrackKind, Transform, TransitionKind,
-    UndoHistory,
+    AssetId, AudioProperties, ChromaKeyFilter, Clip, ClipContent, ClipId, ClipTransition,
+    DrawingProperties, DrawingStroke, DrawingTool, Easing, ExportFormat, ExportSettings, MediaKind,
+    MotionKeyframe, Project, ResolutionPreset, SceneGroupId, TextProperties, TrackKind, Transform,
+    TransitionKind, UndoHistory,
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -25,6 +25,8 @@ use web_time::Instant;
 #[cfg(target_arch = "wasm32")]
 pub enum WebMessage {
     ImportMedia { name: String, bytes: Vec<u8> },
+    ImportDecodedVideo(crate::web::BrowserDecodedVideo),
+    ImportError { name: String, error: String },
     OpenProject { name: String, bytes: Vec<u8> },
 }
 
@@ -158,6 +160,8 @@ pub struct EditorApp {
 
     pub selected_clip: Option<ClipId>,
     pub selected_scene_group: Option<SceneGroupId>,
+    /// When set, clicking on the preview canvas samples the un-keyed RGB color of this clip for chromakey.
+    pub chroma_picker_clip: Option<ClipId>,
     pub default_transition_duration: f64,
     pub canvas_mode: CanvasMode,
     pub auto_keyframe_on_drag: bool,
@@ -252,6 +256,7 @@ impl EditorApp {
             last_frame_instant: Instant::now(),
             selected_clip: initial_selected,
             selected_scene_group: None,
+            chroma_picker_clip: None,
             default_transition_duration: 0.75,
             canvas_mode: CanvasMode::SelectAndMove,
             auto_keyframe_on_drag: true,
@@ -395,6 +400,7 @@ impl EditorApp {
         }
 
         self.canvas_mode = CanvasMode::SelectAndMove;
+        self.chroma_picker_clip = None;
         self.mouse_recorder.active = true;
         self.mouse_recorder.target_clip_id = Some(clip_id);
         self.mouse_recorder.last_sample_local_t = -1.0;
@@ -511,6 +517,7 @@ impl EditorApp {
 
         self.selected_clip = Some(target_id);
         self.selected_scene_group = None;
+        self.chroma_picker_clip = None;
         self.canvas_mode = CanvasMode::DrawOverlay;
         self.drawing_recorder.active = true;
         self.drawing_recorder.target_clip_id = Some(target_id);
@@ -702,10 +709,24 @@ impl EditorApp {
     }
 
     pub fn import_media_bytes(&mut self, name: String, bytes: Vec<u8>) {
+        #[cfg(target_arch = "wasm32")]
+        let fallback_bytes = {
+            let ext = PathBuf::from(&name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if crate::media::is_video_container_ext(&ext) || ext == "avi" {
+                Some(bytes.clone())
+            } else {
+                None
+            }
+        };
+
         let id = self.project.alloc_id();
         let result = {
             let cache = self.cache_mut();
-            cache.import_bytes(id, name, bytes)
+            cache.import_bytes(id, name.clone(), bytes)
         };
         match result {
             Ok(asset) => {
@@ -715,6 +736,26 @@ impl EditorApp {
                 self.status_toast = format!("Imported '{asset_name}' and added to timeline.");
             }
             Err(e) => {
+                #[cfg(target_arch = "wasm32")]
+                if let Some(raw_bytes) = fallback_bytes {
+                    let tx = self.web_tx.clone();
+                    let label = name.clone();
+                    self.status_toast = format!("Decoding '{label}' in browser...");
+                    wasm_bindgen_futures::spawn_local(async move {
+                        match crate::web::decode_video_in_browser(label.clone(), raw_bytes).await {
+                            Ok(decoded) => {
+                                let _ = tx.send(WebMessage::ImportDecodedVideo(decoded));
+                            }
+                            Err(err) => {
+                                let _ = tx.send(WebMessage::ImportError {
+                                    name: label,
+                                    error: err,
+                                });
+                            }
+                        }
+                    });
+                    return;
+                }
                 self.status_toast = format!("Import error: {e}");
             }
         }
@@ -732,6 +773,7 @@ impl EditorApp {
                 self.media_cache = Arc::new(cache);
                 self.selected_clip = None;
                 self.selected_scene_group = None;
+                self.chroma_picker_clip = None;
                 self.playhead = 0.0;
                 self.dirty_preview = true;
                 self.status_toast = format!("Opened {label}");
@@ -810,6 +852,7 @@ impl EditorApp {
             mouse_track_armed: matches!(content, ClipContent::Image { .. }),
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
+            chroma_key: ChromaKeyFilter::default(),
             content,
         };
         self.project.add_clip_to_track(target_track, clip);
@@ -841,6 +884,7 @@ impl EditorApp {
             mouse_track_armed: false,
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
+            chroma_key: ChromaKeyFilter::default(),
             content,
         };
         self.project.add_clip_to_track(track_id, clip);
@@ -869,11 +913,13 @@ impl EditorApp {
             mouse_track_armed: false,
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
+            chroma_key: ChromaKeyFilter::default(),
             content,
         };
         self.project.add_clip_to_track(track_id, clip);
         self.selected_clip = Some(id);
         self.selected_scene_group = None;
+        self.chroma_picker_clip = None;
         self.canvas_mode = CanvasMode::DrawOverlay;
         self.dirty_preview = true;
         self.status_toast = "Added Drawing Overlay — draw directly on the preview canvas!".into();
@@ -900,6 +946,71 @@ impl EditorApp {
         self.project.assets.push(asset);
         self.add_asset_to_timeline(asset_id, self.playhead);
         self.status_toast = "Added Target Badge Sticker (try Record Mouse Tracking!).".into();
+    }
+
+    pub fn add_sample_greenscreen_video(&mut self) {
+        self.push_undo();
+        let asset_id = self.project.alloc_id();
+        let asset = crate::model::MediaAsset {
+            id: asset_id,
+            name: "Sample Green-Screen Video".to_string(),
+            path: PathBuf::from("<procedural:demo_greenscreen>"),
+            kind: MediaKind::ProceduralDemo,
+            duration: 6.0,
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            has_audio: false,
+            procedural_tag: Some("demo_greenscreen".to_string()),
+        };
+        self.project.assets.push(asset);
+
+        // Place onto an overlay video track (Video 2 if available) so it composites cleanly over Video 1
+        let video_tracks: Vec<u64> = self
+            .project
+            .tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Video)
+            .map(|t| t.id)
+            .collect();
+        let target_track = video_tracks
+            .get(1)
+            .copied()
+            .or_else(|| video_tracks.first().copied())
+            .unwrap_or_else(|| self.project.add_track("Video Overlay", TrackKind::Video));
+
+        let clip_id = self.project.alloc_id();
+        let clip = Clip {
+            id: clip_id,
+            name: "Green-Screen Video (Keyed)".to_string(),
+            start_time: self.playhead.max(0.0),
+            duration: 6.0,
+            source_in: 0.0,
+            transform: Transform {
+                x: 0.5,
+                y: 0.55,
+                scale_x: 0.72,
+                scale_y: 0.72,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+            },
+            keyframes: Vec::new(),
+            mouse_track_armed: false,
+            transition_in: ClipTransition::default(),
+            transition_out: ClipTransition::default(),
+            chroma_key: ChromaKeyFilter::green_screen(),
+            content: ClipContent::Video {
+                asset_id,
+                audio: AudioProperties::default(),
+            },
+        };
+        self.project.add_clip_to_track(target_track, clip);
+        self.selected_clip = Some(clip_id);
+        self.selected_scene_group = None;
+        self.chroma_picker_clip = None;
+        self.dirty_preview = true;
+        self.status_toast =
+            "Added Sample Green-Screen Video with Chroma Key enabled (tune in Inspector!).".into();
     }
 
     fn start_export(&mut self) {
@@ -953,6 +1064,39 @@ impl EditorApp {
             match msg {
                 WebMessage::ImportMedia { name, bytes } => {
                     self.import_media_bytes(name, bytes);
+                }
+                WebMessage::ImportDecodedVideo(decoded) => {
+                    let id = self.project.alloc_id();
+                    let res = {
+                        let cache = self.cache_mut();
+                        cache.insert_predecoded_video(
+                            id,
+                            decoded.name.clone(),
+                            decoded.width,
+                            decoded.height,
+                            decoded.fps,
+                            decoded.duration,
+                            decoded.frames,
+                            decoded.audio,
+                        )
+                    };
+                    match res {
+                        Ok(asset) => {
+                            let asset_name = asset.name.clone();
+                            self.project.assets.push(asset);
+                            self.add_asset_to_timeline(id, self.playhead);
+                            self.status_toast =
+                                format!("Imported '{asset_name}' via browser video decoder.");
+                        }
+                        Err(e) => {
+                            self.status_toast = format!("Import error: {e}");
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WebMessage::ImportError { name, error } => {
+                    self.status_toast = format!("Import error for '{name}': {error}");
+                    ctx.request_repaint();
                 }
                 WebMessage::OpenProject { name, bytes } => {
                     self.load_project_from_bytes(&name, &bytes);
@@ -1023,6 +1167,9 @@ impl EditorApp {
                 self.toggle_playback();
             }
             if i.key_pressed(egui::Key::Escape) {
+                if self.chroma_picker_clip.take().is_some() {
+                    self.status_toast = "Cancelled Chroma Key eyedropper.".into();
+                }
                 if self.mouse_recorder.active {
                     self.stop_mouse_tracking();
                 }
@@ -1246,6 +1393,7 @@ impl EditorApp {
                         self.project = Project::default();
                         self.selected_clip = None;
                         self.selected_scene_group = None;
+                        self.chroma_picker_clip = None;
                         self.playhead = 0.0;
                         self.dirty_preview = true;
                         self.status_toast = "Created new blank project.".into();
@@ -1259,6 +1407,7 @@ impl EditorApp {
                         self.media_cache = Arc::new(cache);
                         self.selected_clip = sel;
                         self.selected_scene_group = None;
+                        self.chroma_picker_clip = None;
                         self.playhead = 0.0;
                         self.dirty_preview = true;
                         self.status_toast = "Loaded interactive demo project.".into();
@@ -1772,6 +1921,7 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             mouse_track_armed: false,
             transition_in: ClipTransition::new(TransitionKind::CrossDissolve, 0.6),
             transition_out: ClipTransition::default(),
+            chroma_key: ChromaKeyFilter::default(),
             content: ClipContent::Video {
                 asset_id: bg_asset_id,
                 audio: AudioProperties::default(),
@@ -1792,6 +1942,7 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             mouse_track_armed: false,
             transition_in: ClipTransition::new(TransitionKind::IrisCircle, 0.9),
             transition_out: ClipTransition::new(TransitionKind::DipToBlack, 0.7),
+            chroma_key: ChromaKeyFilter::default(),
             content: ClipContent::Video {
                 asset_id: bg_asset_id,
                 audio: AudioProperties::default(),
@@ -1870,6 +2021,7 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             mouse_track_armed: true,
             transition_in: ClipTransition::new(TransitionKind::ZoomIn, 0.5),
             transition_out: ClipTransition::new(TransitionKind::ZoomOut, 0.5),
+            chroma_key: ChromaKeyFilter::default(),
             content: ClipContent::Image {
                 asset_id: sticker_asset_id,
             },
@@ -1898,6 +2050,7 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             mouse_track_armed: false,
             transition_in: ClipTransition::new(TransitionKind::SlideDown, 0.6),
             transition_out: ClipTransition::new(TransitionKind::CrossDissolve, 0.5),
+            chroma_key: ChromaKeyFilter::default(),
             content: ClipContent::Text(TextProperties {
                 text: "Rust Graphical Video Editor\nPress 'Record Mouse' to trace live!".to_string(),
                 font_name: if cfg!(target_arch = "wasm32") {
@@ -1933,6 +2086,7 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             mouse_track_armed: false,
             transition_in: ClipTransition::new(TransitionKind::WipeRight, 0.6),
             transition_out: ClipTransition::default(),
+            chroma_key: ChromaKeyFilter::default(),
             content: ClipContent::Drawing(DrawingProperties {
                 strokes: vec![
                     DrawingStroke {
@@ -1975,6 +2129,7 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             mouse_track_armed: false,
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
+            chroma_key: ChromaKeyFilter::default(),
             content: ClipContent::Audio {
                 asset_id: audio_asset_id,
                 audio: AudioProperties {

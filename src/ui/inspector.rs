@@ -1,6 +1,6 @@
 use crate::model::{
-    ClipContent, ClipTransition, DrawingTool, Easing, SceneGroupId, TextAlign, TrackKind,
-    TransitionKind, SCENE_GROUP_PALETTE,
+    ChromaKeyFilter, ClipContent, ClipTransition, DrawingTool, Easing, SceneGroupId, TextAlign,
+    TrackKind, TransitionKind, SCENE_GROUP_PALETTE,
 };
 use crate::ui::{CanvasMode, EditorApp};
 use eframe::egui;
@@ -65,6 +65,7 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut stop_draw_record_requested = false;
     let mut record_draw_undo_requested = false;
     let mut record_draw_clear_requested = false;
+    let mut toggle_chroma_picker = false;
     let mut seek_to_time: Option<f64> = None;
 
     let playhead = app.playhead;
@@ -141,6 +142,196 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
             });
 
             ui.separator();
+
+            // Chroma Key (Green Screen) Filter for Video & Image clips
+            if clip.supports_chroma_key() {
+                let ck_header_color = if clip.chroma_key.enabled {
+                    egui::Color32::from_rgb(95, 235, 140)
+                } else {
+                    egui::Color32::from_rgb(160, 215, 175)
+                };
+                let ck_title = if clip.chroma_key.enabled {
+                    "Chroma Key (Active)"
+                } else {
+                    "Chroma Key (Green Screen)"
+                };
+                egui::CollapsingHeader::new(
+                    egui::RichText::new(ck_title).strong().color(ck_header_color),
+                )
+                .default_open(clip.chroma_key.enabled)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut clip.chroma_key.enabled, "Enable Chroma Key")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if clip.chroma_key.enabled {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("Reset")
+                                        .on_hover_text("Reset Chroma Key settings to green screen defaults")
+                                        .clicked()
+                                    {
+                                        clip.chroma_key = ChromaKeyFilter::green_screen();
+                                        changed = true;
+                                    }
+                                },
+                            );
+                        }
+                    });
+
+                    let is_picking = app.chroma_picker_clip == Some(clip_id);
+                    ui.horizontal(|ui| {
+                        ui.label("Key Color:");
+                        if ui
+                            .color_edit_button_srgb(&mut clip.chroma_key.key_color)
+                            .changed()
+                        {
+                            clip.chroma_key.enabled = true;
+                            changed = true;
+                        }
+                        let [kr, kg, kb] = clip.chroma_key.key_color;
+                        ui.label(
+                            egui::RichText::new(format!("#{kr:02X}{kg:02X}{kb:02X}"))
+                                .small()
+                                .monospace()
+                                .weak(),
+                        );
+                        let pick_btn = if is_picking {
+                            egui::Button::new(
+                                egui::RichText::new("Picking...")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::BLACK),
+                            )
+                            .fill(egui::Color32::from_rgb(95, 235, 140))
+                        } else {
+                            egui::Button::new("Pick Color").small()
+                        };
+                        if ui
+                            .add(pick_btn)
+                            .on_hover_text(
+                                "Click on the preview canvas to sample the exact key color from this clip",
+                            )
+                            .clicked()
+                        {
+                            toggle_chroma_picker = true;
+                        }
+                    });
+
+                    ui.label(egui::RichText::new("Presets:").small().weak());
+                    ui.horizontal_wrapped(|ui| {
+                        let presets: &[(&str, [u8; 3], ChromaKeyFilter)] = &[
+                            ("Green", [0, 210, 40], ChromaKeyFilter::green_screen()),
+                            ("Studio", [0, 177, 64], ChromaKeyFilter::studio_green()),
+                            ("Blue", [0, 71, 187], ChromaKeyFilter::blue_screen()),
+                            ("Magenta", [255, 0, 255], ChromaKeyFilter::magenta_screen()),
+                            ("Black", [24, 24, 24], ChromaKeyFilter::black_luma()),
+                            ("White", [235, 235, 235], ChromaKeyFilter::white_luma()),
+                        ];
+                        for (lbl, swatch, preset) in presets {
+                            let sw = egui::Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(10.0, 10.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(rect, 2.0, sw);
+                            if ui.small_button(*lbl).clicked() {
+                                clip.chroma_key = *preset;
+                                changed = true;
+                            }
+                        }
+                    });
+
+                    if clip.chroma_key.enabled {
+                        ui.add_space(4.0);
+                        egui::Grid::new("chroma_key_grid")
+                            .num_columns(2)
+                            .spacing([8.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label("Similarity:")
+                                    .on_hover_text("Color distance threshold below which pixels become fully transparent");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut clip.chroma_key.similarity, 0.0..=0.80)
+                                            .fixed_decimals(2),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.end_row();
+
+                                ui.label("Smoothness:")
+                                    .on_hover_text("Soft transition band above Similarity for smooth anti-aliased edges");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut clip.chroma_key.smoothness, 0.0..=0.60)
+                                            .fixed_decimals(2),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.end_row();
+
+                                ui.label("Spill Suppress:")
+                                    .on_hover_text("Removes green/blue key-color reflection from foreground edges");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut clip.chroma_key.spill_suppression,
+                                            0.0..=1.0,
+                                        )
+                                        .fixed_decimals(2),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.end_row();
+
+                                ui.label("Luma Sens:")
+                                    .on_hover_text("Low = ignore shadows/highlights on green screen; High = luma keying");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut clip.chroma_key.luma_weight, 0.0..=1.0)
+                                            .fixed_decimals(2),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.end_row();
+
+                                ui.label("Edge Feather:")
+                                    .on_hover_text("Softens the alpha matte boundary to reduce jagged edges");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut clip.chroma_key.edge_feather, 0.0..=1.0)
+                                            .fixed_decimals(2),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.end_row();
+                            });
+
+                        if ui
+                            .checkbox(&mut clip.chroma_key.invert, "Invert Mask (Keep Key Color Only)")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+                ui.separator();
+            }
 
             // Visual Transitions (In / Out) for all visual clips
             if clip.is_visual() {
@@ -959,6 +1150,24 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if record_draw_clear_requested {
         app.record_drawing_clear_op();
+    }
+    if toggle_chroma_picker {
+        if app.chroma_picker_clip == Some(clip_id) {
+            app.chroma_picker_clip = None;
+            app.status_toast = "Cancelled Chroma Key eyedropper.".into();
+        } else {
+            if app.mouse_recorder.active {
+                app.stop_mouse_tracking();
+            }
+            if app.drawing_recorder.active {
+                app.stop_drawing_recording();
+            }
+            app.canvas_mode = CanvasMode::SelectAndMove;
+            app.chroma_picker_clip = Some(clip_id);
+            app.status_toast =
+                "Eyedropper active: click on the preview canvas to pick the Chroma Key color."
+                    .into();
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 use crate::media::{MediaCache, RgbaFrame};
 use crate::model::{
-    Clip, ClipContent, ClipId, DrawingProperties, DrawingStroke, DrawingTool, Project, TextAlign,
-    TextProperties, TrackKind, Transform, TransitionKind,
+    ChromaKeyFilter, Clip, ClipContent, ClipId, DrawingProperties, DrawingStroke, DrawingTool,
+    Project, TextAlign, TextProperties, TrackKind, Transform, TransitionKind,
 };
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use std::collections::HashMap;
@@ -292,7 +292,12 @@ fn render_clip_onto(
             if let Some(asset) = project.get_asset(*asset_id) {
                 let source_time = clip.source_in + (timeline_time - clip.start_time).max(0.0);
                 if let Some(src) = cache.get_visual_frame(asset, source_time, out_w, out_h) {
-                    composite_transformed_frame(dst, &src, &transform);
+                    if clip.chroma_key.enabled {
+                        let keyed = apply_chroma_key(&src, &clip.chroma_key);
+                        composite_transformed_frame(dst, &keyed, &transform);
+                    } else {
+                        composite_transformed_frame(dst, &src, &transform);
+                    }
                 }
             }
         }
@@ -306,6 +311,218 @@ fn render_clip_onto(
         }
         ClipContent::Audio { .. } => {}
     }
+}
+
+#[inline]
+fn rgb_to_ycbcr(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let y = 0.299 * r + 0.587 * g + 0.114 * b;
+    let cb = -0.168736 * r - 0.331264 * g + 0.5 * b;
+    let cr = 0.5 * r - 0.418688 * g - 0.081312 * b;
+    (y, cb, cr)
+}
+
+#[inline]
+fn ycbcr_to_rgb(y: f32, cb: f32, cr: f32) -> (f32, f32, f32) {
+    let r = (y + 1.402 * cr).clamp(0.0, 1.0);
+    let g = (y - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 1.0);
+    let b = (y + 1.772 * cb).clamp(0.0, 1.0);
+    (r, g, b)
+}
+
+/// Applies YCbCr chromakey filtering with smoothstep edge blending, hue-projected spill suppression,
+/// optional mask inversion, and resolution-independent alpha edge feathering.
+pub fn apply_chroma_key(src: &RgbaFrame, filter: &ChromaKeyFilter) -> RgbaFrame {
+    if !filter.enabled || src.width == 0 || src.height == 0 {
+        return src.clone();
+    }
+
+    let kr = filter.key_color[0] as f32 / 255.0;
+    let kg = filter.key_color[1] as f32 / 255.0;
+    let kb = filter.key_color[2] as f32 / 255.0;
+    let (key_y, key_cb, key_cr) = rgb_to_ycbcr(kr, kg, kb);
+
+    let key_chroma_len = (key_cb * key_cb + key_cr * key_cr).sqrt();
+    let (u_cb, u_cr) = if key_chroma_len > 0.02 {
+        (key_cb / key_chroma_len, key_cr / key_chroma_len)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let sim = filter.similarity.clamp(0.0, 1.0);
+    let smooth = filter.smoothness.clamp(0.0, 1.0);
+    let spill = filter.spill_suppression.clamp(0.0, 1.0);
+    let luma_w = filter.luma_weight.clamp(0.0, 1.0);
+    let feather = filter.edge_feather.clamp(0.0, 1.0);
+    let do_despill = !filter.invert && spill > 1e-4 && key_chroma_len > 0.02;
+
+    let mut out = vec![0u8; src.data.len()];
+    let inv_255 = 1.0 / 255.0;
+
+    for (dst_px, src_px) in out.chunks_exact_mut(4).zip(src.data.chunks_exact(4)) {
+        let a8 = src_px[3];
+        if a8 == 0 {
+            continue;
+        }
+        let r = src_px[0] as f32 * inv_255;
+        let g = src_px[1] as f32 * inv_255;
+        let b = src_px[2] as f32 * inv_255;
+        let (y, cb, cr) = rgb_to_ycbcr(r, g, b);
+
+        let dcb = cb - key_cb;
+        let dcr = cr - key_cr;
+        let dy = (y - key_y) * luma_w;
+        let dist = (dcb * dcb + dcr * dcr + dy * dy).sqrt();
+
+        let mut matte = if dist <= sim {
+            0.0
+        } else if smooth > 1e-5 && dist < sim + smooth {
+            let t = ((dist - sim) / smooth).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        };
+        if filter.invert {
+            matte = 1.0 - matte;
+        }
+
+        let (out_r, out_g, out_b) = if do_despill {
+            let proj = cb * u_cb + cr * u_cr;
+            if proj > 0.0 {
+                let suppress = proj * spill;
+                let (nr, ng, nb) = ycbcr_to_rgb(y, cb - u_cb * suppress, cr - u_cr * suppress);
+                (
+                    (nr * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (ng * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (nb * 255.0).round().clamp(0.0, 255.0) as u8,
+                )
+            } else {
+                (src_px[0], src_px[1], src_px[2])
+            }
+        } else {
+            (src_px[0], src_px[1], src_px[2])
+        };
+
+        dst_px[0] = out_r;
+        dst_px[1] = out_g;
+        dst_px[2] = out_b;
+        dst_px[3] = ((a8 as f32) * matte).round().clamp(0.0, 255.0) as u8;
+    }
+
+    if feather > 0.001 {
+        let radius = (feather * (src.height as f32 * 0.008))
+            .round()
+            .clamp(1.0, 6.0) as usize;
+        blur_alpha_channel(&mut out, src.width as usize, src.height as usize, radius);
+    }
+
+    RgbaFrame {
+        width: src.width,
+        height: src.height,
+        data: out,
+    }
+}
+
+/// Fast separable box blur on the alpha channel of an RGBA8 buffer.
+fn blur_alpha_channel(rgba: &mut [u8], w: usize, h: usize, radius: usize) {
+    if w == 0 || h == 0 || radius == 0 {
+        return;
+    }
+    let mut tmp = vec![0u8; w * h];
+    let diam = (radius * 2 + 1) as u32;
+
+    // Horizontal pass
+    for y in 0..h {
+        let row_rgba = y * w * 4;
+        let row_tmp = y * w;
+        let mut sum: u32 = 0;
+        for dx in -(radius as isize)..=(radius as isize) {
+            let sx = dx.clamp(0, (w - 1) as isize) as usize;
+            sum += rgba[row_rgba + sx * 4 + 3] as u32;
+        }
+        for x in 0..w {
+            tmp[row_tmp + x] = ((sum + diam / 2) / diam).min(255) as u8;
+            let remove_x = (x as isize - radius as isize).clamp(0, (w - 1) as isize) as usize;
+            let add_x = (x as isize + radius as isize + 1).clamp(0, (w - 1) as isize) as usize;
+            sum = sum - rgba[row_rgba + remove_x * 4 + 3] as u32
+                + rgba[row_rgba + add_x * 4 + 3] as u32;
+        }
+    }
+
+    // Vertical pass
+    for x in 0..w {
+        let mut sum: u32 = 0;
+        for dy in -(radius as isize)..=(radius as isize) {
+            let sy = dy.clamp(0, (h - 1) as isize) as usize;
+            sum += tmp[sy * w + x] as u32;
+        }
+        for y in 0..h {
+            rgba[(y * w + x) * 4 + 3] = ((sum + diam / 2) / diam).min(255) as u8;
+            let remove_y = (y as isize - radius as isize).clamp(0, (h - 1) as isize) as usize;
+            let add_y = (y as isize + radius as isize + 1).clamp(0, (h - 1) as isize) as usize;
+            sum = sum - tmp[remove_y * w + x] as u32 + tmp[add_y * w + x] as u32;
+        }
+    }
+}
+
+/// Samples the un-keyed RGB pixel color of `clip` at normalized canvas coordinates `(norm_x, norm_y)`.
+/// Used by the preview canvas eyedropper tool so users can pick the exact key color even when
+/// chromakey is already enabled or the clip is transformed/scaled/rotated.
+pub fn sample_clip_source_color(
+    project: &Project,
+    cache: &MediaCache,
+    clip: &Clip,
+    timeline_time: f64,
+    out_w: u32,
+    out_h: u32,
+    norm_x: f32,
+    norm_y: f32,
+) -> Option<[u8; 3]> {
+    let asset_id = match &clip.content {
+        ClipContent::Video { asset_id, .. } | ClipContent::Image { asset_id } => *asset_id,
+        _ => return None,
+    };
+    let asset = project.get_asset(asset_id)?;
+    let source_time = clip.source_in + (timeline_time - clip.start_time).max(0.0);
+    let src = cache.get_visual_frame(asset, source_time, out_w.max(2), out_h.max(2))?;
+    if src.width == 0 || src.height == 0 {
+        return None;
+    }
+
+    let tr = clip.evaluate_transform(timeline_time);
+    if tr.scale_x.abs() < 1e-4 || tr.scale_y.abs() < 1e-4 {
+        return None;
+    }
+
+    let dw = out_w.max(2) as f32;
+    let dh = out_h.max(2) as f32;
+    let sw = src.width as f32;
+    let sh = src.height as f32;
+
+    let fit = (dw / sw).min(dh / sh);
+    let draw_w = sw * fit * tr.scale_x.abs();
+    let draw_h = sh * fit * tr.scale_y.abs();
+    if draw_w < 1.0 || draw_h < 1.0 {
+        return None;
+    }
+
+    let cx = tr.x * dw;
+    let cy = tr.y * dh;
+    let dx = norm_x * dw - cx;
+    let dy = norm_y * dh - cy;
+    let rad = tr.rotation_deg.to_radians();
+    let cos_r = rad.cos();
+    let sin_r = rad.sin();
+    let lx = dx * cos_r + dy * sin_r;
+    let ly = -dx * sin_r + dy * cos_r;
+
+    let sx = (lx + draw_w * 0.5) * (sw / draw_w);
+    let sy = (ly + draw_h * 0.5) * (sh / draw_h);
+    if sx < 0.0 || sy < 0.0 || sx >= sw || sy >= sh {
+        return None;
+    }
+
+    let px = src.get_pixel(sx as u32, sy as u32);
+    Some([px[0], px[1], px[2]])
 }
 
 /// Smoothstep threshold mask: 0.0 everywhere at `p == 0`, 1.0 everywhere at `p == 1`,
@@ -804,15 +1021,37 @@ fn sample_bilinear(src: &RgbaFrame, x: f32, y: f32, w: i32, h: i32) -> [u8; 4] {
     let w01 = (1.0 - fx) * fy;
     let w11 = fx * fy;
 
+    // Alpha-weighted (premultiplied) bilinear interpolation prevents transparent background RGB
+    // (such as keyed-out green screen pixels) from bleeding colored halos into foreground edges.
+    let wa00 = w00 * p00[3] as f32;
+    let wa10 = w10 * p10[3] as f32;
+    let wa01 = w01 * p01[3] as f32;
+    let wa11 = w11 * p11[3] as f32;
+    let sum_a = wa00 + wa10 + wa01 + wa11;
+    if sum_a <= 1e-3 {
+        return [0, 0, 0, 0];
+    }
+    let inv_a = 1.0 / sum_a;
     [
-        (p00[0] as f32 * w00 + p10[0] as f32 * w10 + p01[0] as f32 * w01 + p11[0] as f32 * w11)
-            as u8,
-        (p00[1] as f32 * w00 + p10[1] as f32 * w10 + p01[1] as f32 * w01 + p11[1] as f32 * w11)
-            as u8,
-        (p00[2] as f32 * w00 + p10[2] as f32 * w10 + p01[2] as f32 * w01 + p11[2] as f32 * w11)
-            as u8,
-        (p00[3] as f32 * w00 + p10[3] as f32 * w10 + p01[3] as f32 * w01 + p11[3] as f32 * w11)
-            as u8,
+        ((p00[0] as f32 * wa00
+            + p10[0] as f32 * wa10
+            + p01[0] as f32 * wa01
+            + p11[0] as f32 * wa11)
+            * inv_a)
+            .clamp(0.0, 255.0) as u8,
+        ((p00[1] as f32 * wa00
+            + p10[1] as f32 * wa10
+            + p01[1] as f32 * wa01
+            + p11[1] as f32 * wa11)
+            * inv_a)
+            .clamp(0.0, 255.0) as u8,
+        ((p00[2] as f32 * wa00
+            + p10[2] as f32 * wa10
+            + p01[2] as f32 * wa01
+            + p11[2] as f32 * wa11)
+            * inv_a)
+            .clamp(0.0, 255.0) as u8,
+        sum_a.clamp(0.0, 255.0) as u8,
     ]
 }
 

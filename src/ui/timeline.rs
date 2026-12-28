@@ -56,6 +56,7 @@ enum PendingTimelineAction {
         is_in: bool,
         kind: TransitionKind,
     },
+    ToggleChromaKey(ClipId),
     SplitClip(ClipId),
     DeleteClip(ClipId),
 }
@@ -1079,6 +1080,29 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 }
                             }
 
+                            // Draw KEY badge on clips with Chroma Key active
+                            if clip.supports_chroma_key()
+                                && clip.chroma_key.enabled
+                                && clip_rect.width() >= 44.0
+                            {
+                                let badge = egui::Rect::from_min_size(
+                                    egui::pos2(clip_rect.max.x - 32.0, clip_rect.min.y + 3.0),
+                                    egui::vec2(28.0, 13.0),
+                                );
+                                painter.rect_filled(
+                                    badge,
+                                    3.0,
+                                    egui::Color32::from_rgba_unmultiplied(20, 74, 42, 225),
+                                );
+                                painter.text(
+                                    badge.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "KEY",
+                                    egui::FontId::proportional(9.0),
+                                    egui::Color32::from_rgb(125, 250, 165),
+                                );
+                            }
+
                             // Clip border
                             let border = if is_selected {
                                 egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 235, 110))
@@ -1132,6 +1156,13 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         clip.transition_out.duration
                                     ));
                                 }
+                                if clip.supports_chroma_key() && clip.chroma_key.enabled {
+                                    let [kr, kg, kb] = clip.chroma_key.key_color;
+                                    tip.push_str(&format!(
+                                        "\nChroma Key: #{kr:02X}{kg:02X}{kb:02X} (sim {:.2}, smooth {:.2})",
+                                        clip.chroma_key.similarity, clip.chroma_key.smoothness
+                                    ));
+                                }
                                 if let ClipContent::Drawing(props) = &clip.content {
                                     if props.has_recorded_timing() {
                                         tip.push_str(&format!(
@@ -1176,6 +1207,19 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         }
                                     });
                                     ui.separator();
+                                    if clip.supports_chroma_key() {
+                                        let ck_label = if clip.chroma_key.enabled {
+                                            "Disable Chroma Key"
+                                        } else {
+                                            "Enable Chroma Key (Green Screen)"
+                                        };
+                                        if ui.button(ck_label).clicked() {
+                                            pending_actions
+                                                .push(PendingTimelineAction::ToggleChromaKey(clip.id));
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                    }
                                     if ui.button("Split at Playhead (S)").clicked() {
                                         pending_actions
                                             .push(PendingTimelineAction::SplitClip(clip.id));
@@ -1411,6 +1455,15 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                         if target.duration < 0.05 {
                             target.duration = default_dur;
                         }
+                    }
+                }
+                app.dirty_preview = true;
+            }
+            PendingTimelineAction::ToggleChromaKey(cid) => {
+                app.push_undo();
+                if let Some((_, c)) = app.project.find_clip_mut(cid) {
+                    if c.supports_chroma_key() {
+                        c.chroma_key.enabled = !c.chroma_key.enabled;
                     }
                 }
                 app.dirty_preview = true;

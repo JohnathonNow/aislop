@@ -1,6 +1,65 @@
 use crate::model::{AssetId, MediaAsset, MediaKind};
 use anyhow::{anyhow, Context, Result};
 use image::AnimationDecoder;
+
+pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "ogv", "flv", "f4v", "wmv", "asf", "mpg", "mpeg",
+    "mpe", "ts", "m2ts", "mts", "vob", "3gp", "3g2", "mxf", "nut", "dv", "y4m", "mjpg", "mjpeg",
+    "gif", "apng",
+];
+
+pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "jfif", "webp", "bmp", "tif", "tiff", "ico", "tga", "pnm", "ppm", "pgm",
+    "pbm", "pam", "hdr", "dds", "ff",
+];
+
+pub const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &[
+    "wav", "mp3", "mp2", "mp1", "ogg", "oga", "flac", "aac", "m4a", "m4b", "aiff", "aif", "aifc",
+    "mka", "weba", "opus", "wma", "ac3",
+];
+
+pub const SUPPORTED_MEDIA_EXTENSIONS: &[&str] = &[
+    // Video & animated containers
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "ogv", "flv", "f4v", "wmv", "asf", "mpg", "mpeg",
+    "mpe", "ts", "m2ts", "mts", "vob", "3gp", "3g2", "mxf", "nut", "dv", "y4m", "mjpg", "mjpeg",
+    "gif", "apng",
+    // Images
+    "png", "jpg", "jpeg", "jfif", "webp", "bmp", "tif", "tiff", "ico", "tga", "pnm", "ppm", "pgm",
+    "pbm", "pam", "hdr", "dds", "ff",
+    // Audio
+    "wav", "mp3", "mp2", "mp1", "ogg", "oga", "flac", "aac", "m4a", "m4b", "aiff", "aif", "aifc",
+    "mka", "weba", "opus", "wma", "ac3",
+];
+
+/// Returns true if `ext` is a video container extension that may require browser/FFmpeg decoding
+/// when it uses codecs like H.264/HEVC/VP9/AV1.
+pub fn is_video_container_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4"
+            | "m4v"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "ogv"
+            | "3gp"
+            | "3g2"
+            | "flv"
+            | "f4v"
+            | "wmv"
+            | "asf"
+            | "mpg"
+            | "mpeg"
+            | "mpe"
+            | "ts"
+            | "m2ts"
+            | "mts"
+            | "vob"
+            | "mxf"
+            | "nut"
+            | "dv"
+    )
+}
 use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
@@ -238,56 +297,154 @@ impl MediaCache {
             .to_ascii_lowercase();
 
         match ext.as_str() {
-            "png" | "jpg" | "jpeg" | "bmp" | "webp" | "tif" | "tiff" => {
+            "png" | "apng" => self.load_png_or_apng_bytes(id, name, &bytes),
+            "webp" => self.load_webp_bytes(id, name, &bytes),
+            "jpg" | "jpeg" | "jfif" | "bmp" | "tif" | "tiff" | "ico" | "tga" | "pnm" | "ppm"
+            | "pgm" | "pbm" | "pam" | "hdr" | "dds" | "ff" => {
                 self.load_image_bytes(id, name, &bytes)
             }
             "gif" => self.load_gif_bytes(id, name, &bytes),
-            "wav" | "mp3" | "ogg" | "flac" | "m4a" | "aac" => {
+            "y4m" => self.load_y4m_bytes(id, name, &bytes),
+            "mjpg" | "mjpeg" => self.load_raw_mjpeg_bytes(id, name, &bytes),
+            "wav" | "mp3" | "mp2" | "mp1" | "ogg" | "oga" | "flac" | "m4a" | "m4b" | "aac"
+            | "aiff" | "aif" | "aifc" | "mka" | "weba" | "opus" | "wma" | "ac3" => {
                 self.load_audio_bytes(id, name, bytes, &ext)
             }
-            "avi" => self.load_mjpeg_avi_bytes(id, name, &bytes),
-            "mp4" | "mkv" | "webm" | "mov" | "m4v" | "flv" | "wmv" => Err(anyhow!(
-                "Browser/in-memory import does not support {ext} video without FFmpeg. Supported formats: PNG/JPEG/WebP/BMP, animated GIF, MJPEG AVI, and WAV/MP3/OGG/FLAC/AAC/M4A."
-            )),
+            "avi" => {
+                if let Ok(asset) = self.load_mjpeg_avi_bytes(id, name.clone(), &bytes) {
+                    return Ok(asset);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.has_ffmpeg() {
+                    return self.import_bytes_via_temp_ffmpeg(id, &name, &bytes);
+                }
+                Err(anyhow!(
+                    "AVI video '{name}' does not use built-in MJPEG encoding. Install FFmpeg on desktop to import other AVI codecs."
+                ))
+            }
+            "mp4" | "m4v" | "mov" | "3gp" | "3g2" => {
+                let mp4_err = match self.load_isomp4_video_bytes(id, name.clone(), &bytes, &ext) {
+                    Ok(asset) => return Ok(asset),
+                    Err(e) => e,
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.has_ffmpeg() {
+                    if let Ok(asset) = self.import_bytes_via_temp_ffmpeg(id, &name, &bytes) {
+                        return Ok(asset);
+                    }
+                }
+                // Handle audio-only MP4/MOV/3GP files via Symphonia if no video track exists
+                if !isomp4_has_video_track(&bytes) {
+                    if let Ok(asset) = self.load_audio_bytes(id, name.clone(), bytes, &ext) {
+                        return Ok(asset);
+                    }
+                }
+                Err(mp4_err)
+            }
+            "mkv" | "webm" | "ogv" | "flv" | "f4v" | "wmv" | "asf" | "mpg" | "mpeg" | "mpe"
+            | "ts" | "m2ts" | "mts" | "vob" | "mxf" | "nut" | "dv" => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.has_ffmpeg() {
+                    return self.import_bytes_via_temp_ffmpeg(id, &name, &bytes);
+                }
+                Err(anyhow!(
+                    "In-memory import of .{ext} video requires FFmpeg on desktop or browser video decoding in WebAssembly."
+                ))
+            }
             _ => {
+                if let Ok(asset) = self.load_png_or_apng_bytes(id, name.clone(), &bytes) {
+                    return Ok(asset);
+                }
+                if let Ok(asset) = self.load_webp_bytes(id, name.clone(), &bytes) {
+                    return Ok(asset);
+                }
                 if let Ok(asset) = self.load_image_bytes(id, name.clone(), &bytes) {
                     return Ok(asset);
                 }
                 if let Ok(asset) = self.load_mjpeg_avi_bytes(id, name.clone(), &bytes) {
                     return Ok(asset);
                 }
+                if let Ok(asset) = self.load_isomp4_video_bytes(id, name.clone(), &bytes, "mp4") {
+                    return Ok(asset);
+                }
+                if let Ok(asset) = self.load_y4m_bytes(id, name.clone(), &bytes) {
+                    return Ok(asset);
+                }
                 self.load_audio_bytes(id, name, bytes, &ext)
             }
         }
     }
 
-    fn load_image_bytes(&mut self, id: AssetId, name: String, bytes: &[u8]) -> Result<MediaAsset> {
-        let img = image::load_from_memory(bytes)
-            .with_context(|| format!("Failed to decode image '{name}'"))?
-            .to_rgba8();
-        let (width, height) = img.dimensions();
-        let frame = Arc::new(RgbaFrame::from_rgba_image(img));
-        self.images.insert(id, frame);
+    /// Registers a pre-decoded video (e.g., decoded natively by the browser in WebAssembly) into the cache.
+    pub fn insert_predecoded_video(
+        &mut self,
+        id: AssetId,
+        name: String,
+        width: u32,
+        height: u32,
+        fps: f64,
+        duration: f64,
+        frames: Vec<Arc<RgbaFrame>>,
+        audio: Option<AudioBuffer>,
+    ) -> Result<MediaAsset> {
+        if frames.is_empty() {
+            return Err(anyhow!("Decoded video '{name}' contained zero frames"));
+        }
+        let fps = fps.clamp(1.0, 120.0);
+        let duration = duration.max(frames.len() as f64 / fps).max(0.1);
+        let has_audio = audio.is_some();
+        if let Some(abuf) = audio {
+            self.audio.insert(id, Arc::new(abuf));
+        }
+        self.predecoded_videos
+            .insert(id, Arc::new(DecodedVideoFrames { fps, frames }));
         Ok(MediaAsset {
             id,
             path: PathBuf::from(&name),
             name,
-            kind: MediaKind::Image,
-            duration: 5.0,
+            kind: MediaKind::Video,
+            duration,
             width,
             height,
-            fps: 30.0,
-            has_audio: false,
+            fps,
+            has_audio,
             procedural_tag: None,
         })
     }
 
-    fn load_gif_bytes(&mut self, id: AssetId, name: String, bytes: &[u8]) -> Result<MediaAsset> {
-        let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
-        let raw_frames = decoder.into_frames().collect_frames()?;
-        if raw_frames.len() <= 1 {
-            return self.load_image_bytes(id, name, bytes);
-        }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn import_bytes_via_temp_ffmpeg(
+        &mut self,
+        id: AssetId,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<MediaAsset> {
+        let safe_name: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let dir = std::env::temp_dir().join("rve_dropped_media");
+        std::fs::create_dir_all(&dir)?;
+        let temp_path = dir.join(format!("{}_{}_{}", std::process::id(), id, safe_name));
+        std::fs::write(&temp_path, bytes)?;
+        let mut asset = self.load_ffmpeg_video_asset(id, &temp_path)?;
+        asset.name = name.to_string();
+        Ok(asset)
+    }
+
+    fn frames_to_video_asset(
+        &mut self,
+        id: AssetId,
+        name: String,
+        path: PathBuf,
+        raw_frames: Vec<image::Frame>,
+    ) -> MediaAsset {
         let mut frames = Vec::with_capacity(raw_frames.len());
         let mut total_ms = 0.0_f64;
         let (mut w, mut h) = (1, 1);
@@ -308,9 +465,9 @@ impl MediaCache {
         let fps = (frames.len() as f64 / duration).clamp(1.0, 60.0);
         self.predecoded_videos
             .insert(id, Arc::new(DecodedVideoFrames { fps, frames }));
-        Ok(MediaAsset {
+        MediaAsset {
             id,
-            path: PathBuf::from(&name),
+            path,
             name,
             kind: MediaKind::Video,
             duration,
@@ -319,7 +476,81 @@ impl MediaCache {
             fps,
             has_audio: false,
             procedural_tag: None,
+        }
+    }
+
+    fn load_image_bytes(&mut self, id: AssetId, name: String, bytes: &[u8]) -> Result<MediaAsset> {
+        // Try extension-hinted format first (required for headerless formats like TGA),
+        // then fall back to magic-byte guessing.
+        let decoded = image::ImageFormat::from_path(&name)
+            .ok()
+            .and_then(|fmt| image::load_from_memory_with_format(bytes, fmt).ok());
+        let img = match decoded {
+            Some(img) => img,
+            None => image::load_from_memory(bytes)
+                .with_context(|| format!("Failed to decode image '{name}'"))?,
+        }
+        .to_rgba8();
+        let (width, height) = img.dimensions();
+        let frame = Arc::new(RgbaFrame::from_rgba_image(img));
+        self.images.insert(id, frame);
+        Ok(MediaAsset {
+            id,
+            path: PathBuf::from(&name),
+            name,
+            kind: MediaKind::Image,
+            duration: 5.0,
+            width,
+            height,
+            fps: 30.0,
+            has_audio: false,
+            procedural_tag: None,
         })
+    }
+
+    fn load_png_or_apng_bytes(
+        &mut self,
+        id: AssetId,
+        name: String,
+        bytes: &[u8],
+    ) -> Result<MediaAsset> {
+        if let Ok(decoder) = image::codecs::png::PngDecoder::new(Cursor::new(bytes)) {
+            if decoder.is_apng().unwrap_or(false) {
+                if let Ok(apng) = decoder.apng() {
+                    if let Ok(raw_frames) = apng.into_frames().collect_frames() {
+                        if raw_frames.len() > 1 {
+                            let path = PathBuf::from(&name);
+                            return Ok(self.frames_to_video_asset(id, name, path, raw_frames));
+                        }
+                    }
+                }
+            }
+        }
+        self.load_image_bytes(id, name, bytes)
+    }
+
+    fn load_webp_bytes(&mut self, id: AssetId, name: String, bytes: &[u8]) -> Result<MediaAsset> {
+        if let Ok(decoder) = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)) {
+            if decoder.has_animation() {
+                if let Ok(raw_frames) = decoder.into_frames().collect_frames() {
+                    if raw_frames.len() > 1 {
+                        let path = PathBuf::from(&name);
+                        return Ok(self.frames_to_video_asset(id, name, path, raw_frames));
+                    }
+                }
+            }
+        }
+        self.load_image_bytes(id, name, bytes)
+    }
+
+    fn load_gif_bytes(&mut self, id: AssetId, name: String, bytes: &[u8]) -> Result<MediaAsset> {
+        let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
+        let raw_frames = decoder.into_frames().collect_frames()?;
+        if raw_frames.len() <= 1 {
+            return self.load_image_bytes(id, name, bytes);
+        }
+        let path = PathBuf::from(&name);
+        Ok(self.frames_to_video_asset(id, name, path, raw_frames))
     }
 
     fn load_audio_bytes(
@@ -377,6 +608,87 @@ impl MediaCache {
         })
     }
 
+    fn load_isomp4_video_bytes(
+        &mut self,
+        id: AssetId,
+        name: String,
+        bytes: &[u8],
+        ext: &str,
+    ) -> Result<MediaAsset> {
+        let (frames, fps, w, h, audio_opt) = decode_isomp4_video_bytes(bytes, ext)?;
+        if frames.is_empty() {
+            return Err(anyhow!("MP4/MOV '{name}' contains no decodable video frames"));
+        }
+        let duration = frames.len() as f64 / fps.max(1.0);
+        let has_audio = audio_opt.is_some();
+        if let Some(abuf) = audio_opt {
+            self.audio.insert(id, Arc::new(abuf));
+        }
+        self.predecoded_videos
+            .insert(id, Arc::new(DecodedVideoFrames { fps, frames }));
+        Ok(MediaAsset {
+            id,
+            path: PathBuf::from(&name),
+            name,
+            kind: MediaKind::Video,
+            duration,
+            width: w,
+            height: h,
+            fps,
+            has_audio,
+            procedural_tag: None,
+        })
+    }
+
+    fn load_y4m_bytes(&mut self, id: AssetId, name: String, bytes: &[u8]) -> Result<MediaAsset> {
+        let (frames, fps, w, h) = decode_y4m_bytes(bytes)?;
+        if frames.is_empty() {
+            return Err(anyhow!("Y4M file '{name}' contains no frames"));
+        }
+        let duration = frames.len() as f64 / fps.max(1.0);
+        self.predecoded_videos
+            .insert(id, Arc::new(DecodedVideoFrames { fps, frames }));
+        Ok(MediaAsset {
+            id,
+            path: PathBuf::from(&name),
+            name,
+            kind: MediaKind::Video,
+            duration,
+            width: w,
+            height: h,
+            fps,
+            has_audio: false,
+            procedural_tag: None,
+        })
+    }
+
+    fn load_raw_mjpeg_bytes(
+        &mut self,
+        id: AssetId,
+        name: String,
+        bytes: &[u8],
+    ) -> Result<MediaAsset> {
+        let (frames, fps, w, h) = decode_raw_mjpeg_bytes(bytes, 30.0)?;
+        if frames.is_empty() {
+            return Err(anyhow!("MJPEG stream '{name}' contains no JPEG frames"));
+        }
+        let duration = frames.len() as f64 / fps.max(1.0);
+        self.predecoded_videos
+            .insert(id, Arc::new(DecodedVideoFrames { fps, frames }));
+        Ok(MediaAsset {
+            id,
+            path: PathBuf::from(&name),
+            name,
+            kind: MediaKind::Video,
+            duration,
+            width: w,
+            height: h,
+            fps,
+            has_audio: false,
+            procedural_tag: None,
+        })
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn import_file(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
         let ext = path
@@ -386,26 +698,65 @@ impl MediaCache {
             .to_ascii_lowercase();
 
         match ext.as_str() {
-            "png" | "jpg" | "jpeg" | "bmp" | "webp" | "tif" | "tiff" => {
-                self.load_image_asset(id, path)
-            }
+            "png" | "apng" => self.load_png_or_apng_asset(id, path),
+            "webp" => self.load_webp_asset(id, path),
+            "jpg" | "jpeg" | "jfif" | "bmp" | "tif" | "tiff" | "ico" | "tga" | "pnm" | "ppm"
+            | "pgm" | "pbm" | "pam" | "hdr" | "dds" | "ff" => self.load_image_asset(id, path),
             "gif" => self.load_gif_asset(id, path),
-            "wav" | "mp3" | "ogg" | "flac" | "m4a" | "aac" => self.load_audio_asset(id, path),
+            "y4m" => self.load_y4m_asset(id, path),
+            "mjpg" | "mjpeg" => self.load_raw_mjpeg_asset(id, path),
+            "wav" | "mp3" | "mp2" | "mp1" | "ogg" | "oga" | "flac" | "m4a" | "m4b" | "aac"
+            | "aiff" | "aif" | "aifc" | "mka" | "weba" | "opus" | "wma" | "ac3" => {
+                self.load_audio_asset(id, path)
+            }
             "avi" => {
                 if let Ok(asset) = self.load_mjpeg_avi_asset(id, path) {
                     return Ok(asset);
                 }
                 self.load_ffmpeg_video_asset(id, path)
             }
-            "mp4" | "mkv" | "webm" | "mov" | "m4v" | "flv" | "wmv" => {
+            "mp4" | "m4v" | "mov" | "3gp" | "3g2" => {
+                // When FFmpeg is installed, prefer streaming via FFmpeg (handles H.264/HEVC/AV1/etc. smoothly).
+                if self.has_ffmpeg() {
+                    if let Ok(asset) = self.load_ffmpeg_video_asset(id, path) {
+                        return Ok(asset);
+                    }
+                }
+                // Pure-Rust ISO BMFF MP4/MOV fallback (decodes MJPEG/PNG/Raw video + Symphonia audio with no FFmpeg!)
+                match self.load_isomp4_video_asset(id, path) {
+                    Ok(asset) => Ok(asset),
+                    Err(mp4_err) => {
+                        if let Ok(bytes) = std::fs::read(path) {
+                            if !isomp4_has_video_track(&bytes) {
+                                if let Ok(asset) = self.load_audio_asset(id, path) {
+                                    return Ok(asset);
+                                }
+                            }
+                        }
+                        if self.has_ffmpeg() {
+                            self.load_ffmpeg_video_asset(id, path)
+                        } else {
+                            Err(mp4_err)
+                        }
+                    }
+                }
+            }
+            "mkv" | "webm" | "ogv" | "flv" | "f4v" | "wmv" | "asf" | "mpg" | "mpeg" | "mpe"
+            | "ts" | "m2ts" | "mts" | "vob" | "mxf" | "nut" | "dv" => {
                 self.load_ffmpeg_video_asset(id, path)
             }
             _ => {
-                // Try image first, then audio, then ffmpeg video
+                // Try image/animated image first, then audio, then pure-Rust video containers, then ffmpeg
                 if let Ok(asset) = self.load_image_asset(id, path) {
                     return Ok(asset);
                 }
                 if let Ok(asset) = self.load_audio_asset(id, path) {
+                    return Ok(asset);
+                }
+                if let Ok(asset) = self.load_isomp4_video_asset(id, path) {
+                    return Ok(asset);
+                }
+                if let Ok(asset) = self.load_y4m_asset(id, path) {
                     return Ok(asset);
                 }
                 self.load_ffmpeg_video_asset(id, path)
@@ -458,11 +809,33 @@ impl MediaCache {
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    if ext == "gif" && !self.predecoded_videos.contains_key(&asset.id) {
-                        let _ = self.load_gif_asset(asset.id, &asset.path)?;
-                    } else if ext == "avi" && !self.predecoded_videos.contains_key(&asset.id) {
-                        let _ = self.load_mjpeg_avi_asset(asset.id, &asset.path);
-                    } else if asset.has_audio && !self.audio.contains_key(&asset.id) {
+                    if !self.predecoded_videos.contains_key(&asset.id) {
+                        match ext.as_str() {
+                            "gif" => {
+                                let _ = self.load_gif_asset(asset.id, &asset.path);
+                            }
+                            "png" | "apng" => {
+                                let _ = self.load_png_or_apng_asset(asset.id, &asset.path);
+                            }
+                            "webp" => {
+                                let _ = self.load_webp_asset(asset.id, &asset.path);
+                            }
+                            "avi" => {
+                                let _ = self.load_mjpeg_avi_asset(asset.id, &asset.path);
+                            }
+                            "y4m" => {
+                                let _ = self.load_y4m_asset(asset.id, &asset.path);
+                            }
+                            "mjpg" | "mjpeg" => {
+                                let _ = self.load_raw_mjpeg_asset(asset.id, &asset.path);
+                            }
+                            "mp4" | "m4v" | "mov" | "3gp" | "3g2" if !self.has_ffmpeg() => {
+                                let _ = self.load_isomp4_video_asset(asset.id, &asset.path);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if asset.has_audio && !self.audio.contains_key(&asset.id) {
                         if let Ok(buf) = self.extract_audio_via_ffmpeg(&asset.path) {
                             self.audio.insert(asset.id, Arc::new(buf));
                         }
@@ -500,6 +873,34 @@ impl MediaCache {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn load_png_or_apng_asset(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Image.png")
+            .to_string();
+        let mut asset = self.load_png_or_apng_bytes(id, name, &bytes)?;
+        asset.path = path.to_path_buf();
+        Ok(asset)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_webp_asset(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Image.webp")
+            .to_string();
+        let mut asset = self.load_webp_bytes(id, name, &bytes)?;
+        asset.path = path.to_path_buf();
+        Ok(asset)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn load_gif_asset(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
         let file = File::open(path)?;
         let decoder = image::codecs::gif::GifDecoder::new(BufReader::new(file))?;
@@ -507,47 +908,73 @@ impl MediaCache {
         if raw_frames.len() <= 1 {
             return self.load_image_asset(id, path);
         }
-        let mut frames = Vec::with_capacity(raw_frames.len());
-        let mut total_ms = 0.0_f64;
-        let (mut w, mut h) = (1, 1);
-        for rf in raw_frames {
-            let (num, den) = rf.delay().numer_denom_ms();
-            let ms = if den > 0 && num > 0 {
-                num as f64 / den as f64
-            } else {
-                100.0
-            };
-            total_ms += ms;
-            let rgba = rf.into_buffer();
-            w = rgba.width();
-            h = rgba.height();
-            frames.push(Arc::new(RgbaFrame::from_rgba_image(rgba)));
-        }
-        let duration = (total_ms / 1000.0).max(0.1);
-        let fps = (frames.len() as f64 / duration).clamp(1.0, 60.0);
-        self.predecoded_videos
-            .insert(id, Arc::new(DecodedVideoFrames { fps, frames }));
-        Ok(MediaAsset {
-            id,
-            name: path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("GIF")
-                .to_string(),
-            path: path.to_path_buf(),
-            kind: MediaKind::Video,
-            duration,
-            width: w,
-            height: h,
-            fps,
-            has_audio: false,
-            procedural_tag: None,
-        })
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("GIF")
+            .to_string();
+        Ok(self.frames_to_video_asset(id, name, path.to_path_buf(), raw_frames))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_isomp4_video_asset(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mp4")
+            .to_ascii_lowercase();
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Video.mp4")
+            .to_string();
+        let mut asset = self.load_isomp4_video_bytes(id, name, &bytes, &ext)?;
+        asset.path = path.to_path_buf();
+        Ok(asset)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_y4m_asset(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Video.y4m")
+            .to_string();
+        let mut asset = self.load_y4m_bytes(id, name, &bytes)?;
+        asset.path = path.to_path_buf();
+        Ok(asset)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_raw_mjpeg_asset(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Video.mjpg")
+            .to_string();
+        let mut asset = self.load_raw_mjpeg_bytes(id, name, &bytes)?;
+        asset.path = path.to_path_buf();
+        Ok(asset)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn load_audio_asset(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
-        let buf = decode_audio_file(path)?;
+        let buf = match decode_audio_file(path) {
+            Ok(b) => b,
+            Err(sym_err) => {
+                if self.ffmpeg_path.is_some() {
+                    self.extract_audio_via_ffmpeg(path).map_err(|_| sym_err)?
+                } else {
+                    return Err(sym_err);
+                }
+            }
+        };
         let duration = buf.duration();
         self.audio.insert(id, Arc::new(buf));
         Ok(MediaAsset {
@@ -601,71 +1028,84 @@ impl MediaCache {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn load_ffmpeg_video_asset(&mut self, id: AssetId, path: &Path) -> Result<MediaAsset> {
-        let ffprobe = self.ffprobe_path.clone().ok_or_else(|| {
-            anyhow!(
-                "FFmpeg/ffprobe is not installed in PATH. Install FFmpeg to import MP4/MKV/WebM/MOV files, or use built-in MJPEG AVI, animated GIF, PNG/JPEG, and WAV/MP3/OGG/FLAC."
-            )
-        })?;
-        let output = Command::new(&ffprobe)
-            .args([
-                "-v",
-                "error",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-            ])
-            .arg(path)
-            .output()
-            .context("Failed to execute ffprobe")?;
+        let (width, height, fps, duration, found_video, has_audio) =
+            if let Some(ffprobe) = self.ffprobe_path.clone() {
+                let output = Command::new(&ffprobe)
+                    .args([
+                        "-v",
+                        "error",
+                        "-print_format",
+                        "json",
+                        "-show_format",
+                        "-show_streams",
+                    ])
+                    .arg(path)
+                    .output()
+                    .context("Failed to execute ffprobe")?;
 
-        if !output.status.success() {
-            return Err(anyhow!(
-                "ffprobe failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
+                if !output.status.success() {
+                    return Err(anyhow!(
+                        "ffprobe failed: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
 
-        let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-        let streams = json["streams"]
-            .as_array()
-            .ok_or_else(|| anyhow!("No streams found in media file"))?;
+                let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+                let streams = json["streams"]
+                    .as_array()
+                    .ok_or_else(|| anyhow!("No streams found in media file"))?;
 
-        let mut width = 1280_u32;
-        let mut height = 720_u32;
-        let mut fps = 30.0_f64;
-        let mut has_audio = false;
-        let mut found_video = false;
+                let mut width = 1280_u32;
+                let mut height = 720_u32;
+                let mut fps = 30.0_f64;
+                let mut has_audio = false;
+                let mut found_video = false;
 
-        for st in streams {
-            match st["codec_type"].as_str() {
-                Some("video") if !found_video => {
-                    found_video = true;
-                    width = st["width"].as_u64().unwrap_or(1280) as u32;
-                    height = st["height"].as_u64().unwrap_or(720) as u32;
-                    if let Some(r_str) = st["avg_frame_rate"]
-                        .as_str()
-                        .or_else(|| st["r_frame_rate"].as_str())
-                    {
-                        fps = parse_fraction(r_str).unwrap_or(30.0).clamp(1.0, 120.0);
+                for st in streams {
+                    match st["codec_type"].as_str() {
+                        Some("video") if !found_video => {
+                            found_video = true;
+                            width = st["width"].as_u64().unwrap_or(1280) as u32;
+                            height = st["height"].as_u64().unwrap_or(720) as u32;
+                            if let Some(r_str) = st["avg_frame_rate"]
+                                .as_str()
+                                .or_else(|| st["r_frame_rate"].as_str())
+                            {
+                                fps = parse_fraction(r_str).unwrap_or(30.0).clamp(1.0, 120.0);
+                            }
+                        }
+                        Some("audio") => {
+                            has_audio = true;
+                        }
+                        _ => {}
                     }
                 }
-                Some("audio") => {
-                    has_audio = true;
-                }
-                _ => {}
-            }
-        }
+
+                let duration = json["format"]["duration"]
+                    .as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(5.0)
+                    .max(0.1);
+                (width, height, fps, duration, found_video, has_audio)
+            } else if let Some(ffmpeg) = self.ffmpeg_path.clone() {
+                // Fallback metadata probing using `ffmpeg -i` when `ffprobe` is not installed
+                let output = Command::new(&ffmpeg)
+                    .args(["-hide_banner", "-i"])
+                    .arg(path)
+                    .output()
+                    .context("Failed to execute ffmpeg")?;
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                parse_ffmpeg_probe_stderr(&stderr)
+                    .ok_or_else(|| anyhow!("Could not probe media streams via ffmpeg"))?
+            } else {
+                return Err(anyhow!(
+                    "FFmpeg is not installed in PATH. Install FFmpeg to import H.264/HEVC/VP9 MP4/MKV/WebM/MOV/MPEG/TS files, or use built-in MJPEG/PNG MP4/MOV, MJPEG AVI, Y4M, animated GIF/WebP/APNG, images, and WAV/MP3/OGG/FLAC/AAC/M4A/AIFF/MKA."
+                ));
+            };
 
         if !found_video {
             return self.load_audio_asset(id, path);
         }
-
-        let duration = json["format"]["duration"]
-            .as_str()
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or(5.0)
-            .max(0.1);
 
         if has_audio {
             if let Ok(abuf) = self.extract_audio_via_ffmpeg(path) {
@@ -792,6 +1232,11 @@ impl MediaCache {
                     let h = max_h.clamp(90, 720);
                     Some(Arc::new(generate_demo_bg_frame(w, h, source_time)))
                 }
+                Some("demo_greenscreen") => {
+                    let w = max_w.clamp(160, 1280);
+                    let h = max_h.clamp(90, 720);
+                    Some(Arc::new(generate_greenscreen_demo_frame(w, h, source_time)))
+                }
                 Some("sticker_star") => self.images.get(&asset.id).cloned(),
                 Some("sticker_cursor") => self.images.get(&asset.id).cloned(),
                 _ => self.images.get(&asset.id).cloned(),
@@ -897,6 +1342,68 @@ fn parse_fraction(s: &str) -> Option<f64> {
         }
     }
     s.trim().parse::<f64>().ok()
+}
+
+/// Parses stream metadata from `ffmpeg -i` stderr when `ffprobe` is unavailable.
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_ffmpeg_probe_stderr(stderr: &str) -> Option<(u32, u32, f64, f64, bool, bool)> {
+    let mut width = 1280_u32;
+    let mut height = 720_u32;
+    let mut fps = 30.0_f64;
+    let mut duration = 5.0_f64;
+    let mut found_video = false;
+    let mut has_audio = false;
+
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Duration:") {
+            if let Some(ts) = rest.split(',').next() {
+                let parts: Vec<&str> = ts.trim().split(':').collect();
+                if parts.len() == 3 {
+                    if let (Ok(h), Ok(m), Ok(s)) = (
+                        parts[0].parse::<f64>(),
+                        parts[1].parse::<f64>(),
+                        parts[2].parse::<f64>(),
+                    ) {
+                        duration = (h * 3600.0 + m * 60.0 + s).max(0.1);
+                    }
+                }
+            }
+        } else if trimmed.starts_with("Stream #") && trimmed.contains("Video:") && !found_video {
+            found_video = true;
+            for token in trimmed.split([',', ' ']) {
+                let tok = token.trim();
+                if let Some((w_s, h_s)) = tok.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>()) {
+                        if (16..=16384).contains(&w) && (16..=16384).contains(&h) {
+                            width = w;
+                            height = h;
+                            break;
+                        }
+                    }
+                }
+            }
+            for seg in trimmed.split(',') {
+                let seg = seg.trim();
+                if let Some(num) = seg.strip_suffix(" fps").or_else(|| seg.strip_suffix(" tbr")) {
+                    if let Ok(v) = num.trim().parse::<f64>() {
+                        if (1.0..=240.0).contains(&v) {
+                            fps = v.clamp(1.0, 120.0);
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if trimmed.starts_with("Stream #") && trimmed.contains("Audio:") {
+            has_audio = true;
+        }
+    }
+
+    if found_video || has_audio {
+        Some((width, height, fps, duration, found_video, has_audio))
+    } else {
+        None
+    }
 }
 
 pub fn find_executable(name: &str) -> Option<PathBuf> {
@@ -1191,6 +1698,594 @@ fn decode_mjpeg_avi_reader<R: Read + Seek>(
     Ok((frames, fps, width, height, audio_opt))
 }
 
+struct Mp4BoxIter<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Mp4BoxIter<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+}
+
+impl<'a> Iterator for Mp4BoxIter<'a> {
+    type Item = ([u8; 4], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos + 8 > self.data.len() {
+            return None;
+        }
+        let size32 = u32::from_be_bytes([
+            self.data[self.pos],
+            self.data[self.pos + 1],
+            self.data[self.pos + 2],
+            self.data[self.pos + 3],
+        ]) as u64;
+        let fourcc = [
+            self.data[self.pos + 4],
+            self.data[self.pos + 5],
+            self.data[self.pos + 6],
+            self.data[self.pos + 7],
+        ];
+        let (header_len, total_size) = if size32 == 0 {
+            (8usize, (self.data.len() - self.pos) as u64)
+        } else if size32 == 1 {
+            if self.pos + 16 > self.data.len() {
+                return None;
+            }
+            let size64 = u64::from_be_bytes([
+                self.data[self.pos + 8],
+                self.data[self.pos + 9],
+                self.data[self.pos + 10],
+                self.data[self.pos + 11],
+                self.data[self.pos + 12],
+                self.data[self.pos + 13],
+                self.data[self.pos + 14],
+                self.data[self.pos + 15],
+            ]);
+            if size64 < 16 {
+                return None;
+            }
+            (16usize, size64)
+        } else if size32 < 8 {
+            return None;
+        } else {
+            (8usize, size32)
+        };
+
+        let box_end = (self.pos as u64).saturating_add(total_size);
+        if box_end > self.data.len() as u64 {
+            return None;
+        }
+        let end = box_end as usize;
+        let payload = &self.data[self.pos + header_len..end];
+        self.pos = end;
+        Some((fourcc, payload))
+    }
+}
+
+fn find_mp4_box<'a>(data: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
+    Mp4BoxIter::new(data)
+        .find(|(cc, _)| cc == target)
+        .map(|(_, payload)| payload)
+}
+
+/// Returns true if an ISO BMFF (MP4/MOV/M4V/3GP) byte buffer contains a video track (`hdlr == vide`).
+pub fn isomp4_has_video_track(bytes: &[u8]) -> bool {
+    let Some(moov) = find_mp4_box(bytes, b"moov") else {
+        return false;
+    };
+    for (cc, trak) in Mp4BoxIter::new(moov) {
+        if cc != *b"trak" {
+            continue;
+        }
+        if let Some(mdia) = find_mp4_box(trak, b"mdia") {
+            if let Some(hdlr) = find_mp4_box(mdia, b"hdlr") {
+                if hdlr.len() >= 12 && &hdlr[8..12] == b"vide" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Pure-Rust ISO BMFF (MP4 / MOV / M4V / 3GP) demuxer and decoder for MJPEG, PNG, and uncompressed
+/// RGB/RGBA video tracks plus optional Symphonia-decoded audio tracks (AAC/MP3/PCM/ADPCM).
+pub fn decode_isomp4_video_bytes(
+    bytes: &[u8],
+    ext: &str,
+) -> Result<(Vec<Arc<RgbaFrame>>, f64, u32, u32, Option<AudioBuffer>)> {
+    let moov = find_mp4_box(bytes, b"moov")
+        .ok_or_else(|| anyhow!("Not a valid MP4/MOV file (missing 'moov' atom)"))?;
+
+    let mut video_stbl: Option<&[u8]> = None;
+    let mut timescale: u32 = 30_000;
+    let mut track_duration_ticks: u64 = 0;
+
+    for (cc, trak) in Mp4BoxIter::new(moov) {
+        if cc != *b"trak" {
+            continue;
+        }
+        let Some(mdia) = find_mp4_box(trak, b"mdia") else {
+            continue;
+        };
+        let Some(hdlr) = find_mp4_box(mdia, b"hdlr") else {
+            continue;
+        };
+        if hdlr.len() < 12 || &hdlr[8..12] != b"vide" {
+            continue;
+        }
+        if let Some(mdhd) = find_mp4_box(mdia, b"mdhd") {
+            if mdhd.len() >= 20 && mdhd[0] == 0 {
+                timescale = u32::from_be_bytes([mdhd[12], mdhd[13], mdhd[14], mdhd[15]]).max(1);
+                track_duration_ticks =
+                    u32::from_be_bytes([mdhd[16], mdhd[17], mdhd[18], mdhd[19]]) as u64;
+            } else if mdhd.len() >= 32 && mdhd[0] == 1 {
+                timescale = u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]]).max(1);
+                track_duration_ticks = u64::from_be_bytes([
+                    mdhd[24], mdhd[25], mdhd[26], mdhd[27], mdhd[28], mdhd[29], mdhd[30], mdhd[31],
+                ]);
+            }
+        }
+        if let Some(minf) = find_mp4_box(mdia, b"minf") {
+            if let Some(stbl) = find_mp4_box(minf, b"stbl") {
+                video_stbl = Some(stbl);
+                break;
+            }
+        }
+    }
+
+    let stbl = video_stbl.ok_or_else(|| anyhow!("MP4/MOV contains no video track"))?;
+
+    // Parse stsd for codec fourcc & frame dimensions
+    let mut codec_fourcc = *b"????";
+    let mut width = 0_u32;
+    let mut height = 0_u32;
+    if let Some(stsd) = find_mp4_box(stbl, b"stsd") {
+        if stsd.len() >= 16 {
+            let entry_data = &stsd[8..];
+            if entry_data.len() >= 8 {
+                codec_fourcc.copy_from_slice(&entry_data[4..8]);
+                if entry_data.len() >= 36 {
+                    width = u16::from_be_bytes([entry_data[32], entry_data[33]]) as u32;
+                    height = u16::from_be_bytes([entry_data[34], entry_data[35]]) as u32;
+                }
+            }
+        }
+    }
+
+    // Parse stsz (sample sizes)
+    let stsz = find_mp4_box(stbl, b"stsz")
+        .ok_or_else(|| anyhow!("MP4/MOV video track missing 'stsz' sample size table"))?;
+    if stsz.len() < 12 {
+        return Err(anyhow!("Truncated 'stsz' box in MP4/MOV"));
+    }
+    let default_sample_size = u32::from_be_bytes([stsz[4], stsz[5], stsz[6], stsz[7]]);
+    let sample_count = u32::from_be_bytes([stsz[8], stsz[9], stsz[10], stsz[11]]) as usize;
+    if sample_count == 0 {
+        return Err(anyhow!("MP4/MOV video track has 0 samples"));
+    }
+    let mut sample_sizes = Vec::with_capacity(sample_count);
+    if default_sample_size > 0 {
+        sample_sizes.resize(sample_count, default_sample_size as usize);
+    } else {
+        if stsz.len() < 12 + sample_count * 4 {
+            return Err(anyhow!("Truncated 'stsz' sample size entries"));
+        }
+        for i in 0..sample_count {
+            let off = 12 + i * 4;
+            let sz =
+                u32::from_be_bytes([stsz[off], stsz[off + 1], stsz[off + 2], stsz[off + 3]])
+                    as usize;
+            sample_sizes.push(sz);
+        }
+    }
+
+    // Parse stco or co64 (chunk offsets)
+    let mut chunk_offsets: Vec<u64> = Vec::new();
+    if let Some(stco) = find_mp4_box(stbl, b"stco") {
+        if stco.len() >= 8 {
+            let count = u32::from_be_bytes([stco[4], stco[5], stco[6], stco[7]]) as usize;
+            let max_entries = ((stco.len() - 8) / 4).min(count);
+            for i in 0..max_entries {
+                let off = 8 + i * 4;
+                chunk_offsets.push(u32::from_be_bytes([
+                    stco[off],
+                    stco[off + 1],
+                    stco[off + 2],
+                    stco[off + 3],
+                ]) as u64);
+            }
+        }
+    } else if let Some(co64) = find_mp4_box(stbl, b"co64") {
+        if co64.len() >= 8 {
+            let count = u32::from_be_bytes([co64[4], co64[5], co64[6], co64[7]]) as usize;
+            let max_entries = ((co64.len() - 8) / 8).min(count);
+            for i in 0..max_entries {
+                let off = 8 + i * 8;
+                chunk_offsets.push(u64::from_be_bytes([
+                    co64[off],
+                    co64[off + 1],
+                    co64[off + 2],
+                    co64[off + 3],
+                    co64[off + 4],
+                    co64[off + 5],
+                    co64[off + 6],
+                    co64[off + 7],
+                ]));
+            }
+        }
+    }
+    if chunk_offsets.is_empty() {
+        return Err(anyhow!("MP4/MOV video track missing chunk offsets ('stco'/'co64')"));
+    }
+
+    // Parse stsc (sample-to-chunk runs)
+    let mut stsc_entries: Vec<(usize, usize)> = Vec::new();
+    if let Some(stsc) = find_mp4_box(stbl, b"stsc") {
+        if stsc.len() >= 8 {
+            let count = u32::from_be_bytes([stsc[4], stsc[5], stsc[6], stsc[7]]) as usize;
+            let max_entries = ((stsc.len() - 8) / 12).min(count);
+            for i in 0..max_entries {
+                let off = 8 + i * 12;
+                let first_chunk =
+                    u32::from_be_bytes([stsc[off], stsc[off + 1], stsc[off + 2], stsc[off + 3]])
+                        .max(1) as usize;
+                let spc = u32::from_be_bytes([
+                    stsc[off + 4],
+                    stsc[off + 5],
+                    stsc[off + 6],
+                    stsc[off + 7],
+                ]) as usize;
+                stsc_entries.push((first_chunk, spc));
+            }
+        }
+    }
+    if stsc_entries.is_empty() {
+        stsc_entries.push((1, 1));
+    }
+
+    // Compute FPS from stts (or mdhd duration fallback)
+    let mut fps = 30.0_f64;
+    if let Some(stts) = find_mp4_box(stbl, b"stts") {
+        if stts.len() >= 8 {
+            let count = u32::from_be_bytes([stts[4], stts[5], stts[6], stts[7]]) as usize;
+            let max_entries = ((stts.len() - 8) / 8).min(count);
+            let mut total_samples: u64 = 0;
+            let mut total_ticks: u64 = 0;
+            for i in 0..max_entries {
+                let off = 8 + i * 8;
+                let sc = u32::from_be_bytes([stts[off], stts[off + 1], stts[off + 2], stts[off + 3]])
+                    as u64;
+                let sd = u32::from_be_bytes([
+                    stts[off + 4],
+                    stts[off + 5],
+                    stts[off + 6],
+                    stts[off + 7],
+                ]) as u64;
+                total_samples = total_samples.saturating_add(sc);
+                total_ticks = total_ticks.saturating_add(sc.saturating_mul(sd));
+            }
+            if total_samples > 0 && total_ticks > 0 {
+                fps = (timescale as f64 * total_samples as f64 / total_ticks as f64).clamp(1.0, 120.0);
+            }
+        }
+    } else if track_duration_ticks > 0 {
+        let dur_sec = track_duration_ticks as f64 / timescale as f64;
+        if dur_sec > 0.01 {
+            fps = (sample_count as f64 / dur_sec).clamp(1.0, 120.0);
+        }
+    }
+
+    // Assemble exact (offset, size) pairs for every sample
+    let mut sample_spans: Vec<(usize, usize)> = Vec::with_capacity(sample_count);
+    let mut sample_idx = 0usize;
+    for (run_idx, &(first_chunk, spc)) in stsc_entries.iter().enumerate() {
+        let next_first_chunk = stsc_entries
+            .get(run_idx + 1)
+            .map(|e| e.0)
+            .unwrap_or(chunk_offsets.len() + 1);
+        for chunk_1based in first_chunk..next_first_chunk {
+            if chunk_1based > chunk_offsets.len() || sample_idx >= sample_count {
+                break;
+            }
+            let mut offset = chunk_offsets[chunk_1based - 1] as usize;
+            for _ in 0..spc {
+                if sample_idx >= sample_count {
+                    break;
+                }
+                let sz = sample_sizes[sample_idx];
+                if offset + sz <= bytes.len() {
+                    sample_spans.push((offset, sz));
+                }
+                offset = offset.saturating_add(sz);
+                sample_idx += 1;
+            }
+        }
+    }
+
+    if sample_spans.is_empty() {
+        return Err(anyhow!("MP4/MOV contained no readable video sample payloads"));
+    }
+
+    // Decode frames (supports MJPEG/Photo-JPEG, PNG-in-MOV/MP4, and uncompressed raw RGB/RGBA)
+    let mut frames = Vec::with_capacity(sample_spans.len());
+    for (off, sz) in sample_spans {
+        let payload = &bytes[off..off + sz];
+        if payload.len() >= 2 && payload[0] == 0xFF && payload[1] == 0xD8 {
+            if let Ok(img) = image::load_from_memory_with_format(payload, image::ImageFormat::Jpeg) {
+                let rgba = img.to_rgba8();
+                if width == 0 || height == 0 {
+                    width = rgba.width();
+                    height = rgba.height();
+                }
+                frames.push(Arc::new(RgbaFrame::from_rgba_image(rgba)));
+            }
+        } else if payload.len() >= 8 && &payload[0..8] == b"\x89PNG\r\n\x1a\n" {
+            if let Ok(img) = image::load_from_memory_with_format(payload, image::ImageFormat::Png) {
+                let rgba = img.to_rgba8();
+                if width == 0 || height == 0 {
+                    width = rgba.width();
+                    height = rgba.height();
+                }
+                frames.push(Arc::new(RgbaFrame::from_rgba_image(rgba)));
+            }
+        } else if &codec_fourcc == b"raw " && width > 0 && height > 0 {
+            let px_count = (width as usize).saturating_mul(height as usize);
+            if payload.len() == px_count * 3 {
+                let mut rgba = Vec::with_capacity(px_count * 4);
+                for rgb in payload.chunks_exact(3) {
+                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
+                frames.push(Arc::new(RgbaFrame {
+                    width,
+                    height,
+                    data: rgba,
+                }));
+            } else if payload.len() == px_count * 4 {
+                frames.push(Arc::new(RgbaFrame {
+                    width,
+                    height,
+                    data: payload.to_vec(),
+                }));
+            }
+        }
+    }
+
+    if frames.is_empty() {
+        let codec_name: String = codec_fourcc
+            .iter()
+            .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
+            .collect();
+        return Err(anyhow!(
+            "MP4/MOV video uses codec '{codec_name}' ({width}x{height}), which requires FFmpeg on desktop or browser video decoding in WebAssembly."
+        ));
+    }
+
+    // Attempt pure-Rust audio extraction from the same MP4/MOV via Symphonia
+    let audio_opt = decode_audio_bytes(bytes.to_vec(), Some(ext)).ok();
+
+    Ok((frames, fps, width, height, audio_opt))
+}
+
+/// Pure-Rust YUV4MPEG2 (`.y4m`) video decoder supporting 4:2:0, 4:2:2, 4:4:4, and monochrome frames.
+pub fn decode_y4m_bytes(bytes: &[u8]) -> Result<(Vec<Arc<RgbaFrame>>, f64, u32, u32)> {
+    let header_end = bytes
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or_else(|| anyhow!("Invalid Y4M file (missing header newline)"))?;
+    let header = std::str::from_utf8(&bytes[..header_end])
+        .context("Invalid UTF-8 in Y4M header")?
+        .trim_end_matches('\r');
+    if !header.starts_with("YUV4MPEG2") {
+        return Err(anyhow!("Not a YUV4MPEG2 (.y4m) file"));
+    }
+
+    let mut width = 0_u32;
+    let mut height = 0_u32;
+    let mut fps = 30.0_f64;
+    let mut chroma = "420";
+
+    for token in header.split_ascii_whitespace().skip(1) {
+        if let Some(w_s) = token.strip_prefix('W') {
+            width = w_s.parse::<u32>().unwrap_or(0);
+        } else if let Some(h_s) = token.strip_prefix('H') {
+            height = h_s.parse::<u32>().unwrap_or(0);
+        } else if let Some(f_s) = token.strip_prefix('F') {
+            if let Some((num_s, den_s)) = f_s.split_once(':') {
+                if let (Ok(n), Ok(d)) = (num_s.parse::<f64>(), den_s.parse::<f64>()) {
+                    if d > 0.0 && n > 0.0 {
+                        fps = (n / d).clamp(1.0, 120.0);
+                    }
+                }
+            }
+        } else if let Some(c_s) = token.strip_prefix('C') {
+            chroma = c_s;
+        }
+    }
+
+    if width == 0 || height == 0 {
+        return Err(anyhow!("Y4M header missing valid width/height"));
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    let (cw, ch, has_chroma) = if chroma.starts_with("444") {
+        (w, h, true)
+    } else if chroma.starts_with("422") {
+        ((w + 1) / 2, h, true)
+    } else if chroma.starts_with("mono") {
+        (0, 0, false)
+    } else {
+        // 420, 420jpeg, 420mpeg2, 420paldv
+        ((w + 1) / 2, (h + 1) / 2, true)
+    };
+
+    let y_len = w * h;
+    let c_len = cw * ch;
+    let frame_payload_len = y_len + if has_chroma { c_len * 2 } else { 0 };
+
+    let mut frames = Vec::new();
+    let mut pos = header_end + 1;
+    while pos < bytes.len() {
+        let Some(rel_nl) = bytes[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let frame_hdr = std::str::from_utf8(&bytes[pos..pos + rel_nl])
+            .unwrap_or("")
+            .trim_end_matches('\r');
+        pos += rel_nl + 1;
+        if !frame_hdr.starts_with("FRAME") {
+            break;
+        }
+        if pos + frame_payload_len > bytes.len() {
+            break;
+        }
+
+        let y_plane = &bytes[pos..pos + y_len];
+        let mut rgba = vec![255u8; y_len * 4];
+        if !has_chroma {
+            for i in 0..y_len {
+                let v = y_plane[i];
+                rgba[i * 4] = v;
+                rgba[i * 4 + 1] = v;
+                rgba[i * 4 + 2] = v;
+            }
+        } else {
+            let cb_plane = &bytes[pos + y_len..pos + y_len + c_len];
+            let cr_plane = &bytes[pos + y_len + c_len..pos + y_len + c_len * 2];
+            let full_range = chroma.contains("jpeg");
+            for py in 0..h {
+                let cy = (py * ch) / h;
+                for px in 0..w {
+                    let cx = (px * cw) / w;
+                    let y_raw = y_plane[py * w + px] as f32;
+                    let cb = cb_plane[cy * cw + cx] as f32 - 128.0;
+                    let cr = cr_plane[cy * cw + cx] as f32 - 128.0;
+                    let (r, g, b) = if full_range {
+                        (
+                            y_raw + 1.402 * cr,
+                            y_raw - 0.344136 * cb - 0.714136 * cr,
+                            y_raw + 1.772 * cb,
+                        )
+                    } else {
+                        let y_scaled = (y_raw - 16.0) * 1.164383;
+                        (
+                            y_scaled + 1.596027 * cr,
+                            y_scaled - 0.391762 * cb - 0.812968 * cr,
+                            y_scaled + 2.017232 * cb,
+                        )
+                    };
+                    let idx = (py * w + px) * 4;
+                    rgba[idx] = r.round().clamp(0.0, 255.0) as u8;
+                    rgba[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
+                    rgba[idx + 2] = b.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+
+        frames.push(Arc::new(RgbaFrame {
+            width,
+            height,
+            data: rgba,
+        }));
+        pos += frame_payload_len;
+    }
+
+    if frames.is_empty() {
+        return Err(anyhow!("Y4M file contained no valid frames"));
+    }
+    Ok((frames, fps, width, height))
+}
+
+/// Pure-Rust decoder for raw concatenated MJPEG streams (`.mjpg` / `.mjpeg`).
+pub fn decode_raw_mjpeg_bytes(
+    bytes: &[u8],
+    default_fps: f64,
+) -> Result<(Vec<Arc<RgbaFrame>>, f64, u32, u32)> {
+    let mut frames = Vec::new();
+    let mut width = 0_u32;
+    let mut height = 0_u32;
+    let mut i = 0usize;
+
+    while i + 3 < bytes.len() {
+        // Find SOI (FF D8)
+        if !(bytes[i] == 0xFF && bytes[i + 1] == 0xD8) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut p = i + 2;
+        let mut end = None;
+
+        // Walk JPEG markers so we don't stop at FF D9 inside metadata segments
+        while p + 1 < bytes.len() {
+            if bytes[p] != 0xFF {
+                p += 1;
+                continue;
+            }
+            while p < bytes.len() && bytes[p] == 0xFF {
+                p += 1;
+            }
+            if p >= bytes.len() {
+                break;
+            }
+            let marker = bytes[p];
+            p += 1;
+            if marker == 0xD9 {
+                end = Some(p);
+                break;
+            } else if marker == 0x00 || (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+                continue;
+            } else if marker == 0xDA {
+                // Start of Scan: skip SOS header then scan entropy data until FF D9
+                if p + 2 <= bytes.len() {
+                    let seg_len = u16::from_be_bytes([bytes[p], bytes[p + 1]]) as usize;
+                    p = (p + seg_len).min(bytes.len());
+                }
+                while p + 1 < bytes.len() {
+                    if bytes[p] == 0xFF && bytes[p + 1] == 0xD9 {
+                        end = Some(p + 2);
+                        break;
+                    }
+                    p += 1;
+                }
+                break;
+            } else if p + 2 <= bytes.len() {
+                let seg_len = u16::from_be_bytes([bytes[p], bytes[p + 1]]) as usize;
+                if seg_len < 2 {
+                    break;
+                }
+                p = (p + seg_len).min(bytes.len());
+            } else {
+                break;
+            }
+        }
+
+        let Some(frame_end) = end else {
+            break;
+        };
+        if let Ok(img) =
+            image::load_from_memory_with_format(&bytes[start..frame_end], image::ImageFormat::Jpeg)
+        {
+            let rgba = img.to_rgba8();
+            if width == 0 || height == 0 {
+                width = rgba.width();
+                height = rgba.height();
+            }
+            frames.push(Arc::new(RgbaFrame::from_rgba_image(rgba)));
+        }
+        i = frame_end;
+    }
+
+    if frames.is_empty() {
+        return Err(anyhow!("No valid JPEG frames found in MJPEG stream"));
+    }
+    Ok((frames, default_fps.clamp(1.0, 120.0), width, height))
+}
+
 /// Generates an animated procedural demo background frame at `t` seconds.
 pub fn generate_demo_bg_frame(width: u32, height: u32, t: f64) -> RgbaFrame {
     let mut data = vec![0u8; (width as usize) * (height as usize) * 4];
@@ -1235,6 +2330,106 @@ pub fn generate_demo_bg_frame(width: u32, height: u32, t: f64) -> RgbaFrame {
             }
 
             let idx = ((y * width + x) as usize) * 4;
+            data[idx] = r.clamp(0.0, 255.0) as u8;
+            data[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            data[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            data[idx + 3] = 255;
+        }
+    }
+
+    RgbaFrame {
+        width,
+        height,
+        data,
+    }
+}
+
+/// Generates an animated green-screen demo video frame at `t` seconds (realistic uneven studio green
+/// backdrop with an animated foreground presenter/emblem subject) for testing the chromakey filter.
+pub fn generate_greenscreen_demo_frame(width: u32, height: u32, t: f64) -> RgbaFrame {
+    let mut data = vec![0u8; (width as usize) * (height as usize) * 4];
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let aspect = w / h;
+    let tf = t as f32;
+
+    // Gentle bobbing foreground emblem + orbiting accent ring
+    let subj_x = 0.5 + 0.06 * (tf * 1.4).sin();
+    let subj_y = 0.52 + 0.03 * (tf * 2.2).cos();
+    let orb_angle = tf * 2.0;
+    let orb_x = subj_x + (0.24 * orb_angle.cos()) / aspect;
+    let orb_y = subj_y + 0.24 * orb_angle.sin();
+
+    for y in 0..height {
+        let v = (y as f32 + 0.5) / h;
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / w;
+            let idx = ((y * width + x) as usize) * 4;
+
+            // Realistic slightly shaded studio green screen backdrop
+            let vig = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
+            let shade = (1.0 - vig * 0.28).clamp(0.75, 1.05);
+            let bg_r = (8.0 * shade).clamp(0.0, 255.0);
+            let bg_g = (196.0 * shade).clamp(0.0, 255.0);
+            let bg_b = (52.0 * shade).clamp(0.0, 255.0);
+
+            // Aspect-corrected distances to foreground elements
+            let dx = (u - subj_x) * aspect;
+            let dy = v - subj_y;
+
+            // Stylized presenter silhouette (head + shoulders) with crisp coral/navy colors
+            let head_d = ((dx).powi(2) + (dy + 0.14).powi(2)).sqrt();
+            let head_r = 0.115;
+
+            let body_dx = dx / 0.22;
+            let body_dy = (dy - 0.22) / 0.26;
+            let body_d = (body_dx * body_dx + body_dy * body_dy).sqrt();
+
+            // Orbiting golden sphere
+            let odx = (u - orb_x) * aspect;
+            let ody = v - orb_y;
+            let orb_d = (odx * odx + ody * ody).sqrt();
+            let orb_r = 0.055;
+
+            let mut r = bg_r;
+            let mut g = bg_g;
+            let mut b = bg_b;
+
+            // Paint shoulders/torso (coral/crimson jacket)
+            if body_d < 1.05 && dy > -0.02 {
+                let cov = ((1.05 - body_d) / 0.08).clamp(0.0, 1.0);
+                let fr = 225.0 - 45.0 * body_d.min(1.0);
+                let fg = 68.0 + 20.0 * (1.0 - body_dy.abs()).max(0.0);
+                let fb = 82.0 + 30.0 * (dx + 0.2).clamp(0.0, 1.0);
+                r = r * (1.0 - cov) + fr * cov;
+                g = g * (1.0 - cov) + fg * cov;
+                b = b * (1.0 - cov) + fb * cov;
+            }
+
+            // Paint head (warm skin tone)
+            if head_d < head_r + 0.012 {
+                let cov = ((head_r + 0.012 - head_d) / 0.015).clamp(0.0, 1.0);
+                let light = (1.0 - ((dx + 0.03).powi(2) + (dy + 0.17).powi(2)).sqrt() * 2.2)
+                    .clamp(0.7, 1.08);
+                let fr = (238.0 * light).min(255.0);
+                let fg = (192.0 * light).min(255.0);
+                let fb = (158.0 * light).min(255.0);
+                r = r * (1.0 - cov) + fr * cov;
+                g = g * (1.0 - cov) + fg * cov;
+                b = b * (1.0 - cov) + fb * cov;
+            }
+
+            // Paint orbiting golden accent sphere
+            if orb_d < orb_r + 0.01 {
+                let cov = ((orb_r + 0.01 - orb_d) / 0.012).clamp(0.0, 1.0);
+                let fr = 250.0;
+                let fg = 195.0;
+                let fb = 48.0;
+                r = r * (1.0 - cov) + fr * cov;
+                g = g * (1.0 - cov) + fg * cov;
+                b = b * (1.0 - cov) + fb * cov;
+            }
+
             data[idx] = r.clamp(0.0, 255.0) as u8;
             data[idx + 1] = g.clamp(0.0, 255.0) as u8;
             data[idx + 2] = b.clamp(0.0, 255.0) as u8;

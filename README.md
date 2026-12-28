@@ -13,6 +13,9 @@ A cross-platform graphical non-linear video editor written in Rust for **Linux**
 - **Visual Transitions (In / Out & Clip-to-Clip)**
   - 22 built-in transitions across 6 categories: **Fade & Dip** (Cross Dissolve, Dip to Black, Dip to White), **Directional Wipes** (Left, Right, Up, Down), **Slides & Pushes** (Slide Left/Right/Up/Down, Push Left/Right), **Zoom & Spin** (Zoom In, Zoom Out, Spin & Zoom), **Geometric Reveals** (Iris Circle, Clock Wipe, Barn Doors, Venetian Blinds), and **Stylized** (Pixelate, Digital Glitch).
   - Works seamlessly on standalone clip intros/outros and adjacent/overlapping same-track clips, with configurable duration, easing, quick presets, timeline right-click menu, and a categorized Transitions Library.
+- **Chroma Key (Green Screen) Filter**
+  - Real-time YCbCr chromakey filtering for video and image clips with configurable **Key Color** (plus live **Preview Eyedropper** color picker), **Similarity**, **Smoothness**, **Spill Suppression** (hue-projected despill), **Luma Sensitivity**, **Edge Feathering**, and **Invert Mask**.
+  - One-click presets (**Green**, **Studio Green**, **Blue**, **Magenta**, **Black/White Luma**), timeline `KEY` badge & context-menu toggle, and a built-in **`+ Sample Green-Screen Video`** generator for instant testing.
 - **Moving Images & Real-Time Mouse-Tracking Recording**
   - Keyframe animation for position, scale, rotation, and opacity with selectable easing (`Linear`, `Ease In`, `Ease Out`, `Ease In-Out`, `Hold`).
   - **Record Mouse Tracking (`R` or "Record Mouse Track" button)**: plays the timeline (at `1.0x`, `0.5x`, or `0.25x` slow-motion, with optional 3-second countdown) while the selected image/layer follows your mouse cursor live and records its motion trajectory as keyframes.
@@ -25,6 +28,10 @@ A cross-platform graphical non-linear video editor written in Rust for **Linux**
   - **Record Drawing Operations (`D` or "Rec Draw" button)**: plays the timeline in **real time (`1.0x`)**, **slow motion (`0.25x`, `0.5x`)**, or **sped-up time (`1.5x`, `2.0x`, `4.0x`, or custom)** with optional 3-second countdown and auto-extending clips, capturing per-point brush/shape trajectories as well as timed Undo Stroke and Clear Canvas operations.
   - Adjust **Drawing Playback Speed (`0.1x`–`10x`)** after recording to create sped-up timelapses or slowed-down reveals, fit clip duration to the recording, bake speed into timestamps, or switch back to static overlays.
   - Custom colors, quick swatches, brush width, undo/clear strokes, layer opacity, and seamless mid-stroke clip splitting.
+- **Broad Media Import Formats (Video, Images, Audio)**
+  - **Video & Animated**: **MP4**, **MOV**, **M4V**, **3GP**, **WebM**, **MKV**, **AVI**, **OGV**, **FLV**, **WMV**, **MPEG/MPG**, **TS/M2TS**, **MXF**, **Y4M (YUV4MPEG2)**, **MJPEG (`.mjpg`/`.mjpeg`)**, **Animated GIF**, **Animated PNG (`.apng`)**, and **Animated WebP**. Includes built-in pure-Rust decoders for MP4/MOV (MJPEG/PNG/Raw + audio), AVI (MJPEG + PCM), Y4M, raw MJPEG, GIF, APNG, and animated WebP, FFmpeg streaming on desktop (with `ffprobe` or `ffmpeg -i` probing), and native browser `<video>` + WebAudio decoding in WebAssembly.
+  - **Images**: **PNG**, **JPEG/JFIF**, **WebP**, **BMP**, **TIFF**, **ICO**, **TGA**, **PNM/PPM/PGM/PBM/PAM**, **HDR**, **DDS**, and **Farbfeld (`.ff`)**.
+  - **Audio**: **WAV (PCM & ADPCM)**, **MP3**, **MP2**, **MP1**, **OGG/Vorbis**, **FLAC**, **AAC**, **M4A/M4B**, **AIFF**, **MKA/WebA (Matroska/WebM audio)**, plus FFmpeg fallback for **Opus/WMA/AC3** on desktop.
 - **Multi-Resolution Export**
   - Presets: **4K UHD (3840x2160)**, **1440p QHD**, **1080p Full HD**, **720p HD**, **480p SD**, **360p Web**, **Vertical 1080x1920 (9:16)**, **Vertical 720x1280**, **Square 1080x1080**, **Cinema 2K DCI**, and **Custom W x H**, with 24/25/30/50/60 FPS.
   - **Built-in pure-Rust exporters** (no external tools required): **AVI (MJPEG + 16-bit stereo PCM audio)**, **Animated GIF**, and **PNG Sequence + WAV**.
@@ -47,7 +54,7 @@ cargo run --release -- --export-demo demo_720p.avi 1280 720 30
 
 ## WebAssembly (WASM) Build & GitHub Pages
 
-The editor compiles to `wasm32-unknown-unknown` with [Trunk](https://trunkrs.dev/), supporting in-browser WebGL2 preview, Web Audio API playback, drag-and-drop/file-picker media import (PNG/JPEG/WebP/BMP, animated GIF, MJPEG AVI, WAV/MP3/OGG/FLAC/AAC/M4A), and pure-Rust in-browser export (AVI MJPEG+PCM, Animated GIF, and PNG Sequence + WAV `.zip`).
+The editor compiles to `wasm32-unknown-unknown` with [Trunk](https://trunkrs.dev/), supporting in-browser WebGL2 preview, Web Audio API playback, drag-and-drop/file-picker media import (MP4/WebM/MOV/M4V/OGV/MKV via browser decoding, built-in MJPEG/PNG MP4/MOV, MJPEG AVI, Y4M, raw MJPEG, animated GIF/APNG/WebP, PNG/JPEG/WebP/BMP/TIFF/ICO/TGA/PNM/HDR, and WAV/MP3/MP2/OGG/FLAC/AAC/M4A/AIFF/MKA), and pure-Rust in-browser export (AVI MJPEG+PCM, Animated GIF, and PNG Sequence + WAV `.zip`).
 
 ```bash
 # Install WASM target & Trunk

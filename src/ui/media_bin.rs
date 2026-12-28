@@ -1,3 +1,7 @@
+use crate::media::{
+    SUPPORTED_AUDIO_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_MEDIA_EXTENSIONS,
+    SUPPORTED_VIDEO_EXTENSIONS,
+};
 use crate::model::{ClipTransition, DrawingTool, MediaKind, TransitionKind};
 use crate::ui::{CanvasMode, EditorApp};
 use eframe::egui;
@@ -18,13 +22,10 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
     {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(files) = rfd::FileDialog::new()
-            .add_filter(
-                "Media Files",
-                &[
-                    "mp4", "mkv", "webm", "mov", "avi", "gif", "png", "jpg", "jpeg", "bmp", "webp",
-                    "wav", "mp3", "ogg", "flac", "m4a", "aac",
-                ],
-            )
+            .add_filter("All Supported Media", SUPPORTED_MEDIA_EXTENSIONS)
+            .add_filter("Video & Animated Files", SUPPORTED_VIDEO_EXTENSIONS)
+            .add_filter("Image Files", SUPPORTED_IMAGE_EXTENSIONS)
+            .add_filter("Audio Files", SUPPORTED_AUDIO_EXTENSIONS)
             .pick_files()
         {
             for path in files {
@@ -37,13 +38,10 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
             let tx = app.web_tx.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 if let Some(files) = rfd::AsyncFileDialog::new()
-                    .add_filter(
-                        "Media Files",
-                        &[
-                            "png", "jpg", "jpeg", "bmp", "webp", "gif", "avi", "wav", "mp3", "ogg",
-                            "flac", "m4a", "aac",
-                        ],
-                    )
+                    .add_filter("All Supported Media", SUPPORTED_MEDIA_EXTENSIONS)
+                    .add_filter("Video & Animated Files", SUPPORTED_VIDEO_EXTENSIONS)
+                    .add_filter("Image Files", SUPPORTED_IMAGE_EXTENSIONS)
+                    .add_filter("Audio Files", SUPPORTED_AUDIO_EXTENSIONS)
                     .pick_files()
                     .await
                 {
@@ -77,7 +75,7 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     #[cfg(target_arch = "wasm32")]
     ui.label(
-        egui::RichText::new("Tip: Drag & drop PNG/JPG/GIF, MJPEG AVI, or WAV/MP3/OGG/FLAC files here.")
+        egui::RichText::new("Tip: Drag & drop MP4/WebM/MOV/AVI/Y4M/GIF/APNG/WebP, images, or WAV/MP3/OGG/FLAC/AAC/M4A/AIFF files here.")
             .small()
             .weak(),
     );
@@ -114,6 +112,17 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
         .clicked()
     {
         app.add_sample_sticker();
+    }
+
+    if ui
+        .add_sized(
+            [ui.available_width(), 24.0],
+            egui::Button::new("+ Sample Green-Screen Video"),
+        )
+        .on_hover_text("Adds an animated green-screen video clip with the Chroma Key filter enabled")
+        .clicked()
+    {
+        app.add_sample_greenscreen_video();
     }
 
     ui.add_space(6.0);
