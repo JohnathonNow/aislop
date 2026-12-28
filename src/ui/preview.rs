@@ -184,6 +184,10 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                     }
                 });
             ui.checkbox(&mut app.show_motion_path, "Motion Path");
+            ui.checkbox(&mut app.show_safe_zones, "Safe")
+                .on_hover_text("Show Action-Safe (90%) and Title-Safe (80%) broadcast guides");
+            ui.checkbox(&mut app.show_alignment_guides, "Guides")
+                .on_hover_text("Show Rule-of-Thirds & Center alignment guides");
         });
     });
 
@@ -238,6 +242,60 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
     };
     ui.painter()
         .rect_stroke(canvas_rect, 0.0, border_stroke, egui::StrokeKind::Outside);
+
+    // Alignment Guides (Rule of Thirds & Center) and Broadcast Safe Zones
+    if app.show_alignment_guides {
+        let g_col = egui::Color32::from_rgba_unmultiplied(150, 210, 255, 110);
+        let c_col = egui::Color32::from_rgba_unmultiplied(255, 220, 120, 130);
+        let p = ui.painter();
+        for frac in [1.0 / 3.0_f32, 2.0 / 3.0_f32] {
+            let x = canvas_rect.min.x + canvas_rect.width() * frac;
+            let y = canvas_rect.min.y + canvas_rect.height() * frac;
+            p.line_segment(
+                [egui::pos2(x, canvas_rect.min.y), egui::pos2(x, canvas_rect.max.y)],
+                egui::Stroke::new(1.0_f32, g_col),
+            );
+            p.line_segment(
+                [egui::pos2(canvas_rect.min.x, y), egui::pos2(canvas_rect.max.x, y)],
+                egui::Stroke::new(1.0_f32, g_col),
+            );
+        }
+        let cx = canvas_rect.center().x;
+        let cy = canvas_rect.center().y;
+        p.line_segment(
+            [egui::pos2(cx, canvas_rect.min.y), egui::pos2(cx, canvas_rect.max.y)],
+            egui::Stroke::new(1.0_f32, c_col),
+        );
+        p.line_segment(
+            [egui::pos2(canvas_rect.min.x, cy), egui::pos2(canvas_rect.max.x, cy)],
+            egui::Stroke::new(1.0_f32, c_col),
+        );
+    }
+    if app.show_safe_zones {
+        let p = ui.painter();
+        // Action safe (90%)
+        let action_rect = egui::Rect::from_center_size(
+            canvas_rect.center(),
+            canvas_rect.size() * 0.90,
+        );
+        p.rect_stroke(
+            action_rect,
+            0.0,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(110, 235, 160, 130)),
+            egui::StrokeKind::Inside,
+        );
+        // Title safe (80%)
+        let title_rect = egui::Rect::from_center_size(
+            canvas_rect.center(),
+            canvas_rect.size() * 0.80,
+        );
+        p.rect_stroke(
+            title_rect,
+            0.0,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 195, 95, 145)),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     let canvas_resp = ui.interact(
         canvas_rect,
@@ -610,32 +668,240 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
             app.commit_active_drawing_stroke();
         }
     } else {
-        // 3. Select / Drag Selected Visual Clip directly on preview canvas
-        if canvas_resp.drag_started() {
-            app.push_undo();
-        }
-        if canvas_resp.dragged() {
-            if let Some(cid) = app.selected_clip {
-                let delta = canvas_resp.drag_delta();
-                let dx = delta.x / canvas_rect.width().max(1.0);
-                let dy = delta.y / canvas_rect.height().max(1.0);
-                let playhead = app.playhead;
-                let auto_kf = app.auto_keyframe_on_drag;
-                let easing = app.default_easing;
-                if let Some((_, clip)) = app.project.find_clip_mut(cid) {
-                    if clip.is_visual() && !matches!(clip.content, ClipContent::Drawing(_)) {
-                        let mut tr = clip.evaluate_transform(playhead);
-                        tr.x = (tr.x + dx).clamp(-0.5, 1.5);
-                        tr.y = (tr.y + dy).clamp(-0.5, 1.5);
-                        clip.transform = tr;
-                        if auto_kf && !clip.keyframes.is_empty() && clip.is_active_at(playhead) {
-                            let local_t = (playhead - clip.start_time).clamp(0.0, clip.duration);
-                            clip.upsert_keyframe(local_t, tr, easing);
+        // 3. Select / Drag Selected Visual Clip + Interactive On-Canvas Transform Gizmos (Scale & Rotate)
+        let mut gizmo_consumed = false;
+        let mut active_snap_x: Option<f32> = None;
+        let mut active_snap_y: Option<f32> = None;
+
+        if let Some(cid) = app.selected_clip {
+            let gizmo_info = app.project.find_clip(cid).and_then(|(_, clip)| {
+                if !clip.is_visual()
+                    || matches!(clip.content, ClipContent::Drawing(_))
+                    || !clip.is_active_at(app.playhead)
+                {
+                    return None;
+                }
+                let tr = clip.evaluate_transform(app.playhead);
+                let (base_w_norm, base_h_norm) = match &clip.content {
+                    ClipContent::Video { asset_id, .. } | ClipContent::Image { asset_id } => {
+                        if let Some(a) = app.project.get_asset(*asset_id) {
+                            let sw = a.width.max(1) as f32;
+                            let sh = a.height.max(1) as f32;
+                            let dw = app.project.width.max(1) as f32;
+                            let dh = app.project.height.max(1) as f32;
+                            let fit = (dw / sw).min(dh / sh);
+                            ((sw * fit) / dw, (sh * fit) / dh)
+                        } else {
+                            (0.5, 0.5)
                         }
-                        app.dirty_preview = true;
+                    }
+                    ClipContent::Text(_) => (0.42, 0.16),
+                    _ => (0.4, 0.4),
+                };
+                Some((tr, base_w_norm, base_h_norm))
+            });
+
+            if let Some((tr, base_w_norm, base_h_norm)) = gizmo_info {
+                let half_w = (base_w_norm * tr.scale_x.abs() * canvas_rect.width() * 0.5).max(12.0);
+                let half_h = (base_h_norm * tr.scale_y.abs() * canvas_rect.height() * 0.5).max(12.0);
+                let center = norm_to_pos(tr.x, tr.y);
+                let rad = tr.rotation_deg.to_radians();
+                let cos_r = rad.cos();
+                let sin_r = rad.sin();
+                let to_screen = |lx: f32, ly: f32| -> egui::Pos2 {
+                    egui::pos2(
+                        center.x + lx * cos_r - ly * sin_r,
+                        center.y + lx * sin_r + ly * cos_r,
+                    )
+                };
+
+                let corners = [
+                    to_screen(-half_w, -half_h),
+                    to_screen(half_w, -half_h),
+                    to_screen(half_w, half_h),
+                    to_screen(-half_w, half_h),
+                ];
+                let top_mid = to_screen(0.0, -half_h);
+                let rot_knob = to_screen(0.0, -half_h - 22.0);
+
+                // Draw oriented bounding box & rotation stem
+                let painter = ui.painter();
+                let box_col = egui::Color32::from_rgba_unmultiplied(110, 215, 255, 210);
+                painter.add(egui::Shape::closed_line(
+                    corners.to_vec(),
+                    egui::Stroke::new(1.5_f32, box_col),
+                ));
+                painter.line_segment([top_mid, rot_knob], egui::Stroke::new(1.5_f32, box_col));
+
+                // Corner scale handles
+                for (ci, &cpos) in corners.iter().enumerate() {
+                    let hrect = egui::Rect::from_center_size(cpos, egui::vec2(12.0, 12.0));
+                    let hresp = ui.interact(
+                        hrect,
+                        ui.id().with(("gizmo_corner", cid, ci)),
+                        egui::Sense::drag(),
+                    );
+                    let fill = if hresp.hovered() || hresp.dragged() {
+                        egui::Color32::from_rgb(255, 220, 80)
+                    } else {
+                        egui::Color32::WHITE
+                    };
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(cpos, egui::vec2(8.0, 8.0)),
+                        1.5,
+                        fill,
+                    );
+                    painter.rect_stroke(
+                        egui::Rect::from_center_size(cpos, egui::vec2(8.0, 8.0)),
+                        1.5,
+                        egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(25, 35, 50)),
+                        egui::StrokeKind::Outside,
+                    );
+                    if hresp.drag_started() {
+                        app.push_undo();
+                    }
+                    if hresp.dragged() {
+                        gizmo_consumed = true;
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                        if let Some(ppos) = hresp.interact_pointer_pos() {
+                            let dx = ppos.x - center.x;
+                            let dy = ppos.y - center.y;
+                            let local_x = (dx * cos_r + dy * sin_r).abs();
+                            let local_y = (-dx * sin_r + dy * cos_r).abs();
+                            let new_sx = ((local_x * 2.0) / (base_w_norm * canvas_rect.width()).max(1.0))
+                                .clamp(0.05, 5.0);
+                            let new_sy = ((local_y * 2.0) / (base_h_norm * canvas_rect.height()).max(1.0))
+                                .clamp(0.05, 5.0);
+                            let shift_held = ui.input(|i| i.modifiers.shift);
+                            let lock = app.uniform_scale_lock && !shift_held;
+                            let playhead = app.playhead;
+                            let auto_kf = app.auto_keyframe_on_drag;
+                            let easing = app.default_easing;
+                            if let Some((_, clip)) = app.project.find_clip_mut(cid) {
+                                let mut ntr = clip.evaluate_transform(playhead);
+                                if lock {
+                                    let avg = (new_sx + new_sy) * 0.5;
+                                    ntr.scale_x = avg;
+                                    ntr.scale_y = avg;
+                                } else {
+                                    ntr.scale_x = new_sx;
+                                    ntr.scale_y = new_sy;
+                                }
+                                clip.transform = ntr;
+                                if auto_kf && !clip.keyframes.is_empty() && clip.is_active_at(playhead) {
+                                    let local_t = (playhead - clip.start_time).clamp(0.0, clip.duration);
+                                    clip.upsert_keyframe(local_t, ntr, easing);
+                                }
+                                app.mark_dirty();
+                            }
+                        }
+                    }
+                }
+
+                // Rotation handle knob
+                let rrect = egui::Rect::from_center_size(rot_knob, egui::vec2(14.0, 14.0));
+                let rresp = ui.interact(
+                    rrect,
+                    ui.id().with(("gizmo_rotate", cid)),
+                    egui::Sense::drag(),
+                );
+                let rfill = if rresp.hovered() || rresp.dragged() {
+                    egui::Color32::from_rgb(255, 210, 75)
+                } else {
+                    egui::Color32::from_rgb(110, 220, 255)
+                };
+                painter.circle_filled(rot_knob, 5.5, rfill);
+                painter.circle_stroke(
+                    rot_knob,
+                    5.5,
+                    egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(20, 28, 40)),
+                );
+                if rresp.drag_started() {
+                    app.push_undo();
+                }
+                if rresp.dragged() {
+                    gizmo_consumed = true;
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    if let Some(ppos) = rresp.interact_pointer_pos() {
+                        let angle_rad = (ppos.y - center.y).atan2(ppos.x - center.x);
+                        let mut deg = angle_rad.to_degrees() + 90.0;
+                        if ui.input(|i| i.modifiers.shift) {
+                            deg = (deg / 15.0).round() * 15.0;
+                        }
+                        let playhead = app.playhead;
+                        let auto_kf = app.auto_keyframe_on_drag;
+                        let easing = app.default_easing;
+                        if let Some((_, clip)) = app.project.find_clip_mut(cid) {
+                            let mut ntr = clip.evaluate_transform(playhead);
+                            ntr.rotation_deg = deg;
+                            clip.transform = ntr;
+                            if auto_kf && !clip.keyframes.is_empty() && clip.is_active_at(playhead) {
+                                let local_t = (playhead - clip.start_time).clamp(0.0, clip.duration);
+                                clip.upsert_keyframe(local_t, ntr, easing);
+                            }
+                            app.mark_dirty();
+                        }
                     }
                 }
             }
+        }
+
+        if !gizmo_consumed {
+            if canvas_resp.drag_started() {
+                app.push_undo();
+            }
+            if canvas_resp.dragged() {
+                if let Some(cid) = app.selected_clip {
+                    let delta = canvas_resp.drag_delta();
+                    let dx = delta.x / canvas_rect.width().max(1.0);
+                    let dy = delta.y / canvas_rect.height().max(1.0);
+                    let playhead = app.playhead;
+                    let auto_kf = app.auto_keyframe_on_drag;
+                    let easing = app.default_easing;
+                    let snap_guides = app.canvas_snap_guides && !ui.input(|i| i.modifiers.alt);
+                    if let Some((_, clip)) = app.project.find_clip_mut(cid) {
+                        if clip.is_visual() && !matches!(clip.content, ClipContent::Drawing(_)) {
+                            let mut tr = clip.evaluate_transform(playhead);
+                            tr.x = (tr.x + dx).clamp(-0.5, 1.5);
+                            tr.y = (tr.y + dy).clamp(-0.5, 1.5);
+                            if snap_guides {
+                                for target in [1.0 / 3.0_f32, 0.5_f32, 2.0 / 3.0_f32] {
+                                    if (tr.x - target).abs() < 0.015 {
+                                        tr.x = target;
+                                        active_snap_x = Some(target);
+                                    }
+                                    if (tr.y - target).abs() < 0.015 {
+                                        tr.y = target;
+                                        active_snap_y = Some(target);
+                                    }
+                                }
+                            }
+                            clip.transform = tr;
+                            if auto_kf && !clip.keyframes.is_empty() && clip.is_active_at(playhead) {
+                                let local_t = (playhead - clip.start_time).clamp(0.0, clip.duration);
+                                clip.upsert_keyframe(local_t, tr, easing);
+                            }
+                            app.mark_dirty();
+                        }
+                    }
+                }
+            }
+        }
+
+        // Draw active magnetic snap lines while dragging
+        if let Some(sx) = active_snap_x {
+            let x = canvas_rect.min.x + sx * canvas_rect.width();
+            ui.painter().line_segment(
+                [egui::pos2(x, canvas_rect.min.y), egui::pos2(x, canvas_rect.max.y)],
+                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 110, 220)),
+            );
+        }
+        if let Some(sy) = active_snap_y {
+            let y = canvas_rect.min.y + sy * canvas_rect.height();
+            ui.painter().line_segment(
+                [egui::pos2(canvas_rect.min.x, y), egui::pos2(canvas_rect.max.x, y)],
+                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 110, 220)),
+            );
         }
     }
 
@@ -720,7 +986,7 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
 
         ui.separator();
         let mut t = app.playhead;
-        let scrub_w = (ui.available_width() - 150.0).max(80.0);
+        let scrub_w = (ui.available_width() - 235.0).max(70.0);
         ui.spacing_mut().slider_width = scrub_w;
         if ui
             .add(egui::Slider::new(&mut t, 0.0..=total.max(1.0)).show_value(false))
@@ -729,8 +995,38 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
             app.seek(t);
         }
 
+        // Live stereo L/R VU Peak Meter
+        let meter = app.audio_player.levels();
+        let (vu_rect, _) = ui.allocate_exact_size(egui::vec2(66.0, 18.0), egui::Sense::hover());
+        let vp = ui.painter();
+        vp.rect_filled(vu_rect, 2.5, egui::Color32::from_rgb(16, 18, 24));
+        for (ch, level) in [(0usize, meter.peak_l), (1usize, meter.peak_r)] {
+            let y0 = vu_rect.min.y + 2.0 + ch as f32 * 8.0;
+            let bar_w = (vu_rect.width() - 4.0) * level.clamp(0.0, 1.0);
+            let bar_col = if level > 0.90 {
+                egui::Color32::from_rgb(245, 70, 70)
+            } else if level > 0.65 {
+                egui::Color32::from_rgb(245, 200, 65)
+            } else {
+                egui::Color32::from_rgb(72, 215, 125)
+            };
+            if bar_w > 0.5 {
+                vp.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(vu_rect.min.x + 2.0, y0), egui::vec2(bar_w, 6.0)),
+                    1.0,
+                    bar_col,
+                );
+            }
+        }
+        vp.rect_stroke(
+            vu_rect,
+            2.5,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(55, 62, 78)),
+            egui::StrokeKind::Inside,
+        );
+
         ui.label("Vol:");
-        ui.spacing_mut().slider_width = 65.0;
+        ui.spacing_mut().slider_width = 60.0;
         ui.add(egui::Slider::new(&mut app.master_volume, 0.0..=1.0).show_value(false));
     });
 }

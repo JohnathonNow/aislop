@@ -1,7 +1,8 @@
 use crate::media::{MediaCache, RgbaFrame};
 use crate::model::{
-    ChromaKeyFilter, Clip, ClipContent, ClipId, DrawingProperties, DrawingStroke, DrawingTool,
-    Project, TextAlign, TextProperties, TrackKind, Transform, TransitionKind,
+    BlendMode, ChromaKeyFilter, Clip, ClipContent, ClipId, ClipMask, CropRect, DrawingProperties,
+    DrawingStroke, DrawingTool, MaskShape, Project, TextAlign, TextProperties, TrackKind,
+    Transform, TransitionKind,
 };
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use std::collections::HashMap;
@@ -290,11 +291,12 @@ fn render_clip_onto(
     match &clip.content {
         ClipContent::Video { asset_id, .. } | ClipContent::Image { asset_id } => {
             if let Some(asset) = project.get_asset(*asset_id) {
-                let source_time = clip.source_in + (timeline_time - clip.start_time).max(0.0);
+                let source_time = clip.source_time_at(timeline_time, asset.duration);
                 if let Some(src) = cache.get_visual_frame(asset, source_time, out_w, out_h) {
                     let has_chroma = clip.chroma_key.enabled;
                     let has_effects = clip.has_active_effects();
-                    if has_chroma || has_effects {
+                    let has_crop_mask = clip.crop.is_active() || clip.mask.is_active();
+                    if has_chroma || has_effects || has_crop_mask {
                         let mut processed = if has_chroma {
                             apply_chroma_key(&src, &clip.chroma_key)
                         } else {
@@ -307,9 +309,12 @@ fn render_clip_onto(
                                 local_time,
                             );
                         }
-                        composite_transformed_frame(dst, &processed, &transform);
+                        if has_crop_mask {
+                            processed = apply_crop_and_mask(&processed, &clip.crop, &clip.mask);
+                        }
+                        composite_transformed_frame(dst, &processed, &transform, clip.blend_mode);
                     } else {
-                        composite_transformed_frame(dst, &src, &transform);
+                        composite_transformed_frame(dst, &src, &transform, clip.blend_mode);
                     }
                 }
             }
@@ -319,11 +324,18 @@ fn render_clip_onto(
                 if clip.has_active_effects() {
                     crate::effects::apply_video_effects(&mut text_frame, &clip.effects, local_time);
                 }
-                composite_text_or_overlay(dst, &text_frame, &transform);
+                if clip.crop.is_active() || clip.mask.is_active() {
+                    text_frame = apply_crop_and_mask(&text_frame, &clip.crop, &clip.mask);
+                }
+                composite_text_or_overlay(dst, &text_frame, &transform, clip.blend_mode);
             }
         }
         ClipContent::Drawing(props) => {
-            if clip.has_active_effects() {
+            let needs_layer = clip.has_active_effects()
+                || clip.crop.is_active()
+                || clip.mask.is_active()
+                || clip.blend_mode != BlendMode::Normal;
+            if needs_layer {
                 let mut draw_layer = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
                 rasterize_drawing(
                     &mut draw_layer,
@@ -332,8 +344,13 @@ fn render_clip_onto(
                     clip.duration,
                     transform.opacity,
                 );
-                crate::effects::apply_video_effects(&mut draw_layer, &clip.effects, local_time);
-                composite_over_layer(dst, &draw_layer);
+                if clip.has_active_effects() {
+                    crate::effects::apply_video_effects(&mut draw_layer, &clip.effects, local_time);
+                }
+                if clip.crop.is_active() || clip.mask.is_active() {
+                    draw_layer = apply_crop_and_mask(&draw_layer, &clip.crop, &clip.mask);
+                }
+                composite_over_layer_mode(dst, &draw_layer, clip.blend_mode);
             } else {
                 rasterize_drawing(dst, props, local_time, clip.duration, transform.opacity);
             }
@@ -342,8 +359,8 @@ fn render_clip_onto(
     }
 }
 
-/// Alpha-composites a same-sized `src` layer directly over `dst`.
-fn composite_over_layer(dst: &mut RgbaFrame, src: &RgbaFrame) {
+/// Alpha-composites a same-sized `src` layer directly over `dst` using `mode`.
+fn composite_over_layer_mode(dst: &mut RgbaFrame, src: &RgbaFrame, mode: BlendMode) {
     if dst.width != src.width || dst.height != src.height {
         return;
     }
@@ -356,8 +373,78 @@ fn composite_over_layer(dst: &mut RgbaFrame, src: &RgbaFrame) {
             continue;
         }
         let sa = s[3] as f32 / 255.0;
-        blend_pixel(d, s[0], s[1], s[2], sa);
+        blend_pixel_mode(d, s[0], s[1], s[2], sa, mode);
     }
+}
+
+/// Applies normalized edge cropping and optional feathered rectangle/ellipse masking to `src`.
+pub fn apply_crop_and_mask(src: &RgbaFrame, crop: &CropRect, mask: &ClipMask) -> RgbaFrame {
+    if src.width == 0 || src.height == 0 || (!crop.is_active() && !mask.is_active()) {
+        return src.clone();
+    }
+    let w = src.width as usize;
+    let h = src.height as usize;
+    let mut out = src.clone();
+
+    let cl = crop.left.clamp(0.0, 0.49);
+    let cr = 1.0 - crop.right.clamp(0.0, 0.49);
+    let ct = crop.top.clamp(0.0, 0.49);
+    let cb = 1.0 - crop.bottom.clamp(0.0, 0.49);
+
+    let do_crop = crop.is_active();
+    let do_mask = mask.is_active();
+    let mcx = mask.center_x.clamp(0.0, 1.0);
+    let mcy = mask.center_y.clamp(0.0, 1.0);
+    let mhw = (mask.width.clamp(0.02, 2.0) * 0.5).max(0.01);
+    let mhh = (mask.height.clamp(0.02, 2.0) * 0.5).max(0.01);
+    let feather = mask.feather.clamp(0.0, 0.5);
+    let inv_w = 1.0 / w as f32;
+    let inv_h = 1.0 / h as f32;
+
+    for y in 0..h {
+        let v = (y as f32 + 0.5) * inv_h;
+        let row = y * w * 4;
+        for x in 0..w {
+            let idx = row + x * 4;
+            let a8 = out.data[idx + 3];
+            if a8 == 0 {
+                continue;
+            }
+            let u = (x as f32 + 0.5) * inv_w;
+            if do_crop && (u < cl || u > cr || v < ct || v > cb) {
+                out.data[idx + 3] = 0;
+                continue;
+            }
+            if do_mask {
+                // Signed distance <= 0 inside shape, > 0 outside shape
+                let sdf = match mask.shape {
+                    MaskShape::None => -1.0,
+                    MaskShape::Rectangle => {
+                        let dx = (u - mcx).abs() - mhw;
+                        let dy = (v - mcy).abs() - mhh;
+                        dx.max(dy)
+                    }
+                    MaskShape::Ellipse => {
+                        let nx = (u - mcx) / mhw;
+                        let ny = (v - mcy) / mhh;
+                        let r = (nx * nx + ny * ny).sqrt();
+                        (r - 1.0) * mhw.min(mhh)
+                    }
+                };
+                let mut cov = if feather <= 1e-4 {
+                    if sdf <= 0.0 { 1.0 } else { 0.0 }
+                } else {
+                    let t = ((feather - sdf) / (2.0 * feather)).clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                if mask.invert {
+                    cov = 1.0 - cov;
+                }
+                out.data[idx + 3] = ((a8 as f32) * cov).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
 }
 
 #[inline]
@@ -405,54 +492,80 @@ pub fn apply_chroma_key(src: &RgbaFrame, filter: &ChromaKeyFilter) -> RgbaFrame 
     let mut out = vec![0u8; src.data.len()];
     let inv_255 = 1.0 / 255.0;
 
-    for (dst_px, src_px) in out.chunks_exact_mut(4).zip(src.data.chunks_exact(4)) {
-        let a8 = src_px[3];
-        if a8 == 0 {
-            continue;
-        }
-        let r = src_px[0] as f32 * inv_255;
-        let g = src_px[1] as f32 * inv_255;
-        let b = src_px[2] as f32 * inv_255;
-        let (y, cb, cr) = rgb_to_ycbcr(r, g, b);
+    let process_chunk = |dst_chunk: &mut [u8], src_chunk: &[u8]| {
+        for (dst_px, src_px) in dst_chunk.chunks_exact_mut(4).zip(src_chunk.chunks_exact(4)) {
+            let a8 = src_px[3];
+            if a8 == 0 {
+                continue;
+            }
+            let r = src_px[0] as f32 * inv_255;
+            let g = src_px[1] as f32 * inv_255;
+            let b = src_px[2] as f32 * inv_255;
+            let (y, cb, cr) = rgb_to_ycbcr(r, g, b);
 
-        let dcb = cb - key_cb;
-        let dcr = cr - key_cr;
-        let dy = (y - key_y) * luma_w;
-        let dist = (dcb * dcb + dcr * dcr + dy * dy).sqrt();
+            let dcb = cb - key_cb;
+            let dcr = cr - key_cr;
+            let dy = (y - key_y) * luma_w;
+            let dist = (dcb * dcb + dcr * dcr + dy * dy).sqrt();
 
-        let mut matte = if dist <= sim {
-            0.0
-        } else if smooth > 1e-5 && dist < sim + smooth {
-            let t = ((dist - sim) / smooth).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        } else {
-            1.0
-        };
-        if filter.invert {
-            matte = 1.0 - matte;
-        }
+            let mut matte = if dist <= sim {
+                0.0
+            } else if smooth > 1e-5 && dist < sim + smooth {
+                let t = ((dist - sim) / smooth).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            } else {
+                1.0
+            };
+            if filter.invert {
+                matte = 1.0 - matte;
+            }
 
-        let (out_r, out_g, out_b) = if do_despill {
-            let proj = cb * u_cb + cr * u_cr;
-            if proj > 0.0 {
-                let suppress = proj * spill;
-                let (nr, ng, nb) = ycbcr_to_rgb(y, cb - u_cb * suppress, cr - u_cr * suppress);
-                (
-                    (nr * 255.0).round().clamp(0.0, 255.0) as u8,
-                    (ng * 255.0).round().clamp(0.0, 255.0) as u8,
-                    (nb * 255.0).round().clamp(0.0, 255.0) as u8,
-                )
+            let (out_r, out_g, out_b) = if do_despill {
+                let proj = cb * u_cb + cr * u_cr;
+                if proj > 0.0 {
+                    let suppress = proj * spill;
+                    let (nr, ng, nb) = ycbcr_to_rgb(y, cb - u_cb * suppress, cr - u_cr * suppress);
+                    (
+                        (nr * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (ng * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (nb * 255.0).round().clamp(0.0, 255.0) as u8,
+                    )
+                } else {
+                    (src_px[0], src_px[1], src_px[2])
+                }
             } else {
                 (src_px[0], src_px[1], src_px[2])
-            }
-        } else {
-            (src_px[0], src_px[1], src_px[2])
-        };
+            };
 
-        dst_px[0] = out_r;
-        dst_px[1] = out_g;
-        dst_px[2] = out_b;
-        dst_px[3] = ((a8 as f32) * matte).round().clamp(0.0, 255.0) as u8;
+            dst_px[0] = out_r;
+            dst_px[1] = out_g;
+            dst_px[2] = out_b;
+            dst_px[3] = ((a8 as f32) * matte).round().clamp(0.0, 255.0) as u8;
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = compositor_thread_count(src.height as usize);
+        if threads > 1 {
+            let row_bytes = (src.width as usize) * 4;
+            let rows_per = ((src.height as usize) + threads - 1) / threads;
+            let chunk_bytes = rows_per * row_bytes;
+            std::thread::scope(|s| {
+                for (dst_c, src_c) in out
+                    .chunks_mut(chunk_bytes)
+                    .zip(src.data.chunks(chunk_bytes))
+                {
+                    s.spawn(move || process_chunk(dst_c, src_c));
+                }
+            });
+        } else {
+            process_chunk(&mut out, &src.data);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        process_chunk(&mut out, &src.data);
     }
 
     if feather > 0.001 {
@@ -932,8 +1045,23 @@ impl HashMix for u32 {
     }
 }
 
-/// Composites `src` onto `dst` using aspect-preserving fit-to-canvas base size + Transform (x, y, scale, rotation, opacity).
-fn composite_transformed_frame(dst: &mut RgbaFrame, src: &RgbaFrame, tr: &Transform) {
+#[cfg(not(target_arch = "wasm32"))]
+fn compositor_thread_count(row_count: usize) -> usize {
+    if row_count < 160 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(1)
+}
+
+/// Composites `src` onto `dst` using aspect-preserving fit-to-canvas base size + Transform (x, y, scale, rotation, opacity) + BlendMode.
+fn composite_transformed_frame(
+    dst: &mut RgbaFrame,
+    src: &RgbaFrame,
+    tr: &Transform,
+    mode: BlendMode,
+) {
     if src.width == 0 || src.height == 0 || tr.scale_x.abs() < 1e-4 || tr.scale_y.abs() < 1e-4 {
         return;
     }
@@ -953,11 +1081,26 @@ fn composite_transformed_frame(dst: &mut RgbaFrame, src: &RgbaFrame, tr: &Transf
 
     let cx = tr.x * dw;
     let cy = tr.y * dh;
-    blit_transformed(dst, src, cx, cy, draw_w, draw_h, tr.rotation_deg, tr.opacity);
+    blit_transformed_mode(
+        dst,
+        src,
+        cx,
+        cy,
+        draw_w,
+        draw_h,
+        tr.rotation_deg,
+        tr.opacity,
+        mode,
+    );
 }
 
 /// Composites a pre-sized text buffer (whose pixel size is already proportional to canvas) at `tr`.
-fn composite_text_or_overlay(dst: &mut RgbaFrame, src: &RgbaFrame, tr: &Transform) {
+fn composite_text_or_overlay(
+    dst: &mut RgbaFrame,
+    src: &RgbaFrame,
+    tr: &Transform,
+    mode: BlendMode,
+) {
     if src.width == 0 || src.height == 0 {
         return;
     }
@@ -965,9 +1108,20 @@ fn composite_text_or_overlay(dst: &mut RgbaFrame, src: &RgbaFrame, tr: &Transfor
     let cy = tr.y * dst.height as f32;
     let draw_w = src.width as f32 * tr.scale_x.abs();
     let draw_h = src.height as f32 * tr.scale_y.abs();
-    blit_transformed(dst, src, cx, cy, draw_w, draw_h, tr.rotation_deg, tr.opacity);
+    blit_transformed_mode(
+        dst,
+        src,
+        cx,
+        cy,
+        draw_w,
+        draw_h,
+        tr.rotation_deg,
+        tr.opacity,
+        mode,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn blit_transformed(
     dst: &mut RgbaFrame,
     src: &RgbaFrame,
@@ -977,6 +1131,31 @@ fn blit_transformed(
     draw_h: f32,
     rotation_deg: f32,
     opacity: f32,
+) {
+    blit_transformed_mode(
+        dst,
+        src,
+        cx,
+        cy,
+        draw_w,
+        draw_h,
+        rotation_deg,
+        opacity,
+        BlendMode::Normal,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_transformed_mode(
+    dst: &mut RgbaFrame,
+    src: &RgbaFrame,
+    cx: f32,
+    cy: f32,
+    draw_w: f32,
+    draw_h: f32,
+    rotation_deg: f32,
+    opacity: f32,
+    mode: BlendMode,
 ) {
     let opacity = opacity.clamp(0.0, 1.0);
     let rad = rotation_deg.to_radians();
@@ -1018,31 +1197,72 @@ fn blit_transformed(
     let inv_h = src.height as f32 / draw_h;
     let sw_i = src.width as i32;
     let sh_i = src.height as i32;
+    let dst_w = dst.width as usize;
 
-    for py in y0..y1 {
-        let dy = (py as f32 + 0.5) - cy;
-        let row_offset = (py as usize) * (dst.width as usize);
-        for px in x0..x1 {
-            let dx = (px as f32 + 0.5) - cx;
-            // Inverse rotate into local sprite space
-            let lx = dx * cos_r + dy * sin_r;
-            let ly = -dx * sin_r + dy * cos_r;
+    let render_band = |band_data: &mut [u8], start_y: u32, row_count: u32| {
+        for local_y in 0..row_count {
+            let py = start_y + local_y;
+            let dy = (py as f32 + 0.5) - cy;
+            let row_offset = (local_y as usize) * dst_w;
+            for px in x0..x1 {
+                let dx = (px as f32 + 0.5) - cx;
+                let lx = dx * cos_r + dy * sin_r;
+                let ly = -dx * sin_r + dy * cos_r;
 
-            let sx = (lx + half_w) * inv_w - 0.5;
-            let sy = (ly + half_h) * inv_h - 0.5;
-            if sx < -0.5 || sy < -0.5 || sx >= src.width as f32 - 0.5 || sy >= src.height as f32 - 0.5
-            {
-                continue;
+                let sx = (lx + half_w) * inv_w - 0.5;
+                let sy = (ly + half_h) * inv_h - 0.5;
+                if sx < -0.5
+                    || sy < -0.5
+                    || sx >= src.width as f32 - 0.5
+                    || sy >= src.height as f32 - 0.5
+                {
+                    continue;
+                }
+
+                let sample = sample_bilinear(src, sx, sy, sw_i, sh_i);
+                let sa = (sample[3] as f32 / 255.0) * opacity;
+                if sa <= 0.001 {
+                    continue;
+                }
+                let idx = (row_offset + px as usize) * 4;
+                blend_pixel_mode(
+                    &mut band_data[idx..idx + 4],
+                    sample[0],
+                    sample[1],
+                    sample[2],
+                    sa,
+                    mode,
+                );
             }
-
-            let sample = sample_bilinear(src, sx, sy, sw_i, sh_i);
-            let sa = (sample[3] as f32 / 255.0) * opacity;
-            if sa <= 0.001 {
-                continue;
-            }
-            let idx = (row_offset + px as usize) * 4;
-            blend_pixel(&mut dst.data[idx..idx + 4], sample[0], sample[1], sample[2], sa);
         }
+    };
+
+    let total_rows = (y1 - y0) as usize;
+    let row_bytes = dst_w * 4;
+    let slice_start = (y0 as usize) * row_bytes;
+    let slice_end = (y1 as usize) * row_bytes;
+    let active_slice = &mut dst.data[slice_start..slice_end];
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = compositor_thread_count(total_rows);
+        if threads > 1 {
+            let rows_per = (total_rows + threads - 1) / threads;
+            let chunk_bytes = rows_per * row_bytes;
+            std::thread::scope(|s| {
+                for (band_idx, band) in active_slice.chunks_mut(chunk_bytes).enumerate() {
+                    let start_y = y0 + (band_idx * rows_per) as u32;
+                    let rows = (band.len() / row_bytes) as u32;
+                    s.spawn(move || render_band(band, start_y, rows));
+                }
+            });
+        } else {
+            render_band(active_slice, y0, total_rows as u32);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        render_band(active_slice, y0, total_rows as u32);
     }
 }
 
@@ -1104,10 +1324,45 @@ fn sample_bilinear(src: &RgbaFrame, x: f32, y: f32, w: i32, h: i32) -> [u8; 4] {
 
 #[inline]
 fn blend_pixel(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: f32) {
+    blend_pixel_mode(dst, sr, sg, sb, sa, BlendMode::Normal);
+}
+
+#[inline]
+fn blend_channel(d: f32, s: f32, mode: BlendMode) -> f32 {
+    match mode {
+        BlendMode::Normal => s,
+        BlendMode::Multiply => d * s,
+        BlendMode::Screen => 1.0 - (1.0 - d) * (1.0 - s),
+        BlendMode::Overlay => {
+            if d < 0.5 {
+                2.0 * d * s
+            } else {
+                1.0 - 2.0 * (1.0 - d) * (1.0 - s)
+            }
+        }
+        BlendMode::Add => (d + s).min(1.0),
+        BlendMode::Difference => (d - s).abs(),
+    }
+}
+
+#[inline]
+fn blend_pixel_mode(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: f32, mode: BlendMode) {
     let inv = 1.0 - sa;
-    dst[0] = (sr as f32 * sa + dst[0] as f32 * inv).clamp(0.0, 255.0) as u8;
-    dst[1] = (sg as f32 * sa + dst[1] as f32 * inv).clamp(0.0, 255.0) as u8;
-    dst[2] = (sb as f32 * sa + dst[2] as f32 * inv).clamp(0.0, 255.0) as u8;
+    if mode == BlendMode::Normal {
+        dst[0] = (sr as f32 * sa + dst[0] as f32 * inv).clamp(0.0, 255.0) as u8;
+        dst[1] = (sg as f32 * sa + dst[1] as f32 * inv).clamp(0.0, 255.0) as u8;
+        dst[2] = (sb as f32 * sa + dst[2] as f32 * inv).clamp(0.0, 255.0) as u8;
+    } else {
+        let dr = dst[0] as f32 / 255.0;
+        let dg = dst[1] as f32 / 255.0;
+        let db = dst[2] as f32 / 255.0;
+        let fr = blend_channel(dr, sr as f32 / 255.0, mode);
+        let fg = blend_channel(dg, sg as f32 / 255.0, mode);
+        let fb = blend_channel(db, sb as f32 / 255.0, mode);
+        dst[0] = ((fr * sa + dr * inv) * 255.0).clamp(0.0, 255.0) as u8;
+        dst[1] = ((fg * sa + dg * inv) * 255.0).clamp(0.0, 255.0) as u8;
+        dst[2] = ((fb * sa + db * inv) * 255.0).clamp(0.0, 255.0) as u8;
+    }
     let da = dst[3] as f32 / 255.0;
     let out_a = sa + da * inv;
     dst[3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;

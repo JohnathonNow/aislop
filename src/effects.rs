@@ -15,12 +15,16 @@ pub fn apply_video_effects(frame: &mut RgbaFrame, effects: &[VideoEffect], local
     }
 }
 
-/// Applies a single `VideoEffect` to `frame` in-place, honoring `effect.enabled` and `effect.mix`.
+/// Applies a single `VideoEffect` to `frame` in-place, honoring `effect.enabled`, `effect.mix`,
+/// and any animated `effect.mix_keyframes`.
 pub fn apply_single_effect(frame: &mut RgbaFrame, effect: &VideoEffect, local_time: f64) {
-    if !effect.is_active() || frame.width == 0 || frame.height == 0 {
+    if !effect.enabled || frame.width == 0 || frame.height == 0 {
         return;
     }
-    let mix = effect.mix.clamp(0.0, 1.0);
+    let mix = effect.evaluate_mix(local_time);
+    if mix <= 1e-4 {
+        return;
+    }
     match &effect.params {
         VideoEffectParams::BrightnessContrast {
             brightness,

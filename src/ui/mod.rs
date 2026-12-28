@@ -3,22 +3,29 @@ pub mod media_bin;
 pub mod preview;
 pub mod timeline;
 
-use crate::audio::{mix_audio_range, LiveAudioPlayer};
+use crate::audio::LiveAudioPlayer;
 use crate::compositor::{render_frame, FontRegistry};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::export::export_project_sync;
 #[cfg(target_arch = "wasm32")]
 use crate::export::{ExportedBytes, IncrementalExporter};
-use crate::export::ExportProgress;
-use crate::media::MediaCache;
+use crate::export::{export_time_range, ExportProgress};
+use crate::media::{
+    export_project_bundle_bytes, import_project_bundle_bytes, MediaCache, RgbaFrame,
+};
 use crate::model::{
-    AssetId, AudioProperties, ChromaKeyFilter, Clip, ClipContent, ClipId, ClipTransition,
-    DrawingProperties, DrawingStroke, DrawingTool, Easing, EffectPreset, ExportFormat,
-    ExportSettings, MediaKind, MotionKeyframe, Project, ResolutionPreset, SceneGroupId,
-    TextProperties, TrackKind, Transform, TransitionKind, UndoHistory, VideoEffect,
-    VideoEffectKind,
+    AssetId, AudioProperties, BlendMode, ChromaKeyFilter, Clip, ClipContent, ClipId, ClipMask,
+    ClipTransition, CropRect, DrawingProperties, DrawingStroke, DrawingTool, Easing, EffectPreset,
+    ExportFormat, ExportSettings, MediaKind, MotionKeyframe, Project, ResolutionPreset,
+    SceneGroupId, TextProperties, TrackId, TrackKind, Transform, TransitionKind, UndoHistory,
+    VideoEffect, VideoEffectKind,
+};
+use crate::subtitles::{
+    extract_subtitle_cues_from_project, format_srt, format_vtt, import_subtitles_into_project,
+    parse_subtitles, SubtitleStylePreset,
 };
 use eframe::egui;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use web_time::Instant;
@@ -29,6 +36,51 @@ pub enum WebMessage {
     ImportDecodedVideo(crate::web::BrowserDecodedVideo),
     ImportError { name: String, error: String },
     OpenProject { name: String, bytes: Vec<u8> },
+    ImportSubtitles { name: String, bytes: Vec<u8> },
+    RelinkAsset { asset_id: AssetId, name: String, bytes: Vec<u8> },
+}
+
+/// Bounded LRU cache of composited preview frames keyed by `(project_revision, frame_idx, width, height)`.
+pub struct PreviewFrameCache {
+    capacity: usize,
+    order: VecDeque<(u64, i64, u32, u32)>,
+    map: HashMap<(u64, i64, u32, u32), Arc<RgbaFrame>>,
+}
+
+impl PreviewFrameCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(8),
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.order.clear();
+        self.map.clear();
+    }
+
+    pub fn get(&self, key: (u64, i64, u32, u32)) -> Option<Arc<RgbaFrame>> {
+        self.map.get(&key).cloned()
+    }
+
+    pub fn insert(&mut self, key: (u64, i64, u32, u32), frame: Arc<RgbaFrame>) {
+        if self.map.contains_key(&key) {
+            return;
+        }
+        while self.order.len() >= self.capacity {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.order.push_back(key);
+        self.map.insert(key, frame);
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +212,9 @@ pub struct EditorApp {
     pub last_frame_instant: Instant,
 
     pub selected_clip: Option<ClipId>,
+    pub selected_clips: HashSet<ClipId>,
+    pub clipboard_clips: Vec<(TrackId, Clip)>,
+    pub ripple_edit_mode: bool,
     pub selected_scene_group: Option<SceneGroupId>,
     /// When set, clicking on the preview canvas samples the un-keyed RGB color of this clip for chromakey.
     pub chroma_picker_clip: Option<ClipId>,
@@ -171,6 +226,12 @@ pub struct EditorApp {
     pub uniform_scale_lock: bool,
     pub preview_quality: PreviewQuality,
     pub show_motion_path: bool,
+    pub show_alignment_guides: bool,
+    pub show_safe_zones: bool,
+    pub canvas_snap_guides: bool,
+    pub show_keyframe_lane: bool,
+    pub subtitle_style_preset: SubtitleStylePreset,
+    pub subtitle_time_offset: f64,
 
     pub mouse_recorder: MouseTrackRecorder,
     pub drawing_recorder: DrawingRecorder,
@@ -181,11 +242,21 @@ pub struct EditorApp {
     pub timeline_drag: timeline::TimelineDragState,
 
     pub preview_texture: Option<egui::TextureHandle>,
+    pub preview_cache: PreviewFrameCache,
+    pub project_revision: u64,
     pub dirty_preview: bool,
     pub last_rendered_time: f64,
     pub last_preview_dims: (u32, u32),
 
     pub project_file_path: Option<PathBuf>,
+    pub missing_media_assets: Vec<AssetId>,
+    pub show_relink_dialog: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub autosave_dirty: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub last_autosave_at: Instant,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub pending_autosave_recovery: Option<PathBuf>,
     pub manual_import_path: String,
     pub status_toast: String,
 
@@ -245,6 +316,17 @@ impl EditorApp {
         #[cfg(target_arch = "wasm32")]
         let (web_tx, web_rx) = std::sync::mpsc::channel();
 
+        let mut initial_selected_set = HashSet::new();
+        if let Some(id) = initial_selected {
+            initial_selected_set.insert(id);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let pending_autosave_recovery = {
+            let p = default_autosave_path();
+            if p.exists() { Some(p) } else { None }
+        };
+
         Self {
             project,
             media_cache: Arc::new(cache),
@@ -257,6 +339,9 @@ impl EditorApp {
             master_volume: 0.85,
             last_frame_instant: Instant::now(),
             selected_clip: initial_selected,
+            selected_clips: initial_selected_set,
+            clipboard_clips: Vec::new(),
+            ripple_edit_mode: false,
             selected_scene_group: None,
             chroma_picker_clip: None,
             default_transition_duration: 0.75,
@@ -271,6 +356,12 @@ impl EditorApp {
                 PreviewQuality::Balanced540p
             },
             show_motion_path: true,
+            show_alignment_guides: false,
+            show_safe_zones: false,
+            canvas_snap_guides: true,
+            show_keyframe_lane: false,
+            subtitle_style_preset: SubtitleStylePreset::ClassicBottomThird,
+            subtitle_time_offset: 0.0,
             mouse_recorder: MouseTrackRecorder::default(),
             drawing_recorder: DrawingRecorder::default(),
             drawing: DrawingToolState::default(),
@@ -278,10 +369,20 @@ impl EditorApp {
             snap_enabled: true,
             timeline_drag: timeline::TimelineDragState::default(),
             preview_texture: None,
+            preview_cache: PreviewFrameCache::new(if cfg!(target_arch = "wasm32") { 48 } else { 120 }),
+            project_revision: 1,
             dirty_preview: true,
             last_rendered_time: -1.0,
             last_preview_dims: (0, 0),
             project_file_path: None,
+            missing_media_assets: Vec::new(),
+            show_relink_dialog: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            autosave_dirty: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_autosave_at: Instant::now(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_autosave_recovery,
             manual_import_path: String::new(),
             status_toast,
             show_export_dialog: false,
@@ -304,10 +405,183 @@ impl EditorApp {
 
     pub fn push_undo(&mut self) {
         self.undo.push(self.project.clone());
+        self.project_revision = self.project_revision.wrapping_add(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.autosave_dirty = true;
+        }
     }
 
     pub fn mark_dirty(&mut self) {
         self.dirty_preview = true;
+        self.project_revision = self.project_revision.wrapping_add(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.autosave_dirty = true;
+        }
+    }
+
+    pub fn select_single_clip(&mut self, clip_id: ClipId) {
+        self.selected_clips.clear();
+        self.selected_clips.insert(clip_id);
+        self.selected_clip = Some(clip_id);
+        self.selected_scene_group = None;
+    }
+
+    pub fn toggle_select_clip(&mut self, clip_id: ClipId) {
+        if self.selected_clips.contains(&clip_id) {
+            self.selected_clips.remove(&clip_id);
+            if self.selected_clip == Some(clip_id) {
+                self.selected_clip = self.selected_clips.iter().next().copied();
+            }
+        } else {
+            self.selected_clips.insert(clip_id);
+            self.selected_clip = Some(clip_id);
+            self.selected_scene_group = None;
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_clips.clear();
+        self.selected_clip = None;
+    }
+
+    pub fn is_clip_selected(&self, clip_id: ClipId) -> bool {
+        self.selected_clip == Some(clip_id) || self.selected_clips.contains(&clip_id)
+    }
+
+    pub fn active_selected_clip_ids(&self) -> Vec<ClipId> {
+        let mut ids: Vec<ClipId> = self.selected_clips.iter().copied().collect();
+        if let Some(primary) = self.selected_clip {
+            if !ids.contains(&primary) {
+                ids.push(primary);
+            }
+        }
+        ids
+    }
+
+    pub fn copy_selected_clips(&mut self) {
+        let ids = self.active_selected_clip_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let mut copied = Vec::new();
+        for cid in ids {
+            if let Some((tid, clip)) = self.project.find_clip(cid) {
+                copied.push((tid, clip.clone()));
+            }
+        }
+        if !copied.is_empty() {
+            let n = copied.len();
+            self.clipboard_clips = copied;
+            self.status_toast = format!("Copied {n} clip(s) to clipboard.");
+        }
+    }
+
+    pub fn paste_clipboard_clips(&mut self) {
+        if self.clipboard_clips.is_empty() {
+            self.status_toast = "Clipboard is empty.".into();
+            return;
+        }
+        self.push_undo();
+        let created = self.project.paste_clips(&self.clipboard_clips, self.playhead);
+        if !created.is_empty() {
+            self.selected_clips = created.iter().copied().collect();
+            self.selected_clip = created.first().copied();
+            self.selected_scene_group = None;
+            self.mark_dirty();
+            self.status_toast = format!("Pasted {} clip(s) at playhead.", created.len());
+        }
+    }
+
+    pub fn duplicate_selected_clips(&mut self) {
+        let ids = self.active_selected_clip_ids();
+        if ids.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let created = self.project.duplicate_clips(&ids, 0.5);
+        if !created.is_empty() {
+            self.selected_clips = created.iter().copied().collect();
+            self.selected_clip = created.first().copied();
+            self.selected_scene_group = None;
+            self.mark_dirty();
+            self.status_toast = format!("Duplicated {} clip(s).", created.len());
+        }
+    }
+
+    pub fn delete_selected_clips(&mut self, ripple: bool) {
+        let ids = self.active_selected_clip_ids();
+        if ids.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let mut removed = 0usize;
+        for cid in ids {
+            let ok = if ripple {
+                self.project.ripple_delete_clip(cid)
+            } else {
+                self.project.delete_clip(cid)
+            };
+            if ok {
+                removed += 1;
+            }
+        }
+        self.clear_selection();
+        self.mark_dirty();
+        self.status_toast = if ripple {
+            format!("Ripple-deleted {removed} clip(s).")
+        } else {
+            format!("Deleted {removed} clip(s).")
+        };
+    }
+
+    pub fn insert_freeze_frame_for_clip(&mut self, clip_id: ClipId, duration: f64) {
+        self.push_undo();
+        if let Some(new_id) = self
+            .project
+            .insert_freeze_frame(clip_id, self.playhead, duration)
+        {
+            self.select_single_clip(new_id);
+            self.mark_dirty();
+            self.status_toast = format!("Inserted {:.1}s freeze frame at playhead.", duration);
+        } else {
+            self.status_toast = "Freeze frames can only be inserted on Video clips.".into();
+        }
+    }
+
+    pub fn import_subtitles_text(&mut self, label: &str, text: &str) {
+        let cues = parse_subtitles(text);
+        if cues.is_empty() {
+            self.status_toast = format!("No valid SRT/WebVTT subtitle cues found in '{label}'.");
+            return;
+        }
+        self.push_undo();
+        let style = self.subtitle_style_preset.text_properties();
+        let (_, created) = import_subtitles_into_project(
+            &mut self.project,
+            &cues,
+            "Subtitles",
+            &style,
+            self.subtitle_time_offset,
+        );
+        if let Some(&first) = created.first() {
+            self.select_single_clip(first);
+        }
+        self.mark_dirty();
+        self.status_toast = format!(
+            "Imported {} subtitle cue(s) from '{label}' onto 'Subtitles' track.",
+            created.len()
+        );
+    }
+
+    pub fn export_subtitles_string(&self, as_vtt: bool) -> String {
+        let cues = extract_subtitle_cues_from_project(&self.project);
+        if as_vtt {
+            format_vtt(&cues)
+        } else {
+            format_srt(&cues)
+        }
     }
 
     pub fn cache_mut(&mut self) -> &mut MediaCache {
@@ -315,9 +589,13 @@ impl EditorApp {
     }
 
     pub fn start_playback(&mut self) {
-        let total = self.project.total_duration().max(0.1);
-        if self.playhead >= total - 0.02 {
-            self.playhead = 0.0;
+        let (start_bound, end_bound) = if self.project.has_work_area() {
+            self.project.effective_work_area()
+        } else {
+            (0.0, self.project.total_duration().max(0.1))
+        };
+        if self.playhead < start_bound - 0.01 || self.playhead >= end_bound - 0.02 {
+            self.playhead = start_bound;
         }
         self.is_playing = true;
         self.last_frame_instant = Instant::now();
@@ -361,16 +639,31 @@ impl EditorApp {
     }
 
     fn start_audio_from_playhead(&mut self) {
-        let total = self.project.total_duration();
-        let remaining = (total - self.playhead).max(0.0);
+        let (range_start, range_end) = if self.project.has_work_area() {
+            self.project.effective_work_area()
+        } else {
+            (0.0, self.project.total_duration())
+        };
+        let remaining = (range_end - self.playhead).max(0.0);
         if remaining <= 0.02 {
             self.audio_player.stop();
             return;
         }
         let sr = self.project.sample_rate;
-        let frames = (remaining * sr as f64).ceil() as usize;
-        let pcm = mix_audio_range(&self.project, &self.media_cache, self.playhead, frames, sr);
-        self.audio_player.play_pcm(pcm, sr, self.master_volume);
+        let loop_range = if self.loop_playback {
+            Some((range_start, range_end))
+        } else {
+            None
+        };
+        self.audio_player.play_streaming(
+            self.project.clone(),
+            self.media_cache.clone(),
+            self.playhead,
+            range_end,
+            sr,
+            self.master_volume,
+            loop_range,
+        );
     }
 
     /// Starts real-time mouse-tracking recording for `clip_id`.
@@ -765,6 +1058,26 @@ impl EditorApp {
     }
 
     pub fn load_project_from_bytes(&mut self, label: &str, bytes: &[u8]) {
+        if label.to_ascii_lowercase().ends_with(".zip") {
+            match import_project_bundle_bytes(bytes) {
+                Ok((proj, cache)) => {
+                    self.stop_playback();
+                    let missing = cache.find_missing_assets(&proj);
+                    self.project = proj;
+                    self.media_cache = Arc::new(cache);
+                    self.missing_media_assets = missing;
+                    self.show_relink_dialog = !self.missing_media_assets.is_empty();
+                    self.clear_selection();
+                    self.selected_scene_group = None;
+                    self.chroma_picker_clip = None;
+                    self.playhead = 0.0;
+                    self.mark_dirty();
+                    self.status_toast = format!("Opened bundled project {label}");
+                }
+                Err(e) => self.status_toast = format!("Bundle open failed: {e}"),
+            }
+            return;
+        }
         match Project::from_json_bytes(bytes) {
             Ok(proj) => {
                 self.stop_playback();
@@ -772,14 +1085,24 @@ impl EditorApp {
                 for a in &proj.assets {
                     let _ = cache.load_asset_into_cache(a);
                 }
+                let missing = cache.find_missing_assets(&proj);
                 self.project = proj;
                 self.media_cache = Arc::new(cache);
-                self.selected_clip = None;
+                self.missing_media_assets = missing;
+                self.show_relink_dialog = !self.missing_media_assets.is_empty();
+                self.clear_selection();
                 self.selected_scene_group = None;
                 self.chroma_picker_clip = None;
                 self.playhead = 0.0;
-                self.dirty_preview = true;
-                self.status_toast = format!("Opened {label}");
+                self.mark_dirty();
+                if self.missing_media_assets.is_empty() {
+                    self.status_toast = format!("Opened {label}");
+                } else {
+                    self.status_toast = format!(
+                        "Opened {label} ({} missing media asset(s) — click Relink).",
+                        self.missing_media_assets.len()
+                    );
+                }
             }
             Err(e) => self.status_toast = format!("Open failed: {e}"),
         }
@@ -844,25 +1167,18 @@ impl EditorApp {
                 self.project.add_track("Track", kind)
             });
 
-        let clip = Clip {
-            id: clip_id,
-            name: asset.name,
-            start_time: start_time.max(0.0),
-            duration: asset.duration.max(0.5),
-            source_in: 0.0,
-            transform,
-            keyframes: Vec::new(),
-            mouse_track_armed: matches!(content, ClipContent::Image { .. }),
-            transition_in: ClipTransition::default(),
-            transition_out: ClipTransition::default(),
-            chroma_key: ChromaKeyFilter::default(),
-            effects: Vec::new(),
+        let mut clip = Clip::new(
+            clip_id,
+            asset.name,
+            start_time.max(0.0),
+            asset.duration.max(0.5),
             content,
-        };
+        );
+        clip.transform = transform;
+        clip.mouse_track_armed = matches!(clip.content, ClipContent::Image { .. });
         self.project.add_clip_to_track(target_track, clip);
-        self.selected_clip = Some(clip_id);
-        self.selected_scene_group = None;
-        self.dirty_preview = true;
+        self.select_single_clip(clip_id);
+        self.mark_dirty();
     }
 
     pub fn add_text_layer(&mut self) {
@@ -873,29 +1189,15 @@ impl EditorApp {
             .project
             .preferred_video_track_for(&content)
             .unwrap_or_else(|| self.project.add_track("Video Overlay", TrackKind::Video));
-        let clip = Clip {
-            id,
-            name: "Text Layer".to_string(),
-            start_time: self.playhead,
-            duration: 4.0,
-            source_in: 0.0,
-            transform: Transform {
-                x: 0.5,
-                y: 0.18,
-                ..Transform::default()
-            },
-            keyframes: Vec::new(),
-            mouse_track_armed: false,
-            transition_in: ClipTransition::default(),
-            transition_out: ClipTransition::default(),
-            chroma_key: ChromaKeyFilter::default(),
-            effects: Vec::new(),
-            content,
+        let mut clip = Clip::new(id, "Text Layer", self.playhead, 4.0, content);
+        clip.transform = Transform {
+            x: 0.5,
+            y: 0.18,
+            ..Transform::default()
         };
         self.project.add_clip_to_track(track_id, clip);
-        self.selected_clip = Some(id);
-        self.selected_scene_group = None;
-        self.dirty_preview = true;
+        self.select_single_clip(id);
+        self.mark_dirty();
         self.status_toast = "Added new Text Layer.".into();
     }
 
@@ -907,27 +1209,12 @@ impl EditorApp {
             .project
             .preferred_video_track_for(&content)
             .unwrap_or_else(|| self.project.add_track("Drawing Overlay", TrackKind::Video));
-        let clip = Clip {
-            id,
-            name: "Drawing Overlay".to_string(),
-            start_time: self.playhead,
-            duration: 5.0,
-            source_in: 0.0,
-            transform: Transform::default(),
-            keyframes: Vec::new(),
-            mouse_track_armed: false,
-            transition_in: ClipTransition::default(),
-            transition_out: ClipTransition::default(),
-            chroma_key: ChromaKeyFilter::default(),
-            effects: Vec::new(),
-            content,
-        };
+        let clip = Clip::new(id, "Drawing Overlay", self.playhead, 5.0, content);
         self.project.add_clip_to_track(track_id, clip);
-        self.selected_clip = Some(id);
-        self.selected_scene_group = None;
+        self.select_single_clip(id);
         self.chroma_picker_clip = None;
         self.canvas_mode = CanvasMode::DrawOverlay;
-        self.dirty_preview = true;
+        self.mark_dirty();
         self.status_toast = "Added Drawing Overlay — draw directly on the preview canvas!".into();
         id
     }
@@ -986,36 +1273,29 @@ impl EditorApp {
             .unwrap_or_else(|| self.project.add_track("Video Overlay", TrackKind::Video));
 
         let clip_id = self.project.alloc_id();
-        let clip = Clip {
-            id: clip_id,
-            name: "Green-Screen Video (Keyed)".to_string(),
-            start_time: self.playhead.max(0.0),
-            duration: 6.0,
-            source_in: 0.0,
-            transform: Transform {
-                x: 0.5,
-                y: 0.55,
-                scale_x: 0.72,
-                scale_y: 0.72,
-                rotation_deg: 0.0,
-                opacity: 1.0,
-            },
-            keyframes: Vec::new(),
-            mouse_track_armed: false,
-            transition_in: ClipTransition::default(),
-            transition_out: ClipTransition::default(),
-            chroma_key: ChromaKeyFilter::green_screen(),
-            effects: Vec::new(),
-            content: ClipContent::Video {
+        let mut clip = Clip::new(
+            clip_id,
+            "Green-Screen Video (Keyed)",
+            self.playhead.max(0.0),
+            6.0,
+            ClipContent::Video {
                 asset_id,
                 audio: AudioProperties::default(),
             },
+        );
+        clip.transform = Transform {
+            x: 0.5,
+            y: 0.55,
+            scale_x: 0.72,
+            scale_y: 0.72,
+            rotation_deg: 0.0,
+            opacity: 1.0,
         };
+        clip.chroma_key = ChromaKeyFilter::green_screen();
         self.project.add_clip_to_track(target_track, clip);
-        self.selected_clip = Some(clip_id);
-        self.selected_scene_group = None;
+        self.select_single_clip(clip_id);
         self.chroma_picker_clip = None;
-        self.dirty_preview = true;
+        self.mark_dirty();
         self.status_toast =
             "Added Sample Green-Screen Video with Chroma Key enabled (tune in Inspector!).".into();
     }
@@ -1076,7 +1356,8 @@ impl EditorApp {
     }
 
     fn start_export(&mut self) {
-        let duration = self.project.total_duration().max(0.5);
+        let (r_start, r_end) = export_time_range(&self.project, &self.export_settings);
+        let duration = (r_end - r_start).max(0.1);
         let total_frames = ((duration * self.export_settings.fps).ceil() as u64).max(1);
         let progress = ExportProgress::new(total_frames, self.export_settings.output_path.clone());
         let project_clone = self.project.clone();
@@ -1163,6 +1444,38 @@ impl EditorApp {
                 WebMessage::OpenProject { name, bytes } => {
                     self.load_project_from_bytes(&name, &bytes);
                 }
+                WebMessage::ImportSubtitles { name, bytes } => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    self.import_subtitles_text(&name, &text);
+                }
+                WebMessage::RelinkAsset {
+                    asset_id,
+                    name,
+                    bytes,
+                } => {
+                    let mut asset_clone = self.project.get_asset(asset_id).cloned();
+                    if let Some(ref mut asset) = asset_clone {
+                        let res = self.cache_mut().relink_asset_bytes(asset, name.clone(), bytes);
+                        match res {
+                            Ok(()) => {
+                                if let Some(slot) =
+                                    self.project.assets.iter_mut().find(|a| a.id == asset_id)
+                                {
+                                    *slot = asset.clone();
+                                }
+                                self.missing_media_assets.retain(|&id| id != asset_id);
+                                if self.missing_media_assets.is_empty() {
+                                    self.show_relink_dialog = false;
+                                }
+                                self.mark_dirty();
+                                self.status_toast = format!("Relinked '{name}'.");
+                            }
+                            Err(e) => {
+                                self.status_toast = format!("Relink failed: {e}");
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1206,15 +1519,38 @@ impl EditorApp {
                 } else {
                     file.name
                 };
-                if name.ends_with(".json") || name.ends_with(".rve") {
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".json") || lower.ends_with(".rve") || lower.ends_with(".rve.zip") {
                     self.load_project_from_bytes(&name, &bytes);
+                } else if lower.ends_with(".srt") || lower.ends_with(".vtt") {
+                    let text = String::from_utf8_lossy(&bytes);
+                    self.import_subtitles_text(&name, &text);
                 } else {
                     self.import_media_bytes(name, bytes.to_vec());
                 }
             } else {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(path) = file.path {
-                    self.import_media_path(path);
+                    let lower = path.to_string_lossy().to_ascii_lowercase();
+                    if lower.ends_with(".srt") || lower.ends_with(".vtt") {
+                        match std::fs::read_to_string(&path) {
+                            Ok(txt) => {
+                                let label = path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("subtitles");
+                                self.import_subtitles_text(label, &txt);
+                            }
+                            Err(e) => self.status_toast = format!("Subtitle read failed: {e}"),
+                        }
+                    } else if lower.ends_with(".rve.zip") || lower.ends_with(".json") || lower.ends_with(".rve") {
+                        if let Ok(bytes) = std::fs::read(&path) {
+                            let label = path.to_string_lossy().to_string();
+                            self.load_project_from_bytes(&label, &bytes);
+                        }
+                    } else {
+                        self.import_media_path(path);
+                    }
                 }
             }
         }
@@ -1254,19 +1590,55 @@ impl EditorApp {
                 self.seek(self.project.total_duration());
             }
             if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
-                if let Some(cid) = self.selected_clip {
-                    self.push_undo();
-                    self.project.delete_clip(cid);
-                    self.selected_clip = None;
-                    self.dirty_preview = true;
+                let ripple = i.modifiers.shift || self.ripple_edit_mode;
+                self.delete_selected_clips(ripple);
+            }
+            if i.modifiers.command && i.key_pressed(egui::Key::C) {
+                self.copy_selected_clips();
+            }
+            if i.modifiers.command && i.key_pressed(egui::Key::V) {
+                self.paste_clipboard_clips();
+            }
+            if i.modifiers.command && i.key_pressed(egui::Key::D) {
+                self.duplicate_selected_clips();
+            }
+            if i.modifiers.command && i.key_pressed(egui::Key::A) {
+                self.selected_clips.clear();
+                for t in &self.project.tracks {
+                    for c in &t.clips {
+                        self.selected_clips.insert(c.id);
+                    }
                 }
+                self.selected_clip = self.selected_clips.iter().next().copied();
+                self.status_toast = format!("Selected all {} clip(s).", self.selected_clips.len());
+            }
+            if i.key_pressed(egui::Key::M) && !i.modifiers.command && !i.modifiers.alt {
+                self.push_undo();
+                let n = self.project.markers.len() + 1;
+                self.project.add_marker(self.playhead, format!("Marker {n}"), None);
+                self.status_toast = format!("Added Marker {n} at {:.2}s.", self.playhead);
+            }
+            if i.key_pressed(egui::Key::I) && !i.modifiers.command && !i.modifiers.alt {
+                self.push_undo();
+                self.project.set_work_area_in(self.playhead);
+                self.status_toast = format!("Set Work Area In to {:.2}s.", self.playhead);
+            }
+            if i.key_pressed(egui::Key::O) && !i.modifiers.command && !i.modifiers.alt {
+                self.push_undo();
+                self.project.set_work_area_out(self.playhead);
+                self.status_toast = format!("Set Work Area Out to {:.2}s.", self.playhead);
+            }
+            if i.key_pressed(egui::Key::X) && i.modifiers.alt {
+                self.push_undo();
+                self.project.clear_work_area();
+                self.status_toast = "Cleared In/Out work area.".into();
             }
             if i.key_pressed(egui::Key::S) && !i.modifiers.command {
                 if let Some(cid) = self.selected_clip {
                     self.push_undo();
                     if let Some(new_id) = self.project.split_clip(cid, self.playhead) {
-                        self.selected_clip = Some(new_id);
-                        self.dirty_preview = true;
+                        self.select_single_clip(new_id);
+                        self.mark_dirty();
                         self.status_toast = "Split clip at playhead.".into();
                     }
                 }
@@ -1288,14 +1660,14 @@ impl EditorApp {
             if i.modifiers.command && i.key_pressed(egui::Key::Z) {
                 if let Some(prev) = self.undo.undo(self.project.clone()) {
                     self.project = prev;
-                    self.dirty_preview = true;
+                    self.mark_dirty();
                     self.status_toast = "Undo.".into();
                 }
             }
             if i.modifiers.command && i.key_pressed(egui::Key::Y) {
                 if let Some(next) = self.undo.redo(self.project.clone()) {
                     self.project = next;
-                    self.dirty_preview = true;
+                    self.mark_dirty();
                     self.status_toast = "Redo.".into();
                 }
             }
@@ -1377,13 +1749,17 @@ impl EditorApp {
                     }
                 }
             } else {
-                let total = self.project.total_duration().max(0.1);
-                if self.playhead >= total {
+                let (start_bound, end_bound) = if self.project.has_work_area() {
+                    self.project.effective_work_area()
+                } else {
+                    (0.0, self.project.total_duration().max(0.1))
+                };
+                if self.playhead >= end_bound {
                     if self.loop_playback {
-                        self.playhead = 0.0;
+                        self.playhead = start_bound;
                         self.start_audio_from_playhead();
                     } else {
-                        self.playhead = total;
+                        self.playhead = end_bound;
                         self.stop_playback();
                     }
                 }
@@ -1409,14 +1785,38 @@ impl EditorApp {
             return;
         }
 
-        let frame = render_frame(
-            &self.project,
-            &self.media_cache,
-            &self.fonts,
-            self.playhead,
-            out_w,
-            out_h,
-        );
+        let frame_idx = (self.playhead * self.project.fps.max(1.0)).round() as i64;
+        let cache_key = (self.project_revision, frame_idx, out_w, out_h);
+        let frame = if !self.dirty_preview {
+            if let Some(cached) = self.preview_cache.get(cache_key) {
+                cached
+            } else {
+                let rendered = Arc::new(render_frame(
+                    &self.project,
+                    &self.media_cache,
+                    &self.fonts,
+                    self.playhead,
+                    out_w,
+                    out_h,
+                ));
+                self.preview_cache.insert(cache_key, rendered.clone());
+                rendered
+            }
+        } else {
+            // Project was modified since last render: bump revision so stale cached frames are bypassed
+            self.project_revision = self.project_revision.wrapping_add(1);
+            let new_key = (self.project_revision, frame_idx, out_w, out_h);
+            let rendered = Arc::new(render_frame(
+                &self.project,
+                &self.media_cache,
+                &self.fonts,
+                self.playhead,
+                out_w,
+                out_h,
+            ));
+            self.preview_cache.insert(new_key, rendered.clone());
+            rendered
+        };
         let color_image = egui::ColorImage::from_rgba_unmultiplied(
             [frame.width as usize, frame.height as usize],
             &frame.data,
@@ -1475,28 +1875,50 @@ impl EditorApp {
                         self.status_toast = "Loaded interactive demo project.".into();
                     }
 
-                    if ui.button("Open").on_hover_text("Open .rve.json project").clicked() {
+                    if ui.button("Open").on_hover_text("Open .rve.json or .rve.zip bundle").clicked() {
                         #[cfg(not(target_arch = "wasm32"))]
                         if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Video Editor Project", &["json", "rve"])
+                            .add_filter("Video Editor Project / Bundle", &["json", "rve", "zip"])
                             .pick_file()
                         {
-                            match Project::load_from_file(&path) {
-                                Ok(proj) => {
-                                    self.stop_playback();
-                                    let mut cache = MediaCache::new();
-                                    for a in &proj.assets {
-                                        let _ = cache.load_asset_into_cache(a);
+                            let lower = path.to_string_lossy().to_ascii_lowercase();
+                            if lower.ends_with(".zip") {
+                                match std::fs::read(&path) {
+                                    Ok(bytes) => {
+                                        let label = path.display().to_string();
+                                        self.load_project_from_bytes(&label, &bytes);
                                     }
-                                    self.project = proj;
-                                    self.media_cache = Arc::new(cache);
-                                    self.project_file_path = Some(path.clone());
-                                    self.selected_clip = None;
-                                    self.playhead = 0.0;
-                                    self.dirty_preview = true;
-                                    self.status_toast = format!("Opened {}", path.display());
+                                    Err(e) => self.status_toast = format!("Open failed: {e}"),
                                 }
-                                Err(e) => self.status_toast = format!("Open failed: {e}"),
+                            } else {
+                                match Project::load_from_file(&path) {
+                                    Ok(proj) => {
+                                        self.stop_playback();
+                                        let mut cache = MediaCache::new();
+                                        for a in &proj.assets {
+                                            let _ = cache.load_asset_into_cache(a);
+                                        }
+                                        let missing = cache.find_missing_assets(&proj);
+                                        self.project = proj;
+                                        self.media_cache = Arc::new(cache);
+                                        self.project_file_path = Some(path.clone());
+                                        self.missing_media_assets = missing;
+                                        self.show_relink_dialog = !self.missing_media_assets.is_empty();
+                                        self.clear_selection();
+                                        self.playhead = 0.0;
+                                        self.mark_dirty();
+                                        if self.missing_media_assets.is_empty() {
+                                            self.status_toast = format!("Opened {}", path.display());
+                                        } else {
+                                            self.status_toast = format!(
+                                                "Opened {} ({} missing media asset(s))",
+                                                path.display(),
+                                                self.missing_media_assets.len()
+                                            );
+                                        }
+                                    }
+                                    Err(e) => self.status_toast = format!("Open failed: {e}"),
+                                }
                             }
                         }
 
@@ -1505,7 +1927,7 @@ impl EditorApp {
                             let tx = self.web_tx.clone();
                             wasm_bindgen_futures::spawn_local(async move {
                                 if let Some(file) = rfd::AsyncFileDialog::new()
-                                    .add_filter("Video Editor Project", &["json", "rve"])
+                                    .add_filter("Video Editor Project / Bundle", &["json", "rve", "zip"])
                                     .pick_file()
                                     .await
                                 {
@@ -1530,6 +1952,8 @@ impl EditorApp {
                                 match self.project.save_to_file(&path) {
                                     Ok(()) => {
                                         self.project_file_path = Some(path.clone());
+                                        self.autosave_dirty = false;
+                                        let _ = std::fs::remove_file(default_autosave_path());
                                         self.status_toast = format!("Saved {}", path.display());
                                     }
                                     Err(e) => self.status_toast = format!("Save failed: {e}"),
@@ -1557,6 +1981,64 @@ impl EditorApp {
                                 }
                                 Err(e) => self.status_toast = format!("Save failed: {e}"),
                             }
+                        }
+                    }
+
+                    if ui
+                        .button("Bundle")
+                        .on_hover_text("Save self-contained .rve.zip archive with project JSON + media assets")
+                        .clicked()
+                    {
+                        match export_project_bundle_bytes(&self.project, &self.media_cache) {
+                            Ok(bytes) => {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("project.rve.zip")
+                                    .add_filter("Project Bundle (.rve.zip)", &["zip"])
+                                    .save_file()
+                                {
+                                    match std::fs::write(&path, &bytes) {
+                                        Ok(()) => {
+                                            self.status_toast = format!(
+                                                "Exported bundle {} ({:.1} KB)",
+                                                path.display(),
+                                                bytes.len() as f64 / 1024.0
+                                            );
+                                        }
+                                        Err(e) => self.status_toast = format!("Bundle write failed: {e}"),
+                                    }
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                match crate::web::trigger_browser_download(
+                                    "project.rve.zip",
+                                    "application/zip",
+                                    &bytes,
+                                ) {
+                                    Ok(()) => {
+                                        self.status_toast = format!(
+                                            "Downloaded project.rve.zip ({:.1} KB)",
+                                            bytes.len() as f64 / 1024.0
+                                        );
+                                    }
+                                    Err(e) => self.status_toast = format!("Bundle download failed: {e}"),
+                                }
+                            }
+                            Err(e) => self.status_toast = format!("Bundle export failed: {e}"),
+                        }
+                    }
+
+                    if !self.missing_media_assets.is_empty() {
+                        if ui
+                            .button(
+                                egui::RichText::new(format!(
+                                    "Relink ({})",
+                                    self.missing_media_assets.len()
+                                ))
+                                .color(egui::Color32::from_rgb(255, 190, 90)),
+                            )
+                            .clicked()
+                        {
+                            self.show_relink_dialog = true;
                         }
                     }
 
@@ -1773,6 +2255,33 @@ impl EditorApp {
                             ui.checkbox(&mut self.export_settings.include_audio, "Mix audio tracks");
                             ui.end_row();
 
+                            ui.label("Export Range:");
+                            ui.horizontal(|ui| {
+                                let has_wa = self.project.has_work_area();
+                                ui.add_enabled(
+                                    has_wa,
+                                    egui::Checkbox::new(
+                                        &mut self.export_settings.export_work_area_only,
+                                        "Export Work Area Only (I/O)",
+                                    ),
+                                );
+                                if has_wa {
+                                    let (ws, we) = self.project.effective_work_area();
+                                    ui.label(
+                                        egui::RichText::new(format!("{ws:.2}s – {we:.2}s"))
+                                            .small()
+                                            .color(egui::Color32::from_rgb(130, 215, 255)),
+                                    );
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new("(press I / O on timeline)")
+                                            .small()
+                                            .weak(),
+                                    );
+                                }
+                            });
+                            ui.end_row();
+
                             #[cfg(not(target_arch = "wasm32"))]
                             ui.label("Output Path:");
                             #[cfg(target_arch = "wasm32")]
@@ -1878,28 +2387,174 @@ impl EditorApp {
                             }
                         }
                     }
+                    let (r_start, r_end) = export_time_range(&self.project, &self.export_settings);
+                    let r_dur = (r_end - r_start).max(0.1);
                     ui.label(format!(
-                        "Duration: {:.2}s ({} frames)",
-                        self.project.total_duration().max(0.5),
-                        ((self.project.total_duration().max(0.5) * self.export_settings.fps).ceil()
-                            as u64)
+                        "Range: {:.2}s–{:.2}s ({:.2}s, {} frames)",
+                        r_start,
+                        r_end,
+                        r_dur,
+                        ((r_dur * self.export_settings.fps).ceil() as u64)
                     ));
                 });
             });
         self.show_export_dialog = open;
     }
+
+    fn show_relink_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_relink_dialog || self.missing_media_assets.is_empty() {
+            return;
+        }
+        let mut open = self.show_relink_dialog;
+        #[allow(unused_mut)]
+        let mut close_now = false;
+        egui::Window::new("Relink Missing Media")
+            .open(&mut open)
+            .resizable(true)
+            .min_width(480.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    "The following media files referenced by this project could not be loaded. Relink them individually or search a folder:",
+                );
+                ui.add_space(6.0);
+
+                #[cfg(not(target_arch = "wasm32"))]
+                if ui.button("Search Folder & Auto-Relink by Filename...").clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        let count = Arc::make_mut(&mut self.media_cache)
+                            .auto_relink_in_dir(&mut self.project, &dir);
+                        self.missing_media_assets =
+                            self.media_cache.find_missing_assets(&self.project);
+                        self.mark_dirty();
+                        self.status_toast = format!("Auto-relinked {count} missing media file(s).");
+                        if self.missing_media_assets.is_empty() {
+                            close_now = true;
+                        }
+                    }
+                }
+
+                ui.separator();
+
+                let missing_ids = self.missing_media_assets.clone();
+                for aid in missing_ids {
+                    let Some(asset) = self.project.get_asset(aid).cloned() else {
+                        continue;
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&asset.name).strong());
+                        ui.label(
+                            egui::RichText::new(asset.path.display().to_string())
+                                .small()
+                                .weak(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Relink...").clicked() {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if let Some(new_path) = rfd::FileDialog::new().pick_file() {
+                                    let mut updated = asset.clone();
+                                    match self.cache_mut().relink_asset_path(&mut updated, &new_path)
+                                    {
+                                        Ok(()) => {
+                                            if let Some(slot) = self
+                                                .project
+                                                .assets
+                                                .iter_mut()
+                                                .find(|a| a.id == aid)
+                                            {
+                                                *slot = updated;
+                                            }
+                                            self.missing_media_assets.retain(|&id| id != aid);
+                                            self.mark_dirty();
+                                            self.status_toast =
+                                                format!("Relinked '{}'.", new_path.display());
+                                        }
+                                        Err(e) => {
+                                            self.status_toast = format!("Relink failed: {e}");
+                                        }
+                                    }
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    let tx = self.web_tx.clone();
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        if let Some(file) =
+                                            rfd::AsyncFileDialog::new().pick_file().await
+                                        {
+                                            let name = file.file_name();
+                                            let bytes = file.read().await;
+                                            let _ = tx.send(WebMessage::RelinkAsset {
+                                                asset_id: aid,
+                                                name,
+                                                bytes,
+                                            });
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        self.show_relink_dialog = open && !close_now && !self.missing_media_assets.is_empty();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn maybe_autosave(&mut self) {
+        if self.autosave_dirty && self.last_autosave_at.elapsed().as_secs() >= 45 {
+            let path = default_autosave_path();
+            if self.project.save_to_file(&path).is_ok() {
+                self.autosave_dirty = false;
+                self.last_autosave_at = Instant::now();
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn show_autosave_recovery_banner(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.pending_autosave_recovery.clone() else {
+            return;
+        };
+        egui::TopBottomPanel::top("autosave_recovery_banner").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 205, 95),
+                    "Crash-recovery auto-save found from a previous session.",
+                );
+                if ui.small_button("Restore Auto-Save").clicked() {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        self.load_project_from_bytes("auto-save recovery", &bytes);
+                    }
+                    let _ = std::fs::remove_file(&path);
+                    self.pending_autosave_recovery = None;
+                }
+                if ui.small_button("Dismiss").clicked() {
+                    let _ = std::fs::remove_file(&path);
+                    self.pending_autosave_recovery = None;
+                }
+            });
+        });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn default_autosave_path() -> PathBuf {
+    std::env::temp_dir().join("rust_video_editor.autosave.rve.json")
 }
 
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(target_arch = "wasm32")]
         self.poll_web_tasks(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.maybe_autosave();
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
         self.update_playback_clock(ctx);
         self.refresh_preview_texture(ctx);
 
         self.show_top_bar(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.show_autosave_recovery_banner(ctx);
 
         // Bottom Multi-Track Timeline
         egui::TopBottomPanel::bottom("timeline_panel")
@@ -1934,6 +2589,7 @@ impl eframe::App for EditorApp {
         });
 
         self.show_export_dialog(ctx);
+        self.show_relink_dialog(ctx);
     }
 }
 
@@ -1970,246 +2626,207 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
 
     // 1. Background video clips on Video 1 (split into two scenes with an Iris Circle transition!)
     let bg_clip_id = project.alloc_id();
-    project.add_clip_to_track(
-        v1,
-        Clip {
-            id: bg_clip_id,
-            name: "Demo Background (Part 1)".to_string(),
-            start_time: 0.0,
-            duration: 4.0,
-            source_in: 0.0,
-            transform: Transform::default(),
-            keyframes: Vec::new(),
-            mouse_track_armed: false,
-            transition_in: ClipTransition::new(TransitionKind::CrossDissolve, 0.6),
-            transition_out: ClipTransition::default(),
-            chroma_key: ChromaKeyFilter::default(),
-            effects: Vec::new(),
-            content: ClipContent::Video {
-                asset_id: bg_asset_id,
-                audio: AudioProperties::default(),
-            },
+    let mut bg1 = Clip::new(
+        bg_clip_id,
+        "Demo Background (Part 1)",
+        0.0,
+        4.0,
+        ClipContent::Video {
+            asset_id: bg_asset_id,
+            audio: AudioProperties::default(),
         },
     );
+    bg1.transition_in = ClipTransition::new(TransitionKind::CrossDissolve, 0.6);
+    project.add_clip_to_track(v1, bg1);
+
     let bg_clip_2_id = project.alloc_id();
-    project.add_clip_to_track(
-        v1,
-        Clip {
-            id: bg_clip_2_id,
-            name: "Demo Background (Part 2)".to_string(),
-            start_time: 4.0,
-            duration: 4.0,
-            source_in: 4.0,
-            transform: Transform::default(),
-            keyframes: Vec::new(),
-            mouse_track_armed: false,
-            transition_in: ClipTransition::new(TransitionKind::IrisCircle, 0.9),
-            transition_out: ClipTransition::new(TransitionKind::DipToBlack, 0.7),
-            chroma_key: ChromaKeyFilter::default(),
-            effects: Vec::new(),
-            content: ClipContent::Video {
-                asset_id: bg_asset_id,
-                audio: AudioProperties::default(),
-            },
+    let mut bg2 = Clip::new(
+        bg_clip_2_id,
+        "Demo Background (Part 2)",
+        4.0,
+        4.0,
+        ClipContent::Video {
+            asset_id: bg_asset_id,
+            audio: AudioProperties::default(),
         },
     );
+    bg2.source_in = 4.0;
+    bg2.transition_in = ClipTransition::new(TransitionKind::IrisCircle, 0.9);
+    bg2.transition_out = ClipTransition::new(TransitionKind::DipToBlack, 0.7);
+    project.add_clip_to_track(v1, bg2);
 
     // 2. Animated moving Star Sticker image on Video 2 (armed for Mouse Tracking!)
     let sticker_clip_id = project.alloc_id();
-    project.add_clip_to_track(
-        v2,
-        Clip {
-            id: sticker_clip_id,
-            name: "Star Sticker (Mouse Trackable)".to_string(),
-            start_time: 0.0,
-            duration: 8.0,
-            source_in: 0.0,
+    let mut sticker = Clip::new(
+        sticker_clip_id,
+        "Star Sticker (Mouse Trackable)",
+        0.0,
+        8.0,
+        ClipContent::Image {
+            asset_id: sticker_asset_id,
+        },
+    );
+    sticker.transform = Transform {
+        x: 0.2,
+        y: 0.65,
+        scale_x: 0.22,
+        scale_y: 0.22,
+        rotation_deg: 0.0,
+        opacity: 1.0,
+    };
+    sticker.keyframes = vec![
+        MotionKeyframe {
+            time_offset: 0.0,
             transform: Transform {
-                x: 0.2,
-                y: 0.65,
+                x: 0.18,
+                y: 0.68,
                 scale_x: 0.22,
                 scale_y: 0.22,
                 rotation_deg: 0.0,
                 opacity: 1.0,
             },
-            keyframes: vec![
-                MotionKeyframe {
-                    time_offset: 0.0,
-                    transform: Transform {
-                        x: 0.18,
-                        y: 0.68,
-                        scale_x: 0.22,
-                        scale_y: 0.22,
-                        rotation_deg: 0.0,
-                        opacity: 1.0,
-                    },
-                    easing: Easing::EaseInOut,
-                },
-                MotionKeyframe {
-                    time_offset: 2.5,
-                    transform: Transform {
-                        x: 0.50,
-                        y: 0.36,
-                        scale_x: 0.28,
-                        scale_y: 0.28,
-                        rotation_deg: 90.0,
-                        opacity: 1.0,
-                    },
-                    easing: Easing::EaseInOut,
-                },
-                MotionKeyframe {
-                    time_offset: 5.5,
-                    transform: Transform {
-                        x: 0.80,
-                        y: 0.62,
-                        scale_x: 0.24,
-                        scale_y: 0.24,
-                        rotation_deg: 210.0,
-                        opacity: 1.0,
-                    },
-                    easing: Easing::EaseInOut,
-                },
-                MotionKeyframe {
-                    time_offset: 8.0,
-                    transform: Transform {
-                        x: 0.25,
-                        y: 0.50,
-                        scale_x: 0.22,
-                        scale_y: 0.22,
-                        rotation_deg: 360.0,
-                        opacity: 1.0,
-                    },
-                    easing: Easing::Linear,
-                },
-            ],
-            mouse_track_armed: true,
-            transition_in: ClipTransition::new(TransitionKind::ZoomIn, 0.5),
-            transition_out: ClipTransition::new(TransitionKind::ZoomOut, 0.5),
-            chroma_key: ChromaKeyFilter::default(),
-            effects: Vec::new(),
-            content: ClipContent::Image {
-                asset_id: sticker_asset_id,
-            },
+            easing: Easing::EaseInOut,
         },
-    );
+        MotionKeyframe {
+            time_offset: 2.5,
+            transform: Transform {
+                x: 0.50,
+                y: 0.36,
+                scale_x: 0.28,
+                scale_y: 0.28,
+                rotation_deg: 90.0,
+                opacity: 1.0,
+            },
+            easing: Easing::EaseInOut,
+        },
+        MotionKeyframe {
+            time_offset: 5.5,
+            transform: Transform {
+                x: 0.80,
+                y: 0.62,
+                scale_x: 0.24,
+                scale_y: 0.24,
+                rotation_deg: 210.0,
+                opacity: 1.0,
+            },
+            easing: Easing::EaseInOut,
+        },
+        MotionKeyframe {
+            time_offset: 8.0,
+            transform: Transform {
+                x: 0.25,
+                y: 0.50,
+                scale_x: 0.22,
+                scale_y: 0.22,
+                rotation_deg: 360.0,
+                opacity: 1.0,
+            },
+            easing: Easing::Linear,
+        },
+    ];
+    sticker.mouse_track_armed = true;
+    sticker.transition_in = ClipTransition::new(TransitionKind::ZoomIn, 0.5);
+    sticker.transition_out = ClipTransition::new(TransitionKind::ZoomOut, 0.5);
+    project.add_clip_to_track(v2, sticker);
 
     // 3. Text layer on Video 3
     let text_clip_id = project.alloc_id();
-    project.add_clip_to_track(
-        v3,
-        Clip {
-            id: text_clip_id,
-            name: "Title Overlay".to_string(),
-            start_time: 0.2,
-            duration: 5.5,
-            source_in: 0.0,
-            transform: Transform {
-                x: 0.5,
-                y: 0.16,
-                scale_x: 1.0,
-                scale_y: 1.0,
-                rotation_deg: 0.0,
-                opacity: 1.0,
+    let mut title_clip = Clip::new(
+        text_clip_id,
+        "Title Overlay",
+        0.2,
+        5.5,
+        ClipContent::Text(TextProperties {
+            text: "Rust Graphical Video Editor\nPress 'Record Mouse' to trace live!".to_string(),
+            font_name: if cfg!(target_arch = "wasm32") {
+                "Default Sans".to_string()
+            } else {
+                "Sans Bold".to_string()
             },
-            keyframes: Vec::new(),
-            mouse_track_armed: false,
-            transition_in: ClipTransition::new(TransitionKind::SlideDown, 0.6),
-            transition_out: ClipTransition::new(TransitionKind::CrossDissolve, 0.5),
-            chroma_key: ChromaKeyFilter::default(),
-            effects: Vec::new(),
-            content: ClipContent::Text(TextProperties {
-                text: "Rust Graphical Video Editor\nPress 'Record Mouse' to trace live!".to_string(),
-                font_name: if cfg!(target_arch = "wasm32") {
-                    "Default Sans".to_string()
-                } else {
-                    "Sans Bold".to_string()
-                },
-                font_size_rel: 0.058,
-                color: [255, 255, 255, 255],
-                outline_enabled: true,
-                outline_color: [10, 14, 24, 235],
-                outline_width_rel: 0.004,
-                bg_enabled: true,
-                bg_color: [12, 18, 36, 145],
-                bg_padding_rel: 0.018,
-                alignment: crate::model::TextAlign::Center,
-            }),
-        },
+            font_size_rel: 0.058,
+            color: [255, 255, 255, 255],
+            outline_enabled: true,
+            outline_color: [10, 14, 24, 235],
+            outline_width_rel: 0.004,
+            bg_enabled: true,
+            bg_color: [12, 18, 36, 145],
+            bg_padding_rel: 0.018,
+            alignment: crate::model::TextAlign::Center,
+        }),
     );
+    title_clip.transform = Transform {
+        x: 0.5,
+        y: 0.16,
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 0.0,
+        opacity: 1.0,
+    };
+    title_clip.transition_in = ClipTransition::new(TransitionKind::SlideDown, 0.6);
+    title_clip.transition_out = ClipTransition::new(TransitionKind::CrossDissolve, 0.5);
+    project.add_clip_to_track(v3, title_clip);
 
     // 4. Drawing overlay clip on Video 3 (after title or overlapping)
     let draw_clip_id = project.alloc_id();
-    project.add_clip_to_track(
-        v3,
-        Clip {
-            id: draw_clip_id,
-            name: "Annotation Drawing".to_string(),
-            start_time: 1.0,
-            duration: 6.5,
-            source_in: 0.0,
-            transform: Transform::default(),
-            keyframes: Vec::new(),
-            mouse_track_armed: false,
-            transition_in: ClipTransition::new(TransitionKind::WipeRight, 0.6),
-            transition_out: ClipTransition::default(),
-            chroma_key: ChromaKeyFilter::default(),
-            effects: Vec::new(),
-            content: ClipContent::Drawing(DrawingProperties {
-                strokes: vec![
-                    DrawingStroke {
-                        tool: DrawingTool::Arrow,
-                        color: [90, 235, 195, 245],
-                        width_rel: 0.009,
-                        points: vec![[0.68, 0.78], [0.54, 0.44]],
-                        appear_at: 0.0,
-                        point_times: Vec::new(),
-                        disappear_at: None,
-                    },
-                    DrawingStroke {
-                        tool: DrawingTool::Ellipse,
-                        color: [255, 210, 70, 230],
-                        width_rel: 0.008,
-                        points: vec![[0.42, 0.27], [0.58, 0.46]],
-                        appear_at: 0.5,
-                        point_times: Vec::new(),
-                        disappear_at: None,
-                    },
-                ],
-                animate_reveal: false,
-                playback_speed: 1.0,
-            }),
-        },
+    let mut draw_clip = Clip::new(
+        draw_clip_id,
+        "Annotation Drawing",
+        1.0,
+        6.5,
+        ClipContent::Drawing(DrawingProperties {
+            strokes: vec![
+                DrawingStroke {
+                    tool: DrawingTool::Arrow,
+                    color: [90, 235, 195, 245],
+                    width_rel: 0.009,
+                    points: vec![[0.68, 0.78], [0.54, 0.44]],
+                    appear_at: 0.0,
+                    point_times: Vec::new(),
+                    disappear_at: None,
+                },
+                DrawingStroke {
+                    tool: DrawingTool::Ellipse,
+                    color: [255, 210, 70, 230],
+                    width_rel: 0.008,
+                    points: vec![[0.42, 0.27], [0.58, 0.46]],
+                    appear_at: 0.5,
+                    point_times: Vec::new(),
+                    disappear_at: None,
+                },
+            ],
+            animate_reveal: false,
+            playback_speed: 1.0,
+        }),
     );
+    draw_clip.transition_in = ClipTransition::new(TransitionKind::WipeRight, 0.6);
+    project.add_clip_to_track(v3, draw_clip);
 
     // 5. Audio clip on Audio 1
     let audio_clip_id = project.alloc_id();
-    project.add_clip_to_track(
-        a1,
-        Clip {
-            id: audio_clip_id,
-            name: "Demo Synth Soundtrack".to_string(),
-            start_time: 0.0,
-            duration: 8.0,
-            source_in: 0.0,
-            transform: Transform::default(),
-            keyframes: Vec::new(),
-            mouse_track_armed: false,
-            transition_in: ClipTransition::default(),
-            transition_out: ClipTransition::default(),
-            chroma_key: ChromaKeyFilter::default(),
-            effects: Vec::new(),
-            content: ClipContent::Audio {
-                asset_id: audio_asset_id,
-                audio: AudioProperties {
-                    volume: 0.85,
-                    pan: 0.0,
-                    fade_in: 0.4,
-                    fade_out: 0.8,
-                    muted: false,
-                },
+    let audio_clip = Clip::new(
+        audio_clip_id,
+        "Demo Synth Soundtrack",
+        0.0,
+        8.0,
+        ClipContent::Audio {
+            asset_id: audio_asset_id,
+            audio: AudioProperties {
+                volume: 0.85,
+                pan: 0.0,
+                fade_in: 0.4,
+                fade_out: 0.8,
+                muted: false,
+                ..AudioProperties::default()
             },
         },
     );
+    project.add_clip_to_track(a1, audio_clip);
+
+    // Add two demo markers to showcase timeline markers
+    project.add_marker(4.0, "Scene Transition", None);
+    project.add_marker(6.5, "Outro", None);
+
+    let _ = (BlendMode::Normal, CropRect::default(), ClipMask::default());
 
     (project, Some(sticker_clip_id))
 }

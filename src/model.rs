@@ -5,6 +5,148 @@ pub type ClipId = u64;
 pub type TrackId = u64;
 pub type AssetId = u64;
 pub type SceneGroupId = u64;
+pub type MarkerId = u64;
+
+/// Palette of accent colors for timeline markers.
+pub const MARKER_PALETTE: &[[u8; 3]] = &[
+    [245, 196, 66],  // Gold
+    [90, 210, 145],  // Mint
+    [240, 108, 128], // Coral
+    [96, 178, 255],  // Azure
+    [192, 132, 252], // Lavender
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineMarker {
+    pub id: MarkerId,
+    pub time: f64,
+    pub label: String,
+    pub color: [u8; 3],
+}
+
+impl TimelineMarker {
+    pub fn new(id: MarkerId, time: f64, label: impl Into<String>, color: [u8; 3]) -> Self {
+        Self {
+            id,
+            time: time.max(0.0),
+            label: label.into(),
+            color,
+        }
+    }
+}
+
+/// Layer compositing blend mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Add,
+    Difference,
+}
+
+impl BlendMode {
+    pub const ALL: &'static [BlendMode] = &[
+        BlendMode::Normal,
+        BlendMode::Multiply,
+        BlendMode::Screen,
+        BlendMode::Overlay,
+        BlendMode::Add,
+        BlendMode::Difference,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Multiply => "Multiply",
+            Self::Screen => "Screen",
+            Self::Overlay => "Overlay",
+            Self::Add => "Add (Linear Dodge)",
+            Self::Difference => "Difference",
+        }
+    }
+}
+
+/// Normalized edge crop ratios (`0.0` = no crop, up to `0.49` from each side).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct CropRect {
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+}
+
+impl CropRect {
+    pub fn is_active(&self) -> bool {
+        self.left > 1e-4 || self.right > 1e-4 || self.top > 1e-4 || self.bottom > 1e-4
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum MaskShape {
+    #[default]
+    None,
+    Rectangle,
+    Ellipse,
+}
+
+impl MaskShape {
+    pub const ALL: &'static [MaskShape] = &[
+        MaskShape::None,
+        MaskShape::Rectangle,
+        MaskShape::Ellipse,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Rectangle => "Rectangle",
+            Self::Ellipse => "Ellipse / Circle",
+        }
+    }
+}
+
+/// Normalized geometric mask applied to a clip's source pixels before transform compositing.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClipMask {
+    pub shape: MaskShape,
+    /// Mask center in normalized source coordinates (`0.5, 0.5` = center).
+    pub center_x: f32,
+    pub center_y: f32,
+    /// Normalized mask width/height (`0.05..=1.0`).
+    pub width: f32,
+    pub height: f32,
+    /// Soft edge feathering (`0.0..=0.5`).
+    pub feather: f32,
+    /// When true, keeps pixels outside the shape and hides pixels inside.
+    pub invert: bool,
+}
+
+impl Default for ClipMask {
+    fn default() -> Self {
+        Self {
+            shape: MaskShape::None,
+            center_x: 0.5,
+            center_y: 0.5,
+            width: 0.75,
+            height: 0.75,
+            feather: 0.04,
+            invert: false,
+        }
+    }
+}
+
+impl ClipMask {
+    pub fn is_active(&self) -> bool {
+        self.shape != MaskShape::None
+    }
+}
 
 /// Palette of pleasant accent colors for newly created scene groups.
 pub const SCENE_GROUP_PALETTE: &[[u8; 3]] = &[
@@ -396,6 +538,9 @@ pub struct ExportSettings {
     /// Quality 1..=100 (maps to JPEG quality / CRF)
     pub quality: u8,
     pub include_audio: bool,
+    /// When true, exports only the project's In/Out work area instead of the full timeline.
+    #[serde(default)]
+    pub export_work_area_only: bool,
     pub output_path: PathBuf,
 }
 
@@ -409,6 +554,7 @@ impl Default for ExportSettings {
             format: ExportFormat::AviMjpeg,
             quality: 85,
             include_audio: true,
+            export_work_area_only: false,
             output_path: PathBuf::from("output.avi"),
         }
     }
@@ -1424,13 +1570,25 @@ fn default_effect_mix() -> f32 {
     1.0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EffectMixKeyframe {
+    /// Clip-local time offset in seconds
+    pub time_offset: f64,
+    /// Effect wet/dry mix (`0.0..=1.0`)
+    pub mix: f32,
+    pub easing: Easing,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoEffect {
     pub id: u64,
     pub enabled: bool,
-    /// Wet/dry blend factor (`0.0` = bypass, `1.0` = full effect).
+    /// Wet/dry blend factor (`0.0` = bypass, `1.0` = full effect) when no mix keyframes exist.
     #[serde(default = "default_effect_mix")]
     pub mix: f32,
+    /// Optional animated wet/dry mix keyframes over clip-local time.
+    #[serde(default)]
+    pub mix_keyframes: Vec<EffectMixKeyframe>,
     pub params: VideoEffectParams,
 }
 
@@ -1444,6 +1602,7 @@ impl VideoEffect {
             id,
             enabled: true,
             mix: default_mix,
+            mix_keyframes: Vec::new(),
             params: kind.default_params(),
         }
     }
@@ -1453,6 +1612,7 @@ impl VideoEffect {
             id,
             enabled: true,
             mix: mix.clamp(0.0, 1.0),
+            mix_keyframes: Vec::new(),
             params,
         }
     }
@@ -1470,12 +1630,83 @@ impl VideoEffect {
     }
 
     pub fn is_active(&self) -> bool {
-        self.enabled && self.mix > 1e-4
+        if !self.enabled {
+            return false;
+        }
+        if !self.mix_keyframes.is_empty() {
+            return self.mix_keyframes.iter().any(|k| k.mix > 1e-4);
+        }
+        self.mix > 1e-4
+    }
+
+    /// Evaluates the effect's wet/dry mix at clip-local `local_time`.
+    pub fn evaluate_mix(&self, local_time: f64) -> f32 {
+        if !self.enabled {
+            return 0.0;
+        }
+        if self.mix_keyframes.is_empty() {
+            return self.mix.clamp(0.0, 1.0);
+        }
+        let t = local_time.max(0.0);
+        if t <= self.mix_keyframes[0].time_offset {
+            return self.mix_keyframes[0].mix.clamp(0.0, 1.0);
+        }
+        let last = &self.mix_keyframes[self.mix_keyframes.len() - 1];
+        if t >= last.time_offset {
+            return last.mix.clamp(0.0, 1.0);
+        }
+        let idx = self
+            .mix_keyframes
+            .partition_point(|kf| kf.time_offset <= t);
+        let a = &self.mix_keyframes[idx - 1];
+        let b = &self.mix_keyframes[idx];
+        let span = (b.time_offset - a.time_offset).max(1e-6);
+        let raw_t = ((t - a.time_offset) / span) as f32;
+        let eased = a.easing.apply(raw_t);
+        (a.mix + (b.mix - a.mix) * eased).clamp(0.0, 1.0)
+    }
+
+    pub fn upsert_mix_keyframe(&mut self, time_offset: f64, mix: f32, easing: Easing) {
+        let t = time_offset.max(0.0);
+        let mix = mix.clamp(0.0, 1.0);
+        if let Some(existing) = self
+            .mix_keyframes
+            .iter_mut()
+            .find(|kf| (kf.time_offset - t).abs() < 0.015)
+        {
+            existing.mix = mix;
+            existing.easing = easing;
+        } else {
+            self.mix_keyframes.push(EffectMixKeyframe {
+                time_offset: t,
+                mix,
+                easing,
+            });
+            self.mix_keyframes.sort_by(|a, b| {
+                a.time_offset
+                    .partial_cmp(&b.time_offset)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+    }
+
+    pub fn remove_mix_keyframe_near(&mut self, time_offset: f64, tolerance: f64) -> bool {
+        if let Some(idx) = self
+            .mix_keyframes
+            .iter()
+            .position(|kf| (kf.time_offset - time_offset).abs() <= tolerance)
+        {
+            self.mix_keyframes.remove(idx);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn reset_to_defaults(&mut self) {
         let kind = self.kind();
         self.params = kind.default_params();
+        self.mix_keyframes.clear();
         self.mix = match kind {
             VideoEffectKind::ColorTint => 0.40,
             _ => 1.0,
@@ -1764,6 +1995,74 @@ impl EffectPreset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AudioKeyframe {
+    /// Clip-local time offset in seconds
+    pub time_offset: f64,
+    /// Volume multiplier (`0.0..=2.0`)
+    pub volume: f32,
+    /// Stereo pan (`-1.0..=1.0`)
+    pub pan: f32,
+    pub easing: Easing,
+}
+
+fn default_comp_ratio() -> f32 {
+    1.0
+}
+
+fn default_noise_gate_db() -> f32 {
+    -90.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AudioEffects {
+    /// Low shelf gain in dB (`-12.0..=+12.0`) around 200 Hz
+    #[serde(default)]
+    pub eq_low_db: f32,
+    /// Mid peaking gain in dB (`-12.0..=+12.0`) around 1000 Hz
+    #[serde(default)]
+    pub eq_mid_db: f32,
+    /// High shelf gain in dB (`-12.0..=+12.0`) around 4000 Hz
+    #[serde(default)]
+    pub eq_high_db: f32,
+    /// Noise gate threshold in dBFS (`-90.0` = off, up to `-10.0`)
+    #[serde(default = "default_noise_gate_db")]
+    pub noise_gate_db: f32,
+    /// Compressor threshold in dBFS (`-40.0..=0.0`)
+    #[serde(default)]
+    pub comp_threshold_db: f32,
+    /// Compressor ratio (`1.0` = off, up to `12.0`)
+    #[serde(default = "default_comp_ratio")]
+    pub comp_ratio: f32,
+}
+
+impl Default for AudioEffects {
+    fn default() -> Self {
+        Self {
+            eq_low_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
+            noise_gate_db: -90.0,
+            comp_threshold_db: -12.0,
+            comp_ratio: 1.0,
+        }
+    }
+}
+
+impl AudioEffects {
+    pub fn is_active(&self) -> bool {
+        self.eq_low_db.abs() > 0.05
+            || self.eq_mid_db.abs() > 0.05
+            || self.eq_high_db.abs() > 0.05
+            || self.noise_gate_db > -85.0
+            || self.comp_ratio > 1.05
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioProperties {
     /// Gain multiplier (0.0 ..= 2.0, default 1.0)
@@ -1773,6 +2072,12 @@ pub struct AudioProperties {
     pub fade_in: f64,
     pub fade_out: f64,
     pub muted: bool,
+    /// Optional clip-local volume & pan envelope keyframes (for ducking / swells).
+    #[serde(default)]
+    pub keyframes: Vec<AudioKeyframe>,
+    /// Per-clip audio effects (3-band EQ, noise gate, dynamics compressor).
+    #[serde(default)]
+    pub effects: AudioEffects,
 }
 
 impl Default for AudioProperties {
@@ -1783,7 +2088,86 @@ impl Default for AudioProperties {
             fade_in: 0.0,
             fade_out: 0.0,
             muted: false,
+            keyframes: Vec::new(),
+            effects: AudioEffects::default(),
         }
+    }
+}
+
+impl AudioProperties {
+    /// Evaluates `(volume, pan)` at clip-local time `local_t`, interpolating audio keyframes if any.
+    pub fn evaluate_volume_pan(&self, local_t: f64) -> (f32, f32) {
+        if self.keyframes.is_empty() {
+            return (self.volume.clamp(0.0, 2.0), self.pan.clamp(-1.0, 1.0));
+        }
+        let t = local_t.max(0.0);
+        if t <= self.keyframes[0].time_offset {
+            let kf = &self.keyframes[0];
+            return (kf.volume.clamp(0.0, 2.0), kf.pan.clamp(-1.0, 1.0));
+        }
+        let last = &self.keyframes[self.keyframes.len() - 1];
+        if t >= last.time_offset {
+            return (last.volume.clamp(0.0, 2.0), last.pan.clamp(-1.0, 1.0));
+        }
+        let idx = self.keyframes.partition_point(|kf| kf.time_offset <= t);
+        let a = &self.keyframes[idx - 1];
+        let b = &self.keyframes[idx];
+        let span = (b.time_offset - a.time_offset).max(1e-6);
+        let raw_t = ((t - a.time_offset) / span) as f32;
+        let e = a.easing.apply(raw_t);
+        let vol = (a.volume + (b.volume - a.volume) * e).clamp(0.0, 2.0);
+        let pan = (a.pan + (b.pan - a.pan) * e).clamp(-1.0, 1.0);
+        (vol, pan)
+    }
+
+    pub fn upsert_keyframe(&mut self, time_offset: f64, volume: f32, pan: f32, easing: Easing) {
+        let t = time_offset.max(0.0);
+        let vol = volume.clamp(0.0, 2.0);
+        let pan = pan.clamp(-1.0, 1.0);
+        if let Some(existing) = self
+            .keyframes
+            .iter_mut()
+            .find(|kf| (kf.time_offset - t).abs() < 0.015)
+        {
+            existing.volume = vol;
+            existing.pan = pan;
+            existing.easing = easing;
+        } else {
+            self.keyframes.push(AudioKeyframe {
+                time_offset: t,
+                volume: vol,
+                pan,
+                easing,
+            });
+            self.keyframes.sort_by(|a, b| {
+                a.time_offset
+                    .partial_cmp(&b.time_offset)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+    }
+
+    pub fn remove_keyframe_near(&mut self, time_offset: f64, tolerance: f64) -> bool {
+        if let Some(idx) = self
+            .keyframes
+            .iter()
+            .position(|kf| (kf.time_offset - time_offset).abs() <= tolerance)
+        {
+            self.keyframes.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn has_nonzero_volume(&self) -> bool {
+        if self.muted {
+            return false;
+        }
+        if !self.keyframes.is_empty() {
+            return self.keyframes.iter().any(|k| k.volume > 0.0001);
+        }
+        self.volume > 0.0001
     }
 }
 
@@ -1804,6 +2188,10 @@ pub enum ClipContent {
     Drawing(DrawingProperties),
 }
 
+fn default_playback_rate() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: ClipId,
@@ -1814,6 +2202,15 @@ pub struct Clip {
     pub duration: f64,
     /// Source media offset (trim in) in seconds
     pub source_in: f64,
+    /// Playback speed multiplier (`0.1`..=`8.0`, default `1.0`) for video & audio clips
+    #[serde(default = "default_playback_rate")]
+    pub playback_rate: f64,
+    /// Play video/audio source in reverse
+    #[serde(default)]
+    pub reverse: bool,
+    /// Optional frozen source timestamp in seconds (freezes video on a single frame; silences audio)
+    #[serde(default)]
+    pub freeze_frame: Option<f64>,
     pub transform: Transform,
     pub keyframes: Vec<MotionKeyframe>,
     /// Marks whether this clip is armed for mouse-tracking motion recording
@@ -1826,10 +2223,76 @@ pub struct Clip {
     pub chroma_key: ChromaKeyFilter,
     #[serde(default)]
     pub effects: Vec<VideoEffect>,
+    #[serde(default)]
+    pub blend_mode: BlendMode,
+    #[serde(default)]
+    pub crop: CropRect,
+    #[serde(default)]
+    pub mask: ClipMask,
     pub content: ClipContent,
 }
 
 impl Clip {
+    /// Constructs a new clip with sensible defaults for optional editing properties.
+    pub fn new(
+        id: ClipId,
+        name: impl Into<String>,
+        start_time: f64,
+        duration: f64,
+        content: ClipContent,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            start_time: start_time.max(0.0),
+            duration: duration.max(0.05),
+            source_in: 0.0,
+            playback_rate: 1.0,
+            reverse: false,
+            freeze_frame: None,
+            transform: Transform::default(),
+            keyframes: Vec::new(),
+            mouse_track_armed: false,
+            transition_in: ClipTransition::default(),
+            transition_out: ClipTransition::default(),
+            chroma_key: ChromaKeyFilter::default(),
+            effects: Vec::new(),
+            blend_mode: BlendMode::Normal,
+            crop: CropRect::default(),
+            mask: ClipMask::default(),
+            content,
+        }
+    }
+
+    /// Computes the source media timestamp for this clip at `timeline_time`,
+    /// taking `source_in`, `playback_rate`, `reverse`, and `freeze_frame` into account.
+    pub fn source_time_at(&self, timeline_time: f64, asset_duration: f64) -> f64 {
+        if let Some(frozen) = self.freeze_frame {
+            return frozen.max(0.0);
+        }
+        let rate = self.playback_rate.clamp(0.1, 8.0);
+        let local = (timeline_time - self.start_time).max(0.0) * rate;
+        if self.reverse {
+            let span = self.duration.max(0.0) * rate;
+            let raw_end = self.source_in + span;
+            let start_from = if asset_duration > 0.0 {
+                raw_end.min(asset_duration)
+            } else {
+                raw_end
+            };
+            (start_from - local).max(0.0)
+        } else {
+            self.source_in + local
+        }
+    }
+
+    pub fn supports_speed_control(&self) -> bool {
+        matches!(
+            self.content,
+            ClipContent::Video { .. } | ClipContent::Audio { .. }
+        )
+    }
+
     /// Returns true if this clip supports chromakey filtering (Video and Image clips).
     pub fn supports_chroma_key(&self) -> bool {
         matches!(
@@ -2029,6 +2492,12 @@ pub struct Project {
     pub tracks: Vec<Track>,
     #[serde(default)]
     pub scene_groups: Vec<SceneGroup>,
+    #[serde(default)]
+    pub markers: Vec<TimelineMarker>,
+    #[serde(default)]
+    pub work_area_in: Option<f64>,
+    #[serde(default)]
+    pub work_area_out: Option<f64>,
     pub next_id: u64,
 }
 
@@ -2044,6 +2513,9 @@ impl Default for Project {
             assets: Vec::new(),
             tracks: Vec::new(),
             scene_groups: Vec::new(),
+            markers: Vec::new(),
+            work_area_in: None,
+            work_area_out: None,
             next_id: 1,
         };
         let v1 = p.alloc_id();
@@ -2338,7 +2810,226 @@ impl Project {
         false
     }
 
-    /// Splits a clip at `split_time` into two clips, preserving keyframes and source trim.
+    /// Deletes a clip and shifts all subsequent clips on the same track earlier by the deleted clip's duration.
+    pub fn ripple_delete_clip(&mut self, clip_id: ClipId) -> bool {
+        for track in &mut self.tracks {
+            if let Some(idx) = track.clips.iter().position(|c| c.id == clip_id) {
+                let removed = track.clips.remove(idx);
+                let shift = removed.duration;
+                let cut_after = removed.start_time;
+                for c in &mut track.clips {
+                    if c.start_time >= cut_after - 1e-4 {
+                        c.start_time = (c.start_time - shift).max(0.0);
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Shifts clips starting after `after_time` on `track_id` by `delta` (for ripple trimming).
+    pub fn ripple_shift_after(
+        &mut self,
+        track_id: TrackId,
+        after_time: f64,
+        delta: f64,
+        exclude_clip: ClipId,
+    ) {
+        if delta.abs() < 1e-9 {
+            return;
+        }
+        if let Some(track) = self.tracks.iter_mut().find(|t| t.id == track_id) {
+            for c in &mut track.clips {
+                if c.id != exclude_clip && c.start_time >= after_time - 1e-4 {
+                    c.start_time = (c.start_time + delta).max(0.0);
+                }
+            }
+        }
+    }
+
+    /// Duplicates the specified clips onto their current tracks shifted by `time_offset` seconds.
+    pub fn duplicate_clips(&mut self, clip_ids: &[ClipId], time_offset: f64) -> Vec<ClipId> {
+        let mut to_insert: Vec<(TrackId, Clip)> = Vec::new();
+        for &cid in clip_ids {
+            if let Some((tid, clip)) = self.find_clip(cid) {
+                to_insert.push((tid, clip.clone()));
+            }
+        }
+        let mut created = Vec::with_capacity(to_insert.len());
+        for (tid, mut clip) in to_insert {
+            let new_id = self.alloc_id();
+            clip.id = new_id;
+            clip.name = format!("{} (Copy)", clip.name);
+            clip.start_time = (clip.start_time + time_offset).max(0.0);
+            for eff in &mut clip.effects {
+                eff.id = self.alloc_id();
+            }
+            if self.add_clip_to_track(tid, clip).is_some() {
+                created.push(new_id);
+            }
+        }
+        created
+    }
+
+    /// Pastes a snapshot of `(TrackId, Clip)` items so the earliest pasted clip starts at `target_time`.
+    pub fn paste_clips(&mut self, clipboard: &[(TrackId, Clip)], target_time: f64) -> Vec<ClipId> {
+        if clipboard.is_empty() {
+            return Vec::new();
+        }
+        let min_start = clipboard
+            .iter()
+            .map(|(_, c)| c.start_time)
+            .fold(f64::INFINITY, f64::min);
+        let shift = target_time.max(0.0) - min_start;
+        let mut created = Vec::with_capacity(clipboard.len());
+        for (orig_tid, orig_clip) in clipboard {
+            let mut clip = orig_clip.clone();
+            let new_id = self.alloc_id();
+            clip.id = new_id;
+            clip.start_time = (clip.start_time + shift).max(0.0);
+            for eff in &mut clip.effects {
+                eff.id = self.alloc_id();
+            }
+            let target_tid = if self.tracks.iter().any(|t| t.id == *orig_tid) {
+                *orig_tid
+            } else {
+                self.preferred_video_track_for(&clip.content)
+                    .unwrap_or_else(|| {
+                        let kind = if matches!(clip.content, ClipContent::Audio { .. }) {
+                            TrackKind::Audio
+                        } else {
+                            TrackKind::Video
+                        };
+                        self.add_track("Pasted Track", kind)
+                    })
+            };
+            if self.add_clip_to_track(target_tid, clip).is_some() {
+                created.push(new_id);
+            }
+        }
+        created
+    }
+
+    /// Inserts a freeze-frame clip at `at_time` for `freeze_duration` seconds on a Video clip,
+    /// splitting the clip if `at_time` is inside it and shifting the trailing half forward.
+    pub fn insert_freeze_frame(
+        &mut self,
+        clip_id: ClipId,
+        at_time: f64,
+        freeze_duration: f64,
+    ) -> Option<ClipId> {
+        let freeze_duration = freeze_duration.clamp(0.1, 60.0);
+        let (track_id, orig) = {
+            let (tid, c) = self.find_clip(clip_id)?;
+            if !matches!(c.content, ClipContent::Video { .. }) {
+                return None;
+            }
+            (tid, c.clone())
+        };
+        let asset_dur = match &orig.content {
+            ClipContent::Video { asset_id, .. } => self
+                .get_asset(*asset_id)
+                .map(|a| a.duration)
+                .unwrap_or(0.0),
+            _ => 0.0,
+        };
+        let clamped_t = at_time.clamp(orig.start_time, orig.end_time());
+        let frozen_src_t = orig.source_time_at(clamped_t, asset_dur);
+
+        // If strictly inside the clip, split it first and push the right segment forward
+        if clamped_t > orig.start_time + 0.05 && clamped_t < orig.end_time() - 0.05 {
+            if let Some(right_id) = self.split_clip(clip_id, clamped_t) {
+                if let Some((_, right_clip)) = self.find_clip_mut(right_id) {
+                    right_clip.start_time += freeze_duration;
+                }
+            }
+        } else if (clamped_t - orig.start_time).abs() <= 0.05 {
+            if let Some((_, c)) = self.find_clip_mut(clip_id) {
+                c.start_time += freeze_duration;
+            }
+        }
+
+        let freeze_id = self.alloc_id();
+        let mut freeze_clip = orig.clone();
+        freeze_clip.id = freeze_id;
+        freeze_clip.name = format!("{} (Freeze)", orig.name);
+        freeze_clip.start_time = clamped_t;
+        freeze_clip.duration = freeze_duration;
+        freeze_clip.freeze_frame = Some(frozen_src_t);
+        freeze_clip.keyframes.clear();
+        freeze_clip.transform = orig.evaluate_transform(clamped_t);
+        freeze_clip.transition_in = ClipTransition::default();
+        freeze_clip.transition_out = ClipTransition::default();
+        for eff in &mut freeze_clip.effects {
+            eff.id = self.alloc_id();
+        }
+        self.add_clip_to_track(track_id, freeze_clip);
+        Some(freeze_id)
+    }
+
+    pub fn add_marker(
+        &mut self,
+        time: f64,
+        label: impl Into<String>,
+        color: Option<[u8; 3]>,
+    ) -> MarkerId {
+        let id = self.alloc_id();
+        let col = color.unwrap_or_else(|| MARKER_PALETTE[self.markers.len() % MARKER_PALETTE.len()]);
+        self.markers
+            .push(TimelineMarker::new(id, time.max(0.0), label, col));
+        self.markers.sort_by(|a, b| {
+            a.time
+                .partial_cmp(&b.time)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        id
+    }
+
+    pub fn remove_marker(&mut self, marker_id: MarkerId) -> bool {
+        let before = self.markers.len();
+        self.markers.retain(|m| m.id != marker_id);
+        self.markers.len() != before
+    }
+
+    pub fn set_work_area_in(&mut self, time: f64) {
+        let t = time.max(0.0);
+        self.work_area_in = Some(t);
+        if let Some(out) = self.work_area_out {
+            if out <= t + 0.05 {
+                self.work_area_out = Some((t + 0.5).max(self.total_duration()));
+            }
+        }
+    }
+
+    pub fn set_work_area_out(&mut self, time: f64) {
+        let t = time.max(0.1);
+        self.work_area_out = Some(t);
+        if let Some(in_t) = self.work_area_in {
+            if in_t >= t - 0.05 {
+                self.work_area_in = Some((t - 0.5).max(0.0));
+            }
+        }
+    }
+
+    pub fn clear_work_area(&mut self) {
+        self.work_area_in = None;
+        self.work_area_out = None;
+    }
+
+    pub fn has_work_area(&self) -> bool {
+        self.work_area_in.is_some() || self.work_area_out.is_some()
+    }
+
+    /// Returns `(start, end)` for the active work area (or `(0.0, total_duration)` if unset).
+    pub fn effective_work_area(&self) -> (f64, f64) {
+        let total = self.total_duration().max(0.5);
+        let start = self.work_area_in.unwrap_or(0.0).clamp(0.0, total);
+        let end = self.work_area_out.unwrap_or(total).max(start + 0.05);
+        (start, end)
+    }
+
+    /// Splits a clip at `split_time` into two clips, preserving keyframes, effect mix keyframes, audio keyframes, and source trim.
     pub fn split_clip(&mut self, clip_id: ClipId, split_time: f64) -> Option<ClipId> {
         let mut found = None;
         for (ti, track) in self.tracks.iter().enumerate() {
@@ -2356,19 +3047,41 @@ impl Project {
         let left_dur = split_time - orig.start_time;
         let right_dur = orig.duration - left_dur;
         let mid_transform = orig.evaluate_transform(split_time);
+        let rate = orig.playback_rate.clamp(0.1, 8.0);
 
         let mut left = orig.clone();
         left.duration = left_dur;
         left.transition_out = ClipTransition::default();
+        if orig.reverse && orig.freeze_frame.is_none() {
+            // In reverse, the left segment covers the later source range
+            left.source_in += right_dur * rate;
+        }
         left.keyframes.retain(|kf| kf.time_offset <= left_dur + 1e-4);
         if !orig.keyframes.is_empty() {
             left.upsert_keyframe(left_dur, mid_transform, Easing::Linear);
         }
-        if let ClipContent::Drawing(props) = &mut left.content {
-            if props.animate_reveal && props.has_recorded_timing() {
-                let cut_rec_t = left_dur * props.playback_speed.clamp(0.05, 50.0);
-                props.strokes.retain(|s| s.appear_at <= cut_rec_t + 1e-4);
+        for eff in &mut left.effects {
+            if !eff.mix_keyframes.is_empty() {
+                let mid_mix = eff.evaluate_mix(left_dur);
+                eff.mix_keyframes.retain(|kf| kf.time_offset <= left_dur + 1e-4);
+                eff.upsert_mix_keyframe(left_dur, mid_mix, Easing::Linear);
             }
+        }
+        match &mut left.content {
+            ClipContent::Audio { audio, .. } | ClipContent::Video { audio, .. } => {
+                if !audio.keyframes.is_empty() {
+                    let (mv, mp) = audio.evaluate_volume_pan(left_dur);
+                    audio.keyframes.retain(|kf| kf.time_offset <= left_dur + 1e-4);
+                    audio.upsert_keyframe(left_dur, mv, mp, Easing::Linear);
+                }
+            }
+            ClipContent::Drawing(props) => {
+                if props.animate_reveal && props.has_recorded_timing() {
+                    let cut_rec_t = left_dur * props.playback_speed.clamp(0.05, 50.0);
+                    props.strokes.retain(|s| s.appear_at <= cut_rec_t + 1e-4);
+                }
+            }
+            _ => {}
         }
 
         let mut right = orig;
@@ -2376,7 +3089,9 @@ impl Project {
         right.name = format!("{} (2)", right.name);
         right.start_time = split_time;
         right.duration = right_dur;
-        right.source_in += left_dur;
+        if !right.reverse && right.freeze_frame.is_none() {
+            right.source_in += left_dur * rate;
+        }
         right.transition_in = ClipTransition::default();
         let mut right_kfs: Vec<MotionKeyframe> = right
             .keyframes
@@ -2398,17 +3113,73 @@ impl Project {
             );
         }
         right.keyframes = right_kfs;
-        if let ClipContent::Drawing(props) = &mut right.content {
-            if props.animate_reveal && props.has_recorded_timing() {
-                let cut_rec_t = left_dur * props.playback_speed.clamp(0.05, 50.0);
-                props
-                    .strokes
-                    .retain(|s| !s.disappear_at.is_some_and(|d| d <= cut_rec_t + 1e-4));
-                for s in &mut props.strokes {
-                    s.insert_interpolated_point_at(cut_rec_t);
-                    s.shift_timing(-cut_rec_t);
+        for eff in &mut right.effects {
+            if !eff.mix_keyframes.is_empty() {
+                let mid_mix = eff.evaluate_mix(left_dur);
+                let mut r_kfs: Vec<EffectMixKeyframe> = eff
+                    .mix_keyframes
+                    .iter()
+                    .filter(|kf| kf.time_offset >= left_dur - 1e-4)
+                    .copied()
+                    .map(|mut kf| {
+                        kf.time_offset = (kf.time_offset - left_dur).max(0.0);
+                        kf
+                    })
+                    .collect();
+                if !r_kfs.is_empty() && r_kfs[0].time_offset > 0.01 {
+                    r_kfs.insert(
+                        0,
+                        EffectMixKeyframe {
+                            time_offset: 0.0,
+                            mix: mid_mix,
+                            easing: Easing::Linear,
+                        },
+                    );
+                }
+                eff.mix_keyframes = r_kfs;
+            }
+        }
+        match &mut right.content {
+            ClipContent::Audio { audio, .. } | ClipContent::Video { audio, .. } => {
+                if !audio.keyframes.is_empty() {
+                    let (mv, mp) = audio.evaluate_volume_pan(left_dur);
+                    let mut r_kfs: Vec<AudioKeyframe> = audio
+                        .keyframes
+                        .iter()
+                        .filter(|kf| kf.time_offset >= left_dur - 1e-4)
+                        .copied()
+                        .map(|mut kf| {
+                            kf.time_offset = (kf.time_offset - left_dur).max(0.0);
+                            kf
+                        })
+                        .collect();
+                    if !r_kfs.is_empty() && r_kfs[0].time_offset > 0.01 {
+                        r_kfs.insert(
+                            0,
+                            AudioKeyframe {
+                                time_offset: 0.0,
+                                volume: mv,
+                                pan: mp,
+                                easing: Easing::Linear,
+                            },
+                        );
+                    }
+                    audio.keyframes = r_kfs;
                 }
             }
+            ClipContent::Drawing(props) => {
+                if props.animate_reveal && props.has_recorded_timing() {
+                    let cut_rec_t = left_dur * props.playback_speed.clamp(0.05, 50.0);
+                    props
+                        .strokes
+                        .retain(|s| !s.disappear_at.is_some_and(|d| d <= cut_rec_t + 1e-4));
+                    for s in &mut props.strokes {
+                        s.insert_interpolated_point_at(cut_rec_t);
+                        s.shift_timing(-cut_rec_t);
+                    }
+                }
+            }
+            _ => {}
         }
 
         self.tracks[ti].clips[ci] = left;

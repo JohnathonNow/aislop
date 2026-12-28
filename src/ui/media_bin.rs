@@ -5,6 +5,9 @@ use crate::media::{
 use crate::model::{
     ClipTransition, DrawingTool, EffectPreset, MediaKind, TransitionKind, VideoEffectKind,
 };
+use crate::subtitles::{
+    apply_text_style_to_track, shift_track_clips, SubtitleStylePreset,
+};
 use crate::ui::{CanvasMode, EditorApp};
 use eframe::egui;
 #[cfg(not(target_arch = "wasm32"))]
@@ -318,6 +321,142 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
         }
         if let (Some(cid), Some(kind)) = (selected_visual, add_fx_req) {
             app.add_effect_to_clip(cid, kind);
+        }
+    });
+
+    ui.separator();
+
+    // Subtitles & Captions (SRT / WebVTT)
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Subtitles & Captions (SRT/VTT)")
+            .strong()
+            .color(egui::Color32::from_rgb(165, 235, 175)),
+    )
+    .default_open(false)
+    .show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if ui.small_button("Import SRT/VTT...").clicked() {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Subtitles (SRT, WebVTT)", &["srt", "vtt"])
+                    .pick_file()
+                {
+                    match std::fs::read_to_string(&path) {
+                        Ok(txt) => {
+                            let label = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("subtitles");
+                            app.import_subtitles_text(label, &txt);
+                        }
+                        Err(e) => app.status_toast = format!("Subtitle read failed: {e}"),
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let tx = app.web_tx.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if let Some(file) = rfd::AsyncFileDialog::new()
+                            .add_filter("Subtitles (SRT, WebVTT)", &["srt", "vtt"])
+                            .pick_file()
+                            .await
+                        {
+                            let name = file.file_name();
+                            let bytes = file.read().await;
+                            let _ = tx.send(crate::ui::WebMessage::ImportSubtitles { name, bytes });
+                        }
+                    });
+                }
+            }
+            if ui.small_button("Export SRT").clicked() {
+                let content = app.export_subtitles_string(false);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name("subtitles.srt")
+                    .add_filter("SubRip Subtitle", &["srt"])
+                    .save_file()
+                {
+                    match std::fs::write(&p, content) {
+                        Ok(()) => app.status_toast = format!("Exported {}", p.display()),
+                        Err(e) => app.status_toast = format!("Export SRT failed: {e}"),
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = crate::web::trigger_browser_download(
+                        "subtitles.srt",
+                        "text/plain",
+                        content.as_bytes(),
+                    );
+                    app.status_toast = "Downloaded subtitles.srt".into();
+                }
+            }
+            if ui.small_button("VTT").clicked() {
+                let content = app.export_subtitles_string(true);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name("subtitles.vtt")
+                    .add_filter("WebVTT Subtitle", &["vtt"])
+                    .save_file()
+                {
+                    match std::fs::write(&p, content) {
+                        Ok(()) => app.status_toast = format!("Exported {}", p.display()),
+                        Err(e) => app.status_toast = format!("Export VTT failed: {e}"),
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = crate::web::trigger_browser_download(
+                        "subtitles.vtt",
+                        "text/vtt",
+                        content.as_bytes(),
+                    );
+                    app.status_toast = "Downloaded subtitles.vtt".into();
+                }
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Style:").small());
+            egui::ComboBox::from_id_salt("sub_style_preset")
+                .selected_text(app.subtitle_style_preset.label())
+                .width(135.0)
+                .show_ui(ui, |ui| {
+                    for &preset in SubtitleStylePreset::ALL {
+                        ui.selectable_value(&mut app.subtitle_style_preset, preset, preset.label());
+                    }
+                });
+        });
+
+        let sub_track_id = app
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case("Subtitles"))
+            .map(|t| t.id);
+
+        if let Some(tid) = sub_track_id {
+            ui.horizontal(|ui| {
+                if ui.small_button("Apply Style to Track").clicked() {
+                    app.push_undo();
+                    let style = app.subtitle_style_preset.text_properties();
+                    let n = apply_text_style_to_track(&mut app.project, tid, &style);
+                    app.mark_dirty();
+                    app.status_toast = format!("Updated style on {n} subtitle clip(s).");
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Shift:").small());
+                for (lbl, dt) in [("-0.5s", -0.5), ("-0.1s", -0.1), ("+0.1s", 0.1), ("+0.5s", 0.5)]
+                {
+                    if ui.small_button(lbl).clicked() {
+                        app.push_undo();
+                        let n = shift_track_clips(&mut app.project, tid, dt);
+                        app.mark_dirty();
+                        app.status_toast = format!("Shifted {n} subtitle(s) by {dt:+.1}s.");
+                    }
+                }
+            });
         }
     });
 

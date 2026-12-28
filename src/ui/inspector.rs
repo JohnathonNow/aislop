@@ -1,7 +1,7 @@
 use crate::model::{
-    ChromaKeyFilter, ClipContent, ClipTransition, DrawingTool, Easing, EffectPreset, MirrorMode,
-    SceneGroupId, TextAlign, TrackKind, TransitionKind, VideoEffect, VideoEffectKind,
-    VideoEffectParams, SCENE_GROUP_PALETTE,
+    BlendMode, ChromaKeyFilter, ClipContent, ClipTransition, DrawingTool, Easing, EffectPreset,
+    MaskShape, MirrorMode, SceneGroupId, TextAlign, TrackKind, TransitionKind, VideoEffect,
+    VideoEffectKind, VideoEffectParams, SCENE_GROUP_PALETTE,
 };
 use crate::ui::{CanvasMode, EditorApp};
 use eframe::egui;
@@ -60,6 +60,7 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut changed = false;
     let mut delete_requested = false;
     let mut split_requested = false;
+    let mut freeze_frame_requested = false;
     let mut start_mouse_track_requested = false;
     let mut stop_mouse_track_requested = false;
     let mut start_draw_record_requested = false;
@@ -133,9 +134,17 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                     ui.end_row();
                 });
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Split at Playhead (S)").clicked() {
                     split_requested = true;
+                }
+                if matches!(clip.content, ClipContent::Video { .. })
+                    && ui
+                        .button("Freeze Frame (2s)")
+                        .on_hover_text("Insert a 2-second frozen frame at the current playhead")
+                        .clicked()
+                {
+                    freeze_frame_requested = true;
                 }
                 if ui
                     .button(egui::RichText::new("Delete").color(egui::Color32::from_rgb(255, 110, 110)))
@@ -144,6 +153,182 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                     delete_requested = true;
                 }
             });
+
+            // Speed, Reverse & Freeze Frame controls (Video & Audio clips)
+            if clip.supports_speed_control() {
+                ui.separator();
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("Speed, Reverse & Freeze")
+                        .strong()
+                        .color(egui::Color32::from_rgb(135, 225, 255)),
+                )
+                .default_open(
+                    (clip.playback_rate - 1.0).abs() > 0.01
+                        || clip.reverse
+                        || clip.freeze_frame.is_some(),
+                )
+                .show(ui, |ui| {
+                    if let Some(frozen_t) = clip.freeze_frame {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(125, 225, 255),
+                                format!("Frozen at source {:.2}s", frozen_t),
+                            );
+                            if ui.small_button("Unfreeze").clicked() {
+                                clip.freeze_frame = None;
+                                changed = true;
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label("Speed:");
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut clip.playback_rate, 0.1..=8.0)
+                                        .logarithmic(true)
+                                        .suffix("x")
+                                        .fixed_decimals(2),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            for (lbl, spd) in [
+                                ("0.25x", 0.25),
+                                ("0.5x", 0.5),
+                                ("1x", 1.0),
+                                ("2x", 2.0),
+                                ("4x", 4.0),
+                            ] {
+                                if ui.small_button(lbl).clicked() {
+                                    clip.playback_rate = spd;
+                                    changed = true;
+                                }
+                            }
+                        });
+                        if ui.checkbox(&mut clip.reverse, "Reverse Playback").changed() {
+                            changed = true;
+                        }
+                    }
+                });
+            }
+
+            // Blend Mode, Crop & Feathered Shape Mask (Visual clips)
+            if clip.is_visual() {
+                ui.separator();
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("Blend Mode, Crop & Mask")
+                        .strong()
+                        .color(egui::Color32::from_rgb(190, 175, 255)),
+                )
+                .default_open(
+                    clip.blend_mode != BlendMode::Normal
+                        || clip.crop.is_active()
+                        || clip.mask.is_active(),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Blend Mode:");
+                        egui::ComboBox::from_id_salt("clip_blend_mode")
+                            .selected_text(clip.blend_mode.label())
+                            .width(155.0)
+                            .show_ui(ui, |ui| {
+                                for &m in BlendMode::ALL {
+                                    if ui
+                                        .selectable_value(&mut clip.blend_mode, m, m.label())
+                                        .clicked()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Edge Crop").small().strong());
+                        if clip.crop.is_active() && ui.small_button("Reset").clicked() {
+                            clip.crop.reset();
+                            changed = true;
+                        }
+                    });
+                    for (lbl, val) in [
+                        ("Left", &mut clip.crop.left),
+                        ("Right", &mut clip.crop.right),
+                        ("Top", &mut clip.crop.top),
+                        ("Bottom", &mut clip.crop.bottom),
+                    ] {
+                        let mut pct = *val * 100.0;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut pct, 0.0..=49.0)
+                                    .text(lbl)
+                                    .suffix("%")
+                                    .fixed_decimals(0),
+                            )
+                            .changed()
+                        {
+                            *val = pct / 100.0;
+                            changed = true;
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Shape Mask:").small().strong());
+                        egui::ComboBox::from_id_salt("clip_mask_shape")
+                            .selected_text(clip.mask.shape.label())
+                            .width(135.0)
+                            .show_ui(ui, |ui| {
+                                for &sh in MaskShape::ALL {
+                                    if ui
+                                        .selectable_value(&mut clip.mask.shape, sh, sh.label())
+                                        .clicked()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    if clip.mask.is_active() {
+                        if ui
+                            .add(egui::Slider::new(&mut clip.mask.center_x, 0.0..=1.0).text("Center X"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::Slider::new(&mut clip.mask.center_y, 0.0..=1.0).text("Center Y"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::Slider::new(&mut clip.mask.width, 0.05..=1.5).text("Width"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::Slider::new(&mut clip.mask.height, 0.05..=1.5).text("Height"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::Slider::new(&mut clip.mask.feather, 0.0..=0.4).text("Feather"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui.checkbox(&mut clip.mask.invert, "Invert Mask").changed() {
+                            changed = true;
+                        }
+                    }
+                });
+            }
 
             ui.separator();
 
@@ -310,7 +495,13 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                                                 _ => "Mix:",
                                             };
                                             ui.label(egui::RichText::new(mix_label).small().weak());
-                                            let mut mix_pct = effect.mix * 100.0;
+                                            let local_t =
+                                                (playhead - clip.start_time).clamp(0.0, clip.duration);
+                                            let mut mix_pct = if effect.mix_keyframes.is_empty() {
+                                                effect.mix * 100.0
+                                            } else {
+                                                effect.evaluate_mix(local_t) * 100.0
+                                            };
                                             if ui
                                                 .add(
                                                     egui::Slider::new(&mut mix_pct, 0.0..=100.0)
@@ -319,8 +510,50 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                                                 )
                                                 .changed()
                                             {
-                                                effect.mix = (mix_pct / 100.0).clamp(0.0, 1.0);
+                                                let new_mix = (mix_pct / 100.0).clamp(0.0, 1.0);
+                                                effect.mix = new_mix;
+                                                if !effect.mix_keyframes.is_empty() {
+                                                    effect.upsert_mix_keyframe(
+                                                        local_t,
+                                                        new_mix,
+                                                        app.default_easing,
+                                                    );
+                                                }
                                                 changed = true;
+                                            }
+                                        });
+                                        // Animated Effect Mix Keyframes
+                                        ui.horizontal(|ui| {
+                                            let local_t =
+                                                (playhead - clip.start_time).clamp(0.0, clip.duration);
+                                            if ui
+                                                .small_button("+ Mix KF")
+                                                .on_hover_text(
+                                                    "Keyframe this effect's Mix/Intensity at the playhead",
+                                                )
+                                                .clicked()
+                                            {
+                                                let cur = effect.evaluate_mix(local_t);
+                                                effect.upsert_mix_keyframe(
+                                                    local_t,
+                                                    cur,
+                                                    app.default_easing,
+                                                );
+                                                changed = true;
+                                            }
+                                            if !effect.mix_keyframes.is_empty() {
+                                                if ui.small_button("Del KF").clicked() {
+                                                    effect.remove_mix_keyframe_near(local_t, 0.15);
+                                                    changed = true;
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} KF",
+                                                        effect.mix_keyframes.len()
+                                                    ))
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(120, 225, 255)),
+                                                );
                                             }
                                         });
                                     }
@@ -1281,21 +1514,49 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                 ClipContent::Audio { audio, .. } | ClipContent::Video { audio, .. } => {
                     ui.separator();
                     ui.label(egui::RichText::new("Audio Mix Properties").strong());
+                    let local_t = (playhead - clip.start_time).clamp(0.0, clip.duration);
                     if ui.checkbox(&mut audio.muted, "Mute Clip Audio").changed() {
                         changed = true;
                     }
-                    let mut vol_pct = audio.volume * 100.0;
+                    let (eval_vol, eval_pan) = audio.evaluate_volume_pan(local_t);
+                    let mut vol_pct = if audio.keyframes.is_empty() {
+                        audio.volume * 100.0
+                    } else {
+                        eval_vol * 100.0
+                    };
                     if ui
                         .add(egui::Slider::new(&mut vol_pct, 0.0..=200.0).text("Volume").suffix("%"))
                         .changed()
                     {
                         audio.volume = vol_pct / 100.0;
+                        if !audio.keyframes.is_empty() {
+                            audio.upsert_keyframe(
+                                local_t,
+                                audio.volume,
+                                eval_pan,
+                                app.default_easing,
+                            );
+                        }
                         changed = true;
                     }
+                    let mut pan_val = if audio.keyframes.is_empty() {
+                        audio.pan
+                    } else {
+                        eval_pan
+                    };
                     if ui
-                        .add(egui::Slider::new(&mut audio.pan, -1.0..=1.0).text("Stereo Pan"))
+                        .add(egui::Slider::new(&mut pan_val, -1.0..=1.0).text("Stereo Pan"))
                         .changed()
                     {
+                        audio.pan = pan_val;
+                        if !audio.keyframes.is_empty() {
+                            audio.upsert_keyframe(
+                                local_t,
+                                eval_vol,
+                                audio.pan,
+                                app.default_easing,
+                            );
+                        }
                         changed = true;
                     }
                     if ui
@@ -1310,6 +1571,107 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                     {
                         changed = true;
                     }
+
+                    // Audio Volume / Pan Envelope Keyframes (Ducking)
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("+ Vol/Pan KF")
+                            .on_hover_text("Add volume/pan envelope keyframe at playhead (great for music ducking)")
+                            .clicked()
+                        {
+                            audio.upsert_keyframe(local_t, eval_vol, eval_pan, app.default_easing);
+                            changed = true;
+                        }
+                        if !audio.keyframes.is_empty() {
+                            if ui.small_button("Del KF").clicked() {
+                                audio.remove_keyframe_near(local_t, 0.15);
+                                changed = true;
+                            }
+                            if ui.small_button("Clear").clicked() {
+                                audio.keyframes.clear();
+                                changed = true;
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{} KF", audio.keyframes.len()))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(120, 235, 165)),
+                            );
+                        }
+                    });
+
+                    // Per-Clip Audio Effects (3-Band EQ, Noise Gate, Compressor)
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new("Audio Effects (EQ / Gate / Comp)")
+                            .small()
+                            .strong(),
+                    )
+                    .default_open(audio.effects.is_active())
+                    .show(ui, |ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut audio.effects.eq_low_db, -12.0..=12.0)
+                                    .text("Low EQ")
+                                    .suffix(" dB"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut audio.effects.eq_mid_db, -12.0..=12.0)
+                                    .text("Mid EQ")
+                                    .suffix(" dB"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut audio.effects.eq_high_db, -12.0..=12.0)
+                                    .text("High EQ")
+                                    .suffix(" dB"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut audio.effects.noise_gate_db, -90.0..=-10.0)
+                                    .text("Noise Gate")
+                                    .suffix(" dB"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut audio.effects.comp_threshold_db, -40.0..=0.0)
+                                    .text("Comp Thresh")
+                                    .suffix(" dB"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut audio.effects.comp_ratio, 1.0..=12.0)
+                                    .text("Comp Ratio")
+                                    .suffix(":1"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if audio.effects.is_active() && ui.small_button("Reset Audio FX").clicked() {
+                            audio.effects.reset();
+                            changed = true;
+                        }
+                    });
                 }
                 ClipContent::Image { .. } => {}
             }
@@ -1327,15 +1689,18 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     if split_requested {
         app.push_undo();
         if let Some(new_id) = app.project.split_clip(clip_id, app.playhead) {
-            app.selected_clip = Some(new_id);
-            app.dirty_preview = true;
+            app.select_single_clip(new_id);
+            app.mark_dirty();
         }
+    }
+    if freeze_frame_requested {
+        app.insert_freeze_frame_for_clip(clip_id, 2.0);
     }
     if delete_requested {
         app.push_undo();
         app.project.delete_clip(clip_id);
-        app.selected_clip = None;
-        app.dirty_preview = true;
+        app.clear_selection();
+        app.mark_dirty();
     }
     if start_mouse_track_requested {
         app.start_mouse_tracking(clip_id);

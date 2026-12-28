@@ -17,21 +17,14 @@ use std::path::PathBuf;
 
 #[test]
 fn test_keyframe_motion_and_mouse_path_processing() {
-    let mut clip = Clip {
-        id: 1,
-        name: "Tracked Image".into(),
-        start_time: 1.0,
-        duration: 4.0,
-        source_in: 0.0,
-        transform: Transform::default(),
-        keyframes: Vec::new(),
-        mouse_track_armed: true,
-        transition_in: ClipTransition::default(),
-        transition_out: ClipTransition::default(),
-        chroma_key: ChromaKeyFilter::default(),
-        effects: Vec::new(),
-        content: ClipContent::Image { asset_id: 10 },
-    };
+    let mut clip = Clip::new(
+        1,
+        "Tracked Image",
+        1.0,
+        4.0,
+        ClipContent::Image { asset_id: 10 },
+    );
+    clip.mouse_track_armed = true;
 
     // Simulate 40 recorded mouse-tracking samples moving diagonally with tiny jitter
     for i in 0..=40 {
@@ -76,43 +69,36 @@ fn test_clip_split_preserves_keyframes_and_timing() {
     let mut project = Project::default();
     let v1 = project.tracks[0].id;
     let cid = project.alloc_id();
-    project.add_clip_to_track(
-        v1,
-        Clip {
-            id: cid,
-            name: "Moving Sticker".into(),
-            start_time: 0.0,
-            duration: 6.0,
-            source_in: 0.0,
-            transform: Transform::default(),
-            keyframes: vec![
-                MotionKeyframe {
-                    time_offset: 0.0,
-                    transform: Transform {
-                        x: 0.0,
-                        y: 0.0,
-                        ..Transform::default()
-                    },
-                    easing: Easing::Linear,
-                },
-                MotionKeyframe {
-                    time_offset: 6.0,
-                    transform: Transform {
-                        x: 1.0,
-                        y: 1.0,
-                        ..Transform::default()
-                    },
-                    easing: Easing::Linear,
-                },
-            ],
-            mouse_track_armed: false,
-            transition_in: ClipTransition::new(TransitionKind::CrossDissolve, 0.5),
-            transition_out: ClipTransition::new(TransitionKind::DipToBlack, 0.5),
-            chroma_key: ChromaKeyFilter::default(),
-        effects: Vec::new(),
-            content: ClipContent::Text(TextProperties::default()),
-        },
+    let mut moving_clip = Clip::new(
+        cid,
+        "Moving Sticker",
+        0.0,
+        6.0,
+        ClipContent::Text(TextProperties::default()),
     );
+    moving_clip.keyframes = vec![
+        MotionKeyframe {
+            time_offset: 0.0,
+            transform: Transform {
+                x: 0.0,
+                y: 0.0,
+                ..Transform::default()
+            },
+            easing: Easing::Linear,
+        },
+        MotionKeyframe {
+            time_offset: 6.0,
+            transform: Transform {
+                x: 1.0,
+                y: 1.0,
+                ..Transform::default()
+            },
+            easing: Easing::Linear,
+        },
+    ];
+    moving_clip.transition_in = ClipTransition::new(TransitionKind::CrossDissolve, 0.5);
+    moving_clip.transition_out = ClipTransition::new(TransitionKind::DipToBlack, 0.5);
+    project.add_clip_to_track(v1, moving_clip);
 
     let right_id = project.split_clip(cid, 3.0).expect("split should succeed");
     let (_, left) = project.find_clip(cid).unwrap();
@@ -139,20 +125,12 @@ fn test_compositor_renders_video_moving_image_text_and_drawings_at_multiple_reso
     let draw_id = project.alloc_id();
     project.add_clip_to_track(
         v3,
-        Clip {
-            id: draw_id,
-            name: "All Tools Test".into(),
-            start_time: 0.0,
-            duration: 5.0,
-            source_in: 0.0,
-            transform: Transform::default(),
-            keyframes: Vec::new(),
-            mouse_track_armed: false,
-            transition_in: ClipTransition::default(),
-            transition_out: ClipTransition::default(),
-            chroma_key: ChromaKeyFilter::default(),
-        effects: Vec::new(),
-            content: ClipContent::Drawing(DrawingProperties {
+        Clip::new(
+            draw_id,
+            "All Tools Test",
+            0.0,
+            5.0,
+            ClipContent::Drawing(DrawingProperties {
                 strokes: vec![
                     DrawingStroke {
                         tool: DrawingTool::Freehand,
@@ -212,7 +190,7 @@ fn test_compositor_renders_video_moving_image_text_and_drawings_at_multiple_reso
                 animate_reveal: false,
                 playback_speed: 1.0,
             }),
-        },
+        ),
     );
 
     // Render at landscape 16:9, portrait 9:16, and square 1:1
@@ -260,6 +238,7 @@ fn test_audio_mixer_and_export_avi_roundtrip_and_png_sequence() {
         quality: 80,
         include_audio: true,
         output_path: avi_path.clone(),
+        ..ExportSettings::default()
     };
     let prog = ExportProgress::new(10, avi_path.clone());
     export_project_sync(&project, &cache, &fonts, &settings, &prog).expect("AVI export failed");
@@ -286,6 +265,7 @@ fn test_audio_mixer_and_export_avi_roundtrip_and_png_sequence() {
         quality: 80,
         include_audio: false,
         output_path: gif_path.clone(),
+        ..ExportSettings::default()
     };
     let gif_prog = ExportProgress::new(6, gif_path.clone());
     export_project_sync(&project, &cache, &fonts, &gif_settings, &gif_prog)
@@ -303,6 +283,7 @@ fn test_audio_mixer_and_export_avi_roundtrip_and_png_sequence() {
         quality: 90,
         include_audio: true,
         output_path: seq_path.clone(),
+        ..ExportSettings::default()
     };
     let png_prog = ExportProgress::new(4, seq_path.clone());
     export_project_sync(&project, &cache, &fonts, &png_settings, &png_prog)
@@ -345,6 +326,7 @@ fn test_incremental_in_memory_export_and_bytes_import() {
         quality: 80,
         include_audio: true,
         output_path: PathBuf::from("web_demo.avi"),
+        ..ExportSettings::default()
     };
     let avi_prog = ExportProgress::new(4, avi_settings.output_path.clone());
     let mut avi_exp = IncrementalExporter::start(
@@ -388,6 +370,7 @@ fn test_incremental_in_memory_export_and_bytes_import() {
         quality: 80,
         include_audio: false,
         output_path: PathBuf::from("clip.gif"),
+        ..ExportSettings::default()
     };
     let gif_prog = ExportProgress::new(3, gif_settings.output_path.clone());
     let mut gif_exp = IncrementalExporter::start(
@@ -416,6 +399,7 @@ fn test_incremental_in_memory_export_and_bytes_import() {
         quality: 90,
         include_audio: true,
         output_path: PathBuf::from("frames.png"),
+        ..ExportSettings::default()
     };
     let zip_prog = ExportProgress::new(2, zip_settings.output_path.clone());
     let mut zip_exp = IncrementalExporter::start(
@@ -678,20 +662,12 @@ fn test_timed_drawing_recording_replay_speed_undo_and_split() {
     let draw_cid = project.alloc_id();
     project.add_clip_to_track(
         v3,
-        Clip {
-            id: draw_cid,
-            name: "Timed Sketch".into(),
-            start_time: 0.0,
-            duration: 6.0,
-            source_in: 0.0,
-            transform: Transform::default(),
-            keyframes: Vec::new(),
-            mouse_track_armed: false,
-            transition_in: ClipTransition::default(),
-            transition_out: ClipTransition::default(),
-            chroma_key: ChromaKeyFilter::default(),
-        effects: Vec::new(),
-            content: ClipContent::Drawing(DrawingProperties {
+        Clip::new(
+            draw_cid,
+            "Timed Sketch",
+            0.0,
+            6.0,
+            ClipContent::Drawing(DrawingProperties {
                 strokes: vec![DrawingStroke {
                     tool: DrawingTool::Freehand,
                     color: [255, 80, 80, 255],
@@ -704,7 +680,7 @@ fn test_timed_drawing_recording_replay_speed_undo_and_split() {
                 animate_reveal: true,
                 playback_speed: 1.0,
             }),
-        },
+        ),
     );
     let right_id = project.split_clip(draw_cid, 2.0).expect("split drawing clip");
     let (_, right_clip) = project.find_clip(right_id).unwrap();
@@ -956,46 +932,29 @@ fn test_chromakey_filter_despill_feather_compositing_eyedropper_and_persistence(
     let bg_cid = project.alloc_id();
     project.add_clip_to_track(
         v1,
-        Clip {
-            id: bg_cid,
-            name: "BG".into(),
-            start_time: 0.0,
-            duration: 5.0,
-            source_in: 0.0,
-            transform: Transform::default(),
-            keyframes: Vec::new(),
-            mouse_track_armed: false,
-            transition_in: ClipTransition::default(),
-            transition_out: ClipTransition::default(),
-            chroma_key: ChromaKeyFilter::default(),
-        effects: Vec::new(),
-            content: ClipContent::Image {
+        Clip::new(
+            bg_cid,
+            "BG",
+            0.0,
+            5.0,
+            ClipContent::Image {
                 asset_id: bg_asset_id,
             },
-        },
+        ),
     );
     let gs_cid = project.alloc_id();
-    project.add_clip_to_track(
-        v2,
-        Clip {
-            id: gs_cid,
-            name: "GS Video".into(),
-            start_time: 0.0,
-            duration: 5.0,
-            source_in: 0.0,
-            transform: Transform::default(),
-            keyframes: Vec::new(),
-            mouse_track_armed: false,
-            transition_in: ClipTransition::default(),
-            transition_out: ClipTransition::default(),
-            chroma_key: ChromaKeyFilter::green_screen(),
-            effects: Vec::new(),
-            content: ClipContent::Video {
-                asset_id: gs_asset_id,
-                audio: AudioProperties::default(),
-            },
+    let mut gs_clip = Clip::new(
+        gs_cid,
+        "GS Video",
+        0.0,
+        5.0,
+        ClipContent::Video {
+            asset_id: gs_asset_id,
+            audio: AudioProperties::default(),
         },
     );
+    gs_clip.chroma_key = ChromaKeyFilter::green_screen();
+    project.add_clip_to_track(v2, gs_clip);
 
     let rendered = render_frame(&project, &cache, &fonts, 0.0, 160, 90);
     // Corner (5, 5) is green screen in the raw demo frame -> must reveal the blue background underneath!
@@ -1675,4 +1634,342 @@ fn test_video_filters_and_effects_engine_presets_compositor_and_persistence() {
 
     app.clear_clip_effects(cid);
     assert!(app.project.find_clip(cid).unwrap().1.effects.is_empty());
+}
+
+#[test]
+fn test_speed_reverse_and_freeze_frame() {
+    let mut cache = MediaCache::new();
+    let (mut project, _) = build_demo_project(&mut cache);
+    let bg_id = project.tracks[0].clips[0].id;
+
+    // 1. Speed & Reverse source timestamp calculations
+    if let Some((_, clip)) = project.find_clip_mut(bg_id) {
+        clip.playback_rate = 2.0;
+        assert!((clip.source_time_at(1.5, 8.0) - 3.0).abs() < 1e-6);
+
+        clip.reverse = true;
+        // start=0, dur=4, rate=2 => span=8, at t=1.5 => 8.0 - 3.0 = 5.0
+        assert!((clip.source_time_at(1.5, 8.0) - 5.0).abs() < 1e-6);
+
+        clip.playback_rate = 1.0;
+        clip.reverse = false;
+    }
+
+    // 2. Insert freeze frame splits clip, freezes frame, and shifts trailing half forward
+    let freeze_id = project
+        .insert_freeze_frame(bg_id, 2.0, 1.5)
+        .expect("freeze frame should succeed");
+    let (_, frozen) = project.find_clip(freeze_id).unwrap();
+    assert!((frozen.start_time - 2.0).abs() < 1e-6);
+    assert!((frozen.duration - 1.5).abs() < 1e-6);
+    assert!((frozen.freeze_frame.unwrap() - 2.0).abs() < 1e-6);
+    assert!((frozen.source_time_at(2.0, 8.0) - frozen.source_time_at(3.4, 8.0)).abs() < 1e-6);
+
+    // 3. Frozen frame produces identical pixels across its duration
+    let fonts = FontRegistry::new();
+    let f1 = render_frame(&project, &cache, &fonts, 2.1, 160, 90);
+    let f2 = render_frame(&project, &cache, &fonts, 3.3, 160, 90);
+    assert_eq!(f1.get_pixel(80, 45), f2.get_pixel(80, 45));
+}
+
+#[test]
+fn test_multi_select_copy_paste_duplicate_and_ripple_edit() {
+    use rust_video_editor::ui::EditorApp;
+
+    let mut app = EditorApp::new(false);
+    let v1 = app.project.tracks[0].id;
+    let c1 = app.project.alloc_id();
+    let c2 = app.project.alloc_id();
+    app.project.add_clip_to_track(
+        v1,
+        Clip::new(c1, "Clip A", 0.0, 2.0, ClipContent::Text(TextProperties::default())),
+    );
+    app.project.add_clip_to_track(
+        v1,
+        Clip::new(c2, "Clip B", 2.0, 3.0, ClipContent::Text(TextProperties::default())),
+    );
+
+    // Multi-select + Copy + Paste
+    app.select_single_clip(c1);
+    app.toggle_select_clip(c2);
+    assert_eq!(app.selected_clips.len(), 2);
+    app.copy_selected_clips();
+    app.playhead = 10.0;
+    app.paste_clipboard_clips();
+    assert_eq!(app.project.tracks[0].clips.len(), 4);
+    let pasted_starts: Vec<f64> = app
+        .selected_clips
+        .iter()
+        .map(|&id| app.project.find_clip(id).unwrap().1.start_time)
+        .collect();
+    assert!(pasted_starts.iter().any(|&t| (t - 10.0).abs() < 1e-6));
+    assert!(pasted_starts.iter().any(|&t| (t - 12.0).abs() < 1e-6));
+
+    // Duplicate
+    app.select_single_clip(c1);
+    app.duplicate_selected_clips();
+    assert_eq!(app.project.tracks[0].clips.len(), 5);
+
+    // Ripple delete c1 (dur 2.0s) shifts c2 from 2.0s -> 0.0s
+    assert!(app.project.ripple_delete_clip(c1));
+    let (_, c2_after) = app.project.find_clip(c2).unwrap();
+    assert!((c2_after.start_time - 0.0).abs() < 1e-6);
+}
+
+#[test]
+fn test_crop_shape_masks_and_blend_modes() {
+    use rust_video_editor::compositor::apply_crop_and_mask;
+    use rust_video_editor::model::{BlendMode, ClipMask, CropRect, MaskShape};
+
+    // 1. Edge crop zeroes alpha outside crop bounds
+    let solid = RgbaFrame::new(100, 100, [200, 100, 50, 255]);
+    let crop = CropRect {
+        left: 0.2,
+        right: 0.2,
+        top: 0.2,
+        bottom: 0.2,
+    };
+    let cropped = apply_crop_and_mask(&solid, &crop, &ClipMask::default());
+    assert_eq!(cropped.get_pixel(5, 5)[3], 0);
+    assert_eq!(cropped.get_pixel(50, 50)[3], 255);
+
+    // 2. Feathered ellipse mask + invert
+    let mut mask = ClipMask {
+        shape: MaskShape::Ellipse,
+        center_x: 0.5,
+        center_y: 0.5,
+        width: 0.5,
+        height: 0.5,
+        feather: 0.05,
+        invert: false,
+    };
+    let masked = apply_crop_and_mask(&solid, &CropRect::default(), &mask);
+    assert_eq!(masked.get_pixel(50, 50)[3], 255);
+    assert_eq!(masked.get_pixel(2, 2)[3], 0);
+
+    mask.invert = true;
+    let inv_masked = apply_crop_and_mask(&solid, &CropRect::default(), &mask);
+    assert_eq!(inv_masked.get_pixel(50, 50)[3], 0);
+    assert_eq!(inv_masked.get_pixel(2, 2)[3], 255);
+
+    // 3. Blend modes render distinct results (Multiply vs Add vs Screen vs Difference)
+    let mut project = Project::default();
+    project.background_color = [120, 120, 120, 255];
+    let mut cache = MediaCache::new();
+    let aid = project.alloc_id();
+    cache
+        .images
+        .insert(aid, std::sync::Arc::new(RgbaFrame::new(64, 64, [180, 80, 40, 255])));
+    project.assets.push(MediaAsset {
+        id: aid,
+        name: "Layer".into(),
+        path: PathBuf::from("layer.png"),
+        kind: MediaKind::Image,
+        duration: 5.0,
+        width: 64,
+        height: 64,
+        fps: 30.0,
+        has_audio: false,
+        procedural_tag: None,
+    });
+    let cid = project.alloc_id();
+    let v1 = project.tracks[0].id;
+    project.add_clip_to_track(v1, Clip::new(cid, "Blend", 0.0, 5.0, ClipContent::Image { asset_id: aid }));
+    let fonts = FontRegistry::new();
+
+    project.find_clip_mut(cid).unwrap().1.blend_mode = BlendMode::Multiply;
+    let mul_px = render_frame(&project, &cache, &fonts, 0.5, 64, 64).get_pixel(32, 32);
+    project.find_clip_mut(cid).unwrap().1.blend_mode = BlendMode::Add;
+    let add_px = render_frame(&project, &cache, &fonts, 0.5, 64, 64).get_pixel(32, 32);
+    assert!(add_px[0] > mul_px[0] + 100, "Add ({add_px:?}) should be much brighter than Multiply ({mul_px:?})");
+}
+
+#[test]
+fn test_markers_work_area_and_range_export() {
+    let mut cache = MediaCache::new();
+    let (mut project, _) = build_demo_project(&mut cache);
+    let fonts = FontRegistry::new();
+
+    let mid = project.add_marker(2.5, "Beat Drop", None);
+    assert!(project.markers.iter().any(|m| m.id == mid));
+    assert!(project.remove_marker(mid));
+
+    // Set 1.5s work area (from 2.0s to 3.5s) and export via IncrementalExporter
+    project.set_work_area_in(2.0);
+    project.set_work_area_out(3.5);
+    assert_eq!(project.effective_work_area(), (2.0, 3.5));
+
+    let settings = ExportSettings {
+        preset: ResolutionPreset::Custom,
+        width: 120,
+        height: 80,
+        fps: 10.0,
+        format: ExportFormat::AviMjpeg,
+        quality: 75,
+        include_audio: true,
+        export_work_area_only: true,
+        output_path: PathBuf::from("work_area.avi"),
+    };
+    let prog = ExportProgress::new(1, PathBuf::from("work_area.avi"));
+    let mut exp = IncrementalExporter::start(
+        project.clone(),
+        std::sync::Arc::new(cache),
+        std::sync::Arc::new(fonts),
+        settings,
+        prog.clone(),
+    )
+    .expect("start work-area export");
+    let mut result = None;
+    while result.is_none() {
+        result = exp.step_for_ms(500).expect("step");
+    }
+    let payload = result.unwrap();
+    let (frames, _, _, _, _) = decode_mjpeg_avi_bytes(&payload.bytes).expect("decode AVI");
+    assert_eq!(frames.len(), 15, "1.5s @ 10fps should export exactly 15 frames");
+}
+
+#[test]
+fn test_audio_keyframes_effects_and_vu_meter() {
+    use rust_video_editor::audio::compute_audio_levels;
+    use rust_video_editor::model::AudioEffects;
+
+    let mut cache = MediaCache::new();
+    let (mut project, _) = build_demo_project(&mut cache);
+    let audio_clip_id = project.tracks[3].clips[0].id;
+
+    // Duck audio volume from 1.0 at t=0.0 down to 0.05 at t=2.0
+    if let Some((_, c)) = project.find_clip_mut(audio_clip_id) {
+        if let ClipContent::Audio { audio, .. } = &mut c.content {
+            audio.fade_in = 0.0;
+            audio.upsert_keyframe(0.0, 1.0, 0.0, Easing::Linear);
+            audio.upsert_keyframe(2.0, 0.05, 0.0, Easing::Linear);
+            audio.effects = AudioEffects {
+                eq_low_db: 3.0,
+                eq_mid_db: -2.0,
+                eq_high_db: 2.0,
+                noise_gate_db: -90.0,
+                comp_threshold_db: -18.0,
+                comp_ratio: 3.0,
+            };
+        }
+    }
+
+    let loud_chunk = mix_audio_range(&project, &cache, 0.1, 4800, 48_000);
+    let quiet_chunk = mix_audio_range(&project, &cache, 2.0, 4800, 48_000);
+    let loud_vu = compute_audio_levels(&loud_chunk);
+    let quiet_vu = compute_audio_levels(&quiet_chunk);
+    assert!(
+        loud_vu.rms_l > quiet_vu.rms_l * 3.0,
+        "Expected ducked audio RMS ({:.4}) to be much quieter than loud RMS ({:.4})",
+        quiet_vu.rms_l,
+        loud_vu.rms_l
+    );
+}
+
+#[test]
+fn test_subtitles_srt_and_vtt_roundtrip() {
+    use rust_video_editor::subtitles::{
+        apply_text_style_to_track, extract_subtitle_cues_from_project, format_srt, format_vtt,
+        import_subtitles_into_project, parse_subtitles, shift_track_clips, SubtitleStylePreset,
+    };
+
+    let sample_srt = "1\n00:00:01,000 --> 00:00:03,500\nHello <i>world</i>!\nSecond line\n\n2\n00:00:04,250 --> 00:00:06,000\nRust Video Editor\n";
+    let cues = parse_subtitles(sample_srt);
+    assert_eq!(cues.len(), 2);
+    assert!((cues[0].start_time - 1.0).abs() < 1e-3);
+    assert!((cues[0].end_time - 3.5).abs() < 1e-3);
+    assert_eq!(cues[0].text, "Hello world!\nSecond line");
+
+    // Round-trip through WebVTT
+    let vtt = format_vtt(&cues);
+    assert!(vtt.starts_with("WEBVTT"));
+    let reparsed = parse_subtitles(&vtt);
+    assert_eq!(reparsed.len(), 2);
+    assert_eq!(reparsed[1].text, "Rust Video Editor");
+
+    // Import into Project, shift, restyle, and export back to SRT
+    let mut project = Project::default();
+    let (tid, created) = import_subtitles_into_project(
+        &mut project,
+        &cues,
+        "Subtitles",
+        &SubtitleStylePreset::ClassicBottomThird.text_properties(),
+        0.0,
+    );
+    assert_eq!(created.len(), 2);
+    assert_eq!(shift_track_clips(&mut project, tid, 0.5), 2);
+    assert_eq!(
+        apply_text_style_to_track(
+            &mut project,
+            tid,
+            &SubtitleStylePreset::YellowCinema.text_properties()
+        ),
+        2
+    );
+
+    let extracted = extract_subtitle_cues_from_project(&project);
+    assert_eq!(extracted.len(), 2);
+    assert!((extracted[0].start_time - 1.5).abs() < 1e-3);
+    let exported_srt = format_srt(&extracted);
+    assert!(exported_srt.contains("00:00:01,500 --> 00:00:04,000"));
+}
+
+#[test]
+fn test_keyframed_effect_mix_animation() {
+    use rust_video_editor::effects::apply_video_effects;
+    use rust_video_editor::model::{VideoEffect, VideoEffectKind};
+
+    let mut eff = VideoEffect::new(1, VideoEffectKind::Invert);
+    eff.upsert_mix_keyframe(0.0, 0.0, Easing::Linear);
+    eff.upsert_mix_keyframe(2.0, 1.0, Easing::Linear);
+
+    assert!((eff.evaluate_mix(0.0) - 0.0).abs() < 1e-4);
+    assert!((eff.evaluate_mix(1.0) - 0.5).abs() < 1e-4);
+    assert!((eff.evaluate_mix(2.0) - 1.0).abs() < 1e-4);
+
+    let mut f_start = RgbaFrame::new(16, 16, [20, 40, 60, 255]);
+    apply_video_effects(&mut f_start, &[eff.clone()], 0.0);
+    assert_eq!(f_start.get_pixel(8, 8)[0], 20);
+
+    let mut f_end = RgbaFrame::new(16, 16, [20, 40, 60, 255]);
+    apply_video_effects(&mut f_end, &[eff], 2.0);
+    assert_eq!(f_end.get_pixel(8, 8)[0], 235);
+}
+
+#[test]
+fn test_project_bundle_zip_and_missing_media_relink() {
+    use rust_video_editor::media::{export_project_bundle_bytes, import_project_bundle_bytes};
+
+    // Create a tiny in-memory PNG asset, bundle into .rve.zip, and unpack cleanly
+    let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 200, 120, 255]));
+    let mut png_bytes = Vec::new();
+    img.write_to(
+        &mut std::io::Cursor::new(&mut png_bytes),
+        image::ImageFormat::Png,
+    )
+    .expect("encode png");
+
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+    let aid = project.alloc_id();
+    let asset = cache
+        .import_bytes(aid, "green_tile.png".into(), png_bytes.clone())
+        .expect("import png bytes");
+    project.assets.push(asset);
+
+    let bundle = export_project_bundle_bytes(&project, &cache).expect("export .rve.zip bundle");
+    let (unpacked_proj, unpacked_cache) =
+        import_project_bundle_bytes(&bundle).expect("unpack .rve.zip bundle");
+    assert!(unpacked_cache.find_missing_assets(&unpacked_proj).is_empty());
+    assert!(unpacked_cache.images.contains_key(&aid));
+    assert_eq!(unpacked_cache.images[&aid].get_pixel(4, 4), [40, 200, 120, 255]);
+
+    // Missing media detection & relinking
+    let mut empty_cache = MediaCache::new();
+    let missing = empty_cache.find_missing_assets(&project);
+    assert_eq!(missing, vec![aid]);
+    empty_cache
+        .relink_asset_bytes(&mut project.assets[0], "green_tile.png".into(), png_bytes)
+        .expect("relink bytes");
+    assert!(empty_cache.find_missing_assets(&project).is_empty());
 }

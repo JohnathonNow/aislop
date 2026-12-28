@@ -79,6 +79,55 @@ impl ExportProgress {
     }
 }
 
+/// Helper: determines `(range_start, range_end)` for export, honoring `export_work_area_only`.
+pub fn export_time_range(project: &Project, settings: &ExportSettings) -> (f64, f64) {
+    if settings.export_work_area_only && project.has_work_area() {
+        project.effective_work_area()
+    } else {
+        (0.0, project.total_duration().max(0.5))
+    }
+}
+
+/// Renders a batch of frame timestamps in parallel on native multi-core CPUs while preserving order.
+#[cfg(not(target_arch = "wasm32"))]
+fn render_frame_batch(
+    project: &Project,
+    cache: &MediaCache,
+    fonts: &FontRegistry,
+    times: &[f64],
+    out_w: u32,
+    out_h: u32,
+) -> Vec<crate::media::RgbaFrame> {
+    if times.len() <= 1 {
+        return times
+            .iter()
+            .map(|&t| render_frame(project, cache, fonts, t, out_w, out_h))
+            .collect();
+    }
+    let slots: Vec<Mutex<Option<crate::media::RgbaFrame>>> =
+        (0..times.len()).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for (idx, &t) in times.iter().enumerate() {
+            let slot = &slots[idx];
+            s.spawn(move || {
+                let frame = render_frame(project, cache, fonts, t, out_w, out_h);
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(frame);
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|m| {
+            m.into_inner()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| crate::media::RgbaFrame::new(out_w, out_h, [0, 0, 0, 255]))
+        })
+        .collect()
+}
+
 /// Runs a complete project export synchronously (typically called from a worker thread or CLI).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn export_project_sync(
@@ -88,7 +137,8 @@ pub fn export_project_sync(
     settings: &ExportSettings,
     progress: &ExportProgress,
 ) -> Result<()> {
-    let duration = project.total_duration().max(0.5);
+    let (range_start, range_end) = export_time_range(project, settings);
+    let duration = (range_end - range_start).max(0.1);
     let fps = settings.fps.clamp(1.0, 120.0);
     let total_frames = ((duration * fps).ceil() as u64).max(1);
     progress.total_frames.store(total_frames, Ordering::Relaxed);
@@ -112,6 +162,7 @@ pub fn export_project_sync(
             out_w,
             out_h,
             fps,
+            range_start,
             total_frames,
             progress,
         ),
@@ -123,6 +174,7 @@ pub fn export_project_sync(
             out_w,
             out_h,
             fps,
+            range_start,
             total_frames,
             progress,
         ),
@@ -134,6 +186,7 @@ pub fn export_project_sync(
             out_w,
             out_h,
             fps,
+            range_start,
             total_frames,
             progress,
         ),
@@ -146,6 +199,7 @@ pub fn export_project_sync(
                 out_w,
                 out_h,
                 fps,
+                range_start,
                 total_frames,
                 progress,
             )
@@ -173,6 +227,7 @@ pub fn export_project_sync(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn export_avi_mjpeg(
     project: &Project,
     cache: &MediaCache,
@@ -181,6 +236,7 @@ fn export_avi_mjpeg(
     out_w: u32,
     out_h: u32,
     fps: f64,
+    range_start: f64,
     total_frames: u64,
     progress: &ExportProgress,
 ) -> Result<()> {
@@ -192,7 +248,7 @@ fn export_avi_mjpeg(
     let pcm16_audio: Vec<i16> = if include_audio {
         progress.set_status("Mixing multi-track audio...");
         let total_audio_frames = (duration * sample_rate as f64).ceil() as usize;
-        let mixed = mix_audio_range(project, cache, 0.0, total_audio_frames, sample_rate);
+        let mixed = mix_audio_range(project, cache, range_start, total_audio_frames, sample_rate);
         f32_to_pcm16(&mixed)
     } else {
         Vec::new()
@@ -290,69 +346,87 @@ fn export_avi_mjpeg(
     let total_audio_frames = pcm16_audio.len() / 2;
     let mut written_video_frames: u32 = 0;
 
-    for f_idx in 0..total_frames {
+    let batch_size = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 6))
+        .unwrap_or(1) as u64;
+    let mut f_idx = 0u64;
+    while f_idx < total_frames {
         if progress.is_cancelled() {
             break;
         }
-        let t = f_idx as f64 / fps;
+        let batch_end = (f_idx + batch_size).min(total_frames);
+        let times: Vec<f64> = (f_idx..batch_end)
+            .map(|i| range_start + i as f64 / fps)
+            .collect();
         progress.set_status(format!(
-            "Rendering frame {}/{} ({}x{})...",
+            "Rendering frames {}-{}/{} ({}x{})...",
             f_idx + 1,
+            batch_end,
             total_frames,
             out_w,
             out_h
         ));
+        let frames = render_frame_batch(project, cache, fonts, &times, out_w, out_h);
 
-        let rgba = render_frame(project, cache, fonts, t, out_w, out_h);
-
-        // Convert RGBA -> RGB for JPEG encoding
-        for (i, px) in rgba.data.chunks_exact(4).enumerate() {
-            rgb_buf[i * 3] = px[0];
-            rgb_buf[i * 3 + 1] = px[1];
-            rgb_buf[i * 3 + 2] = px[2];
-        }
-
-        jpeg_buf.clear();
-        {
-            let mut enc = JpegEncoder::new_with_quality(Cursor::new(&mut jpeg_buf), settings.quality.clamp(10, 100));
-            enc.encode(&rgb_buf, out_w, out_h, image::ExtendedColorType::Rgb8)?;
-        }
-
-        // Write 00dc chunk
-        let chunk_offset = (w.stream_position()? - movi_start) as u32;
-        let chunk_len = jpeg_buf.len() as u32;
-        w.write_all(b"00dc")?;
-        w.write_all(&chunk_len.to_le_bytes())?;
-        w.write_all(&jpeg_buf)?;
-        if chunk_len & 1 == 1 {
-            w.write_all(&[0u8])?;
-        }
-        index_entries.push((*b"00dc", 0x10, chunk_offset, chunk_len));
-        written_video_frames += 1;
-
-        // Interleave matching PCM audio chunk (01wb)
-        if include_audio && audio_frame_cursor < total_audio_frames {
-            let target_audio_frame = ((((f_idx + 1) as f64 / fps) * sample_rate as f64).round()
-                as usize)
-                .min(total_audio_frames);
-            if target_audio_frame > audio_frame_cursor {
-                let slice = &pcm16_audio[audio_frame_cursor * 2..target_audio_frame * 2];
-                let byte_len = (slice.len() * 2) as u32;
-                let a_off = (w.stream_position()? - movi_start) as u32;
-                w.write_all(b"01wb")?;
-                w.write_all(&byte_len.to_le_bytes())?;
-                for &sample in slice {
-                    w.write_all(&sample.to_le_bytes())?;
-                }
-                if byte_len & 1 == 1 {
-                    w.write_all(&[0u8])?;
-                }
-                index_entries.push((*b"01wb", 0x10, a_off, byte_len));
-                audio_frame_cursor = target_audio_frame;
+        for (offset, rgba) in frames.into_iter().enumerate() {
+            if progress.is_cancelled() {
+                break;
             }
-        }
+            let cur_idx = f_idx + offset as u64;
 
-        progress.current_frame.store(f_idx + 1, Ordering::Relaxed);
+            // Convert RGBA -> RGB for JPEG encoding
+            for (i, px) in rgba.data.chunks_exact(4).enumerate() {
+                rgb_buf[i * 3] = px[0];
+                rgb_buf[i * 3 + 1] = px[1];
+                rgb_buf[i * 3 + 2] = px[2];
+            }
+
+            jpeg_buf.clear();
+            {
+                let mut enc = JpegEncoder::new_with_quality(
+                    Cursor::new(&mut jpeg_buf),
+                    settings.quality.clamp(10, 100),
+                );
+                enc.encode(&rgb_buf, out_w, out_h, image::ExtendedColorType::Rgb8)?;
+            }
+
+            // Write 00dc chunk
+            let chunk_offset = (w.stream_position()? - movi_start) as u32;
+            let chunk_len = jpeg_buf.len() as u32;
+            w.write_all(b"00dc")?;
+            w.write_all(&chunk_len.to_le_bytes())?;
+            w.write_all(&jpeg_buf)?;
+            if chunk_len & 1 == 1 {
+                w.write_all(&[0u8])?;
+            }
+            index_entries.push((*b"00dc", 0x10, chunk_offset, chunk_len));
+            written_video_frames += 1;
+
+            // Interleave matching PCM audio chunk (01wb)
+            if include_audio && audio_frame_cursor < total_audio_frames {
+                let target_audio_frame = ((((cur_idx + 1) as f64 / fps) * sample_rate as f64)
+                    .round() as usize)
+                    .min(total_audio_frames);
+                if target_audio_frame > audio_frame_cursor {
+                    let slice = &pcm16_audio[audio_frame_cursor * 2..target_audio_frame * 2];
+                    let byte_len = (slice.len() * 2) as u32;
+                    let a_off = (w.stream_position()? - movi_start) as u32;
+                    w.write_all(b"01wb")?;
+                    w.write_all(&byte_len.to_le_bytes())?;
+                    for &sample in slice {
+                        w.write_all(&sample.to_le_bytes())?;
+                    }
+                    if byte_len & 1 == 1 {
+                        w.write_all(&[0u8])?;
+                    }
+                    index_entries.push((*b"01wb", 0x10, a_off, byte_len));
+                    audio_frame_cursor = target_audio_frame;
+                }
+            }
+
+            progress.current_frame.store(cur_idx + 1, Ordering::Relaxed);
+        }
+        f_idx = batch_end;
     }
 
     let movi_end = w.stream_position()?;
@@ -501,6 +575,7 @@ fn write_pcm_strf<W: Write>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn export_animated_gif(
     project: &Project,
     cache: &MediaCache,
@@ -509,6 +584,7 @@ fn export_animated_gif(
     out_w: u32,
     out_h: u32,
     fps: f64,
+    range_start: f64,
     total_frames: u64,
     progress: &ExportProgress,
 ) -> Result<()> {
@@ -519,24 +595,45 @@ fn export_animated_gif(
     let delay_ms = (1000.0 / fps.clamp(1.0, 50.0)).round() as u32;
     let delay = Delay::from_numer_denom_ms(delay_ms.max(20), 1);
 
-    for f_idx in 0..total_frames {
+    let batch_size = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 6))
+        .unwrap_or(1) as u64;
+    let mut f_idx = 0u64;
+    while f_idx < total_frames {
         if progress.is_cancelled() {
             break;
         }
-        progress.set_status(format!("Encoding GIF frame {}/{}...", f_idx + 1, total_frames));
-        let t = f_idx as f64 / fps;
-        let rgba = render_frame(project, cache, fonts, t, out_w, out_h);
-        let img = RgbaImage::from_raw(out_w, out_h, rgba.data)
-            .ok_or_else(|| anyhow!("Invalid RGBA buffer size"))?;
-        let gif_frame = Frame::from_parts(img, 0, 0, delay);
-        encoder.encode_frame(gif_frame)?;
-        progress.current_frame.store(f_idx + 1, Ordering::Relaxed);
+        let batch_end = (f_idx + batch_size).min(total_frames);
+        let times: Vec<f64> = (f_idx..batch_end)
+            .map(|i| range_start + i as f64 / fps)
+            .collect();
+        progress.set_status(format!(
+            "Encoding GIF frames {}-{}/{}...",
+            f_idx + 1,
+            batch_end,
+            total_frames
+        ));
+        let frames = render_frame_batch(project, cache, fonts, &times, out_w, out_h);
+        for (offset, rgba) in frames.into_iter().enumerate() {
+            if progress.is_cancelled() {
+                break;
+            }
+            let img = RgbaImage::from_raw(out_w, out_h, rgba.data)
+                .ok_or_else(|| anyhow!("Invalid RGBA buffer size"))?;
+            let gif_frame = Frame::from_parts(img, 0, 0, delay);
+            encoder.encode_frame(gif_frame)?;
+            progress
+                .current_frame
+                .store(f_idx + offset as u64 + 1, Ordering::Relaxed);
+        }
+        f_idx = batch_end;
     }
 
     Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn export_png_sequence(
     project: &Project,
     cache: &MediaCache,
@@ -545,6 +642,7 @@ fn export_png_sequence(
     out_w: u32,
     out_h: u32,
     fps: f64,
+    range_start: f64,
     total_frames: u64,
     progress: &ExportProgress,
 ) -> Result<()> {
@@ -555,35 +653,57 @@ fn export_png_sequence(
     };
     fs::create_dir_all(&out_dir)?;
 
-    for f_idx in 0..total_frames {
+    let batch_size = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 6))
+        .unwrap_or(1) as u64;
+    let mut f_idx = 0u64;
+    while f_idx < total_frames {
         if progress.is_cancelled() {
             break;
         }
+        let batch_end = (f_idx + batch_size).min(total_frames);
+        let times: Vec<f64> = (f_idx..batch_end)
+            .map(|i| range_start + i as f64 / fps)
+            .collect();
         progress.set_status(format!(
-            "Writing PNG frame {}/{} ({}x{})...",
+            "Writing PNG frames {}-{}/{} ({}x{})...",
             f_idx + 1,
+            batch_end,
             total_frames,
             out_w,
             out_h
         ));
-        let t = f_idx as f64 / fps;
-        let rgba = render_frame(project, cache, fonts, t, out_w, out_h);
-        let img = RgbaImage::from_raw(out_w, out_h, rgba.data)
-            .ok_or_else(|| anyhow!("Invalid RGBA buffer"))?;
-        let frame_path = out_dir.join(format!("frame_{:06}.png", f_idx + 1));
-        img.save(&frame_path)?;
-        progress.current_frame.store(f_idx + 1, Ordering::Relaxed);
+        let frames = render_frame_batch(project, cache, fonts, &times, out_w, out_h);
+        for (offset, rgba) in frames.into_iter().enumerate() {
+            if progress.is_cancelled() {
+                break;
+            }
+            let cur_idx = f_idx + offset as u64;
+            let img = RgbaImage::from_raw(out_w, out_h, rgba.data)
+                .ok_or_else(|| anyhow!("Invalid RGBA buffer"))?;
+            let frame_path = out_dir.join(format!("frame_{:06}.png", cur_idx + 1));
+            img.save(&frame_path)?;
+            progress.current_frame.store(cur_idx + 1, Ordering::Relaxed);
+        }
+        f_idx = batch_end;
     }
 
     if settings.include_audio && !progress.is_cancelled() {
         let wav_path = out_dir.join("audio.wav");
-        write_mixed_wav(project, cache, total_frames as f64 / fps, &wav_path)?;
+        write_mixed_wav_range(
+            project,
+            cache,
+            range_start,
+            total_frames as f64 / fps,
+            &wav_path,
+        )?;
     }
 
     Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn export_via_ffmpeg(
     project: &Project,
     cache: &MediaCache,
@@ -592,6 +712,7 @@ fn export_via_ffmpeg(
     out_w: u32,
     out_h: u32,
     fps: f64,
+    range_start: f64,
     total_frames: u64,
     progress: &ExportProgress,
 ) -> Result<()> {
@@ -608,7 +729,7 @@ fn export_via_ffmpeg(
             std::process::id()
         ));
         progress.set_status("Mixing audio track for FFmpeg...");
-        write_mixed_wav(project, cache, total_frames as f64 / fps, &p)?;
+        write_mixed_wav_range(project, cache, range_start, total_frames as f64 / fps, &p)?;
         Some(p)
     } else {
         None
@@ -701,24 +822,43 @@ fn export_via_ffmpeg(
         .ok_or_else(|| anyhow!("Failed to open ffmpeg stdin"))?;
 
     let mut pipe_err: Option<anyhow::Error> = None;
-    for f_idx in 0..total_frames {
+    let batch_size = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 6))
+        .unwrap_or(1) as u64;
+    let mut f_idx = 0u64;
+    while f_idx < total_frames {
         if progress.is_cancelled() {
             break;
         }
+        let batch_end = (f_idx + batch_size).min(total_frames);
+        let times: Vec<f64> = (f_idx..batch_end)
+            .map(|i| range_start + i as f64 / fps)
+            .collect();
         progress.set_status(format!(
-            "Encoding via FFmpeg: frame {}/{} ({}x{})...",
+            "Encoding via FFmpeg: frames {}-{}/{} ({}x{})...",
             f_idx + 1,
+            batch_end,
             total_frames,
             out_w,
             out_h
         ));
-        let t = f_idx as f64 / fps;
-        let rgba = render_frame(project, cache, fonts, t, out_w, out_h);
-        if let Err(e) = stdin.write_all(&rgba.data) {
-            pipe_err = Some(e.into());
+        let frames = render_frame_batch(project, cache, fonts, &times, out_w, out_h);
+        for (offset, rgba) in frames.into_iter().enumerate() {
+            if progress.is_cancelled() {
+                break;
+            }
+            if let Err(e) = stdin.write_all(&rgba.data) {
+                pipe_err = Some(e.into());
+                break;
+            }
+            progress
+                .current_frame
+                .store(f_idx + offset as u64 + 1, Ordering::Relaxed);
+        }
+        if pipe_err.is_some() {
             break;
         }
-        progress.current_frame.store(f_idx + 1, Ordering::Relaxed);
+        f_idx = batch_end;
     }
 
     drop(stdin);
@@ -750,7 +890,18 @@ pub fn write_mixed_wav(
     duration: f64,
     wav_path: &Path,
 ) -> Result<()> {
-    let bytes = encode_mixed_wav_bytes(project, cache, duration)?;
+    write_mixed_wav_range(project, cache, 0.0, duration, wav_path)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_mixed_wav_range(
+    project: &Project,
+    cache: &MediaCache,
+    start_time: f64,
+    duration: f64,
+    wav_path: &Path,
+) -> Result<()> {
+    let bytes = encode_mixed_wav_bytes_range(project, cache, start_time, duration)?;
     fs::write(wav_path, bytes)?;
     Ok(())
 }
@@ -761,9 +912,18 @@ pub fn encode_mixed_wav_bytes(
     cache: &MediaCache,
     duration: f64,
 ) -> Result<Vec<u8>> {
+    encode_mixed_wav_bytes_range(project, cache, 0.0, duration)
+}
+
+pub fn encode_mixed_wav_bytes_range(
+    project: &Project,
+    cache: &MediaCache,
+    start_time: f64,
+    duration: f64,
+) -> Result<Vec<u8>> {
     let sr = project.sample_rate.max(8000);
     let total_frames = (duration * sr as f64).ceil() as usize;
-    let mixed = mix_audio_range(project, cache, 0.0, total_frames, sr);
+    let mixed = mix_audio_range(project, cache, start_time, total_frames, sr);
     let pcm16 = f32_to_pcm16(&mixed);
 
     let spec = hound::WavSpec {
@@ -835,6 +995,7 @@ pub struct IncrementalExporter {
     out_w: u32,
     out_h: u32,
     fps: f64,
+    range_start: f64,
     total_frames: u64,
     next_frame: u64,
     filename: String,
@@ -849,7 +1010,8 @@ impl IncrementalExporter {
         settings: ExportSettings,
         progress: Arc<ExportProgress>,
     ) -> Result<Self> {
-        let duration = project.total_duration().max(0.5);
+        let (range_start, range_end) = export_time_range(&project, &settings);
+        let duration = (range_end - range_start).max(0.1);
         let fps = settings.fps.clamp(1.0, 120.0);
         let total_frames = ((duration * fps).ceil() as u64).max(1);
         progress.total_frames.store(total_frames, Ordering::Relaxed);
@@ -874,8 +1036,13 @@ impl IncrementalExporter {
                     progress.set_status("Mixing multi-track audio...");
                     let total_audio_frames =
                         ((total_frames as f64 / fps) * sample_rate as f64).ceil() as usize;
-                    let mixed =
-                        mix_audio_range(&project, &cache, 0.0, total_audio_frames, sample_rate);
+                    let mixed = mix_audio_range(
+                        &project,
+                        &cache,
+                        range_start,
+                        total_audio_frames,
+                        sample_rate,
+                    );
                     f32_to_pcm16(&mixed)
                 } else {
                     Vec::new()
@@ -1026,6 +1193,7 @@ impl IncrementalExporter {
             out_w,
             out_h,
             fps,
+            range_start,
             total_frames,
             next_frame: 0,
             filename,
@@ -1087,7 +1255,7 @@ impl IncrementalExporter {
     }
 
     fn encode_single_frame(&mut self, f_idx: u64) -> Result<()> {
-        let t = f_idx as f64 / self.fps;
+        let t = self.range_start + f_idx as f64 / self.fps;
         match &mut self.encoder {
             IncrementalEncoder::Avi {
                 cursor,
@@ -1285,9 +1453,10 @@ impl IncrementalExporter {
             IncrementalEncoder::PngZip { zip, include_audio } => {
                 if *include_audio {
                     self.progress.set_status("Mixing WAV audio for archive...");
-                    let wav = encode_mixed_wav_bytes(
+                    let wav = encode_mixed_wav_bytes_range(
                         &self.project,
                         &self.cache,
+                        self.range_start,
                         self.total_frames as f64 / self.fps,
                     )?;
                     zip.add_stored_file("audio.wav", &wav);
@@ -1329,20 +1498,20 @@ struct ZipEntryMeta {
     local_header_offset: u32,
 }
 
-struct StoreZipWriter {
+pub(crate) struct StoreZipWriter {
     buf: Vec<u8>,
     entries: Vec<ZipEntryMeta>,
 }
 
 impl StoreZipWriter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             buf: Vec::with_capacity(64 * 1024),
             entries: Vec::new(),
         }
     }
 
-    fn add_stored_file(&mut self, name: &str, data: &[u8]) {
+    pub(crate) fn add_stored_file(&mut self, name: &str, data: &[u8]) {
         let name_bytes = name.as_bytes();
         let crc = crc32_ieee(data);
         let size = data.len() as u32;
@@ -1372,7 +1541,7 @@ impl StoreZipWriter {
         });
     }
 
-    fn finish(&mut self) -> Vec<u8> {
+    pub(crate) fn finish(&mut self) -> Vec<u8> {
         let cd_offset = self.buf.len() as u32;
         for entry in &self.entries {
             self.buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
@@ -1423,4 +1592,56 @@ fn crc32_ieee(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+/// Minimal pure-Rust ZIP (STORE method) reader used for unpacking `.rve.zip` project bundles.
+pub(crate) fn read_store_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    while pos + 30 <= bytes.len() {
+        let sig = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+        if sig == 0x0201_4b50 || sig == 0x0605_4b50 {
+            break; // Reached central directory / EOCD
+        }
+        if sig != 0x0403_4b50 {
+            return Err(anyhow!("Invalid ZIP local file header at byte {pos}"));
+        }
+        let method = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]);
+        if method != 0 {
+            return Err(anyhow!(
+                "Unsupported ZIP compression method {method} (only STORE bundles are supported)"
+            ));
+        }
+        let expected_crc = u32::from_le_bytes([
+            bytes[pos + 14],
+            bytes[pos + 15],
+            bytes[pos + 16],
+            bytes[pos + 17],
+        ]);
+        let comp_size = u32::from_le_bytes([
+            bytes[pos + 18],
+            bytes[pos + 19],
+            bytes[pos + 20],
+            bytes[pos + 21],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
+        let name_start = pos + 30;
+        let data_start = name_start + name_len + extra_len;
+        let data_end = data_start + comp_size;
+        if data_end > bytes.len() {
+            return Err(anyhow!("Truncated ZIP entry at byte {pos}"));
+        }
+        let name = String::from_utf8_lossy(&bytes[name_start..name_start + name_len]).to_string();
+        let data = bytes[data_start..data_end].to_vec();
+        if expected_crc != 0 && crc32_ieee(&data) != expected_crc {
+            return Err(anyhow!("CRC32 mismatch for ZIP entry '{name}'"));
+        }
+        entries.push((name, data));
+        pos = data_end;
+    }
+    if entries.is_empty() {
+        return Err(anyhow!("ZIP archive contained no readable entries"));
+    }
+    Ok(entries)
 }

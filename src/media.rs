@@ -251,6 +251,8 @@ pub struct MediaCache {
     pub images: HashMap<AssetId, Arc<RgbaFrame>>,
     pub audio: HashMap<AssetId, Arc<AudioBuffer>>,
     pub predecoded_videos: HashMap<AssetId, Arc<DecodedVideoFrames>>,
+    /// Raw file bytes retained for in-memory/WASM assets so `.rve.zip` project bundling works everywhere.
+    pub raw_asset_bytes: HashMap<AssetId, Vec<u8>>,
     #[cfg(not(target_arch = "wasm32"))]
     ffmpeg_frame_cache: Mutex<FrameLru>,
     pub ffmpeg_path: Option<PathBuf>,
@@ -269,6 +271,7 @@ impl Clone for MediaCache {
             images: self.images.clone(),
             audio: self.audio.clone(),
             predecoded_videos: self.predecoded_videos.clone(),
+            raw_asset_bytes: self.raw_asset_bytes.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             ffmpeg_frame_cache: Mutex::new(FrameLru::new(120)),
             ffmpeg_path: self.ffmpeg_path.clone(),
@@ -283,6 +286,7 @@ impl MediaCache {
             images: HashMap::new(),
             audio: HashMap::new(),
             predecoded_videos: HashMap::new(),
+            raw_asset_bytes: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             ffmpeg_frame_cache: Mutex::new(FrameLru::new(120)),
             ffmpeg_path: find_executable("ffmpeg"),
@@ -296,6 +300,15 @@ impl MediaCache {
 
     /// Imports an in-memory media file (used by browser file pickers, drag-and-drop, and tests).
     pub fn import_bytes(&mut self, id: AssetId, name: String, bytes: Vec<u8>) -> Result<MediaAsset> {
+        let raw_copy = bytes.clone();
+        let res = self.import_bytes_inner(id, name, bytes);
+        if res.is_ok() {
+            self.raw_asset_bytes.insert(id, raw_copy);
+        }
+        res
+    }
+
+    fn import_bytes_inner(&mut self, id: AssetId, name: String, bytes: Vec<u8>) -> Result<MediaAsset> {
         let ext = PathBuf::from(&name)
             .extension()
             .and_then(|s| s.to_str())
@@ -794,19 +807,31 @@ impl MediaCache {
             }
             MediaKind::Image => {
                 #[cfg(not(target_arch = "wasm32"))]
-                if !self.images.contains_key(&asset.id) && asset.path.exists() {
-                    let _ = self.load_image_asset(asset.id, &asset.path)?;
+                if !self.images.contains_key(&asset.id) {
+                    if asset.path.exists() {
+                        let _ = self.load_image_asset(asset.id, &asset.path)?;
+                    } else {
+                        return Err(anyhow!("Missing image file: {}", asset.path.display()));
+                    }
                 }
                 Ok(())
             }
             MediaKind::Audio => {
                 #[cfg(not(target_arch = "wasm32"))]
-                if !self.audio.contains_key(&asset.id) && asset.path.exists() {
-                    let _ = self.load_audio_asset(asset.id, &asset.path)?;
+                if !self.audio.contains_key(&asset.id) {
+                    if asset.path.exists() {
+                        let _ = self.load_audio_asset(asset.id, &asset.path)?;
+                    } else {
+                        return Err(anyhow!("Missing audio file: {}", asset.path.display()));
+                    }
                 }
                 Ok(())
             }
             MediaKind::Video => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if !asset.path.exists() && !self.predecoded_videos.contains_key(&asset.id) {
+                    return Err(anyhow!("Missing video file: {}", asset.path.display()));
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if asset.path.exists() {
                     let ext = asset
@@ -850,6 +875,96 @@ impl MediaCache {
                 Ok(())
             }
         }
+    }
+
+    /// Returns `true` if the asset's media payload is available in memory or on disk.
+    pub fn is_asset_available(&self, asset: &MediaAsset) -> bool {
+        match asset.kind {
+            MediaKind::ProceduralDemo => true,
+            MediaKind::Image => self.images.contains_key(&asset.id),
+            MediaKind::Audio => self.audio.contains_key(&asset.id),
+            MediaKind::Video => {
+                if self.predecoded_videos.contains_key(&asset.id) {
+                    return true;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    asset.path.exists()
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Returns IDs of all non-procedural assets in `project` whose media could not be loaded.
+    pub fn find_missing_assets(&self, project: &crate::model::Project) -> Vec<AssetId> {
+        project
+            .assets
+            .iter()
+            .filter(|a| !self.is_asset_available(a))
+            .map(|a| a.id)
+            .collect()
+    }
+
+    /// Relinks a missing asset to a new file path on desktop and loads it into cache.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn relink_asset_path(&mut self, asset: &mut MediaAsset, new_path: &Path) -> Result<()> {
+        let imported = self.import_file(asset.id, new_path)?;
+        asset.path = imported.path;
+        asset.name = imported.name;
+        asset.width = imported.width;
+        asset.height = imported.height;
+        asset.fps = imported.fps;
+        asset.duration = imported.duration;
+        asset.has_audio = imported.has_audio;
+        Ok(())
+    }
+
+    /// Relinks a missing asset using in-memory file bytes (works on desktop & WASM).
+    pub fn relink_asset_bytes(
+        &mut self,
+        asset: &mut MediaAsset,
+        name: String,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        let imported = self.import_bytes(asset.id, name, bytes)?;
+        asset.path = imported.path;
+        asset.name = imported.name;
+        asset.width = imported.width;
+        asset.height = imported.height;
+        asset.fps = imported.fps;
+        asset.duration = imported.duration;
+        asset.has_audio = imported.has_audio;
+        Ok(())
+    }
+
+    /// Attempts to relink all missing assets in `project` by matching filenames inside `search_dir`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn auto_relink_in_dir(
+        &mut self,
+        project: &mut crate::model::Project,
+        search_dir: &Path,
+    ) -> usize {
+        let missing_ids = self.find_missing_assets(project);
+        let mut relinked = 0usize;
+        for id in missing_ids {
+            let Some(asset) = project.assets.iter_mut().find(|a| a.id == id) else {
+                continue;
+            };
+            let fname = asset
+                .path
+                .file_name()
+                .map(|s| s.to_os_string())
+                .unwrap_or_else(|| std::ffi::OsString::from(&asset.name));
+            let candidate = search_dir.join(&fname);
+            if candidate.exists() && self.relink_asset_path(asset, &candidate).is_ok() {
+                relinked += 1;
+            }
+        }
+        relinked
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2571,4 +2686,86 @@ pub fn generate_demo_music(duration: f64, sample_rate: u32) -> AudioBuffer {
     }
 
     AudioBuffer::new(sample_rate, 2, samples)
+}
+
+/// Packages a project and all available non-procedural media assets into a self-contained `.rve.zip` bundle.
+pub fn export_project_bundle_bytes(
+    project: &crate::model::Project,
+    cache: &MediaCache,
+) -> Result<Vec<u8>> {
+    let mut zip = crate::export::StoreZipWriter::new();
+    let mut bundled = project.clone();
+
+    for asset in &mut bundled.assets {
+        if asset.kind == MediaKind::ProceduralDemo {
+            continue;
+        }
+        let raw_opt: Option<Vec<u8>> = if let Some(bytes) = cache.raw_asset_bytes.get(&asset.id) {
+            Some(bytes.clone())
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                std::fs::read(&asset.path).ok()
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                None
+            }
+        };
+        if let Some(raw) = raw_opt {
+            let fname = asset
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&asset.name);
+            let safe_fname: String = fname
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let entry_name = format!("media/{}_{}", asset.id, safe_fname);
+            zip.add_stored_file(&entry_name, &raw);
+            asset.path = PathBuf::from(entry_name);
+        }
+    }
+
+    let json_bytes = bundled.to_json_bytes()?;
+    zip.add_stored_file("project.rve.json", &json_bytes);
+    Ok(zip.finish())
+}
+
+/// Unpacks a `.rve.zip` project bundle into a `(Project, MediaCache)` ready to edit on desktop or WASM.
+pub fn import_project_bundle_bytes(bytes: &[u8]) -> Result<(crate::model::Project, MediaCache)> {
+    let entries = crate::export::read_store_zip(bytes)?;
+    let mut map: HashMap<String, Vec<u8>> = HashMap::new();
+    for (name, data) in entries {
+        map.insert(name, data);
+    }
+    let proj_bytes = map
+        .get("project.rve.json")
+        .ok_or_else(|| anyhow!("Bundle is missing project.rve.json"))?;
+    let mut project = crate::model::Project::from_json_bytes(proj_bytes)?;
+    let mut cache = MediaCache::new();
+
+    for asset in &mut project.assets {
+        if asset.kind == MediaKind::ProceduralDemo {
+            let _ = cache.load_asset_into_cache(asset);
+            continue;
+        }
+        let key = asset.path.to_string_lossy().replace('\\', "/");
+        if let Some(raw) = map.remove(&key) {
+            let display_name = asset.name.clone();
+            let _ = cache.relink_asset_bytes(asset, display_name, raw);
+        } else {
+            let _ = cache.load_asset_into_cache(asset);
+        }
+    }
+
+    Ok((project, cache))
 }
