@@ -939,6 +939,831 @@ impl ChromaKeyFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum MirrorMode {
+    #[default]
+    LeftToRight,
+    RightToLeft,
+    TopToBottom,
+    BottomToTop,
+    Quad,
+}
+
+impl MirrorMode {
+    pub const ALL: &'static [MirrorMode] = &[
+        MirrorMode::LeftToRight,
+        MirrorMode::RightToLeft,
+        MirrorMode::TopToBottom,
+        MirrorMode::BottomToTop,
+        MirrorMode::Quad,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LeftToRight => "Left → Right",
+            Self::RightToLeft => "Right → Left",
+            Self::TopToBottom => "Top → Bottom",
+            Self::BottomToTop => "Bottom → Top",
+            Self::Quad => "Quad Kaleidoscope",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VideoEffectKind {
+    // Color & Tone
+    BrightnessContrast,
+    ExposureGamma,
+    HueSaturation,
+    ColorBalance,
+    RgbChannels,
+    Grayscale,
+    Sepia,
+    Invert,
+    ColorTint,
+    Duotone,
+    // Blur & Sharpen
+    GaussianBlur,
+    Sharpen,
+    BloomGlow,
+    // Stylize & Artistic
+    Vignette,
+    Pixelate,
+    Posterize,
+    Solarize,
+    EdgeDetect,
+    Emboss,
+    // Retro & Glitch
+    FilmGrain,
+    CrtScanlines,
+    ChromaticAberration,
+    VhsGlitch,
+    // Distort & Transform
+    Flip,
+    Mirror,
+    WaveRipple,
+    Swirl,
+    Fisheye,
+}
+
+impl VideoEffectKind {
+    pub const ALL: &'static [VideoEffectKind] = &[
+        // Color & Tone
+        VideoEffectKind::BrightnessContrast,
+        VideoEffectKind::ExposureGamma,
+        VideoEffectKind::HueSaturation,
+        VideoEffectKind::ColorBalance,
+        VideoEffectKind::RgbChannels,
+        VideoEffectKind::Grayscale,
+        VideoEffectKind::Sepia,
+        VideoEffectKind::Invert,
+        VideoEffectKind::ColorTint,
+        VideoEffectKind::Duotone,
+        // Blur & Sharpen
+        VideoEffectKind::GaussianBlur,
+        VideoEffectKind::Sharpen,
+        VideoEffectKind::BloomGlow,
+        // Stylize & Artistic
+        VideoEffectKind::Vignette,
+        VideoEffectKind::Pixelate,
+        VideoEffectKind::Posterize,
+        VideoEffectKind::Solarize,
+        VideoEffectKind::EdgeDetect,
+        VideoEffectKind::Emboss,
+        // Retro & Glitch
+        VideoEffectKind::FilmGrain,
+        VideoEffectKind::CrtScanlines,
+        VideoEffectKind::ChromaticAberration,
+        VideoEffectKind::VhsGlitch,
+        // Distort & Transform
+        VideoEffectKind::Flip,
+        VideoEffectKind::Mirror,
+        VideoEffectKind::WaveRipple,
+        VideoEffectKind::Swirl,
+        VideoEffectKind::Fisheye,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BrightnessContrast => "Brightness & Contrast",
+            Self::ExposureGamma => "Exposure & Gamma",
+            Self::HueSaturation => "Hue / Saturation / Lightness",
+            Self::ColorBalance => "Color Temp / Tint / Vibrance",
+            Self::RgbChannels => "RGB Channel Mixer",
+            Self::Grayscale => "Black & White (Grayscale)",
+            Self::Sepia => "Sepia Tone",
+            Self::Invert => "Invert Colors (Negative)",
+            Self::ColorTint => "Color Tint",
+            Self::Duotone => "Duotone Gradient Map",
+            Self::GaussianBlur => "Soft Blur (Gaussian)",
+            Self::Sharpen => "Sharpen (Unsharp Mask)",
+            Self::BloomGlow => "Bloom / Highlight Glow",
+            Self::Vignette => "Vignette",
+            Self::Pixelate => "Pixelate / Mosaic",
+            Self::Posterize => "Posterize",
+            Self::Solarize => "Solarize",
+            Self::EdgeDetect => "Edge Detect / Comic Ink",
+            Self::Emboss => "Emboss Relief",
+            Self::FilmGrain => "Film Grain",
+            Self::CrtScanlines => "CRT Scanlines",
+            Self::ChromaticAberration => "Chromatic Aberration (RGB Split)",
+            Self::VhsGlitch => "VHS / Digital Glitch",
+            Self::Flip => "Flip Horizontal / Vertical",
+            Self::Mirror => "Mirror / Kaleidoscope",
+            Self::WaveRipple => "Wave / Ripple Distort",
+            Self::Swirl => "Swirl / Twirl",
+            Self::Fisheye => "Fisheye / Barrel Lens",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::BrightnessContrast => "Bright/Cont",
+            Self::ExposureGamma => "Exposure",
+            Self::HueSaturation => "Hue/Sat",
+            Self::ColorBalance => "Temp/Tint",
+            Self::RgbChannels => "RGB",
+            Self::Grayscale => "B&W",
+            Self::Sepia => "Sepia",
+            Self::Invert => "Invert",
+            Self::ColorTint => "Tint",
+            Self::Duotone => "Duotone",
+            Self::GaussianBlur => "Blur",
+            Self::Sharpen => "Sharpen",
+            Self::BloomGlow => "Bloom",
+            Self::Vignette => "Vignette",
+            Self::Pixelate => "Pixelate",
+            Self::Posterize => "Posterize",
+            Self::Solarize => "Solarize",
+            Self::EdgeDetect => "Edges",
+            Self::Emboss => "Emboss",
+            Self::FilmGrain => "Grain",
+            Self::CrtScanlines => "CRT",
+            Self::ChromaticAberration => "RGB Split",
+            Self::VhsGlitch => "VHS Glitch",
+            Self::Flip => "Flip",
+            Self::Mirror => "Mirror",
+            Self::WaveRipple => "Wave",
+            Self::Swirl => "Swirl",
+            Self::Fisheye => "Fisheye",
+        }
+    }
+
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::BrightnessContrast
+            | Self::ExposureGamma
+            | Self::HueSaturation
+            | Self::ColorBalance
+            | Self::RgbChannels
+            | Self::Grayscale
+            | Self::Sepia
+            | Self::Invert
+            | Self::ColorTint
+            | Self::Duotone => "Color & Tone",
+            Self::GaussianBlur | Self::Sharpen | Self::BloomGlow => "Blur & Sharpen",
+            Self::Vignette
+            | Self::Pixelate
+            | Self::Posterize
+            | Self::Solarize
+            | Self::EdgeDetect
+            | Self::Emboss => "Stylize & Artistic",
+            Self::FilmGrain
+            | Self::CrtScanlines
+            | Self::ChromaticAberration
+            | Self::VhsGlitch => "Retro & Glitch",
+            Self::Flip | Self::Mirror | Self::WaveRipple | Self::Swirl | Self::Fisheye => {
+                "Distort & Transform"
+            }
+        }
+    }
+
+    pub fn default_params(self) -> VideoEffectParams {
+        match self {
+            Self::BrightnessContrast => VideoEffectParams::BrightnessContrast {
+                brightness: 0.08,
+                contrast: 0.15,
+            },
+            Self::ExposureGamma => VideoEffectParams::ExposureGamma {
+                exposure: 0.3,
+                gamma: 1.0,
+            },
+            Self::HueSaturation => VideoEffectParams::HueSaturation {
+                hue_deg: 0.0,
+                saturation: 0.30,
+                lightness: 0.0,
+            },
+            Self::ColorBalance => VideoEffectParams::ColorBalance {
+                temperature: 0.25,
+                tint: 0.0,
+                vibrance: 0.20,
+            },
+            Self::RgbChannels => VideoEffectParams::RgbChannels {
+                red: 1.0,
+                green: 1.0,
+                blue: 1.0,
+            },
+            Self::Grayscale => VideoEffectParams::Grayscale,
+            Self::Sepia => VideoEffectParams::Sepia,
+            Self::Invert => VideoEffectParams::Invert,
+            Self::ColorTint => VideoEffectParams::ColorTint {
+                color: [40, 175, 235],
+            },
+            Self::Duotone => VideoEffectParams::Duotone {
+                shadow_color: [18, 34, 72],
+                highlight_color: [255, 178, 86],
+            },
+            Self::GaussianBlur => VideoEffectParams::GaussianBlur { radius: 0.22 },
+            Self::Sharpen => VideoEffectParams::Sharpen {
+                amount: 0.85,
+                radius: 0.18,
+            },
+            Self::BloomGlow => VideoEffectParams::BloomGlow {
+                threshold: 0.62,
+                intensity: 0.65,
+                radius: 0.35,
+            },
+            Self::Vignette => VideoEffectParams::Vignette {
+                intensity: 0.60,
+                radius: 0.62,
+                softness: 0.45,
+            },
+            Self::Pixelate => VideoEffectParams::Pixelate { block_size: 0.25 },
+            Self::Posterize => VideoEffectParams::Posterize { levels: 5 },
+            Self::Solarize => VideoEffectParams::Solarize { threshold: 0.50 },
+            Self::EdgeDetect => VideoEffectParams::EdgeDetect {
+                strength: 1.0,
+                overlay: false,
+            },
+            Self::Emboss => VideoEffectParams::Emboss { strength: 1.0 },
+            Self::FilmGrain => VideoEffectParams::FilmGrain {
+                amount: 0.28,
+                monochrome: true,
+                animated: true,
+            },
+            Self::CrtScanlines => VideoEffectParams::CrtScanlines {
+                intensity: 0.45,
+                density: 0.55,
+                curvature: 0.15,
+            },
+            Self::ChromaticAberration => VideoEffectParams::ChromaticAberration {
+                offset: 0.30,
+                angle_deg: 0.0,
+            },
+            Self::VhsGlitch => VideoEffectParams::VhsGlitch {
+                intensity: 0.45,
+                speed: 1.0,
+                color_bleed: 0.35,
+            },
+            Self::Flip => VideoEffectParams::Flip {
+                horizontal: true,
+                vertical: false,
+            },
+            Self::Mirror => VideoEffectParams::Mirror {
+                mode: MirrorMode::LeftToRight,
+            },
+            Self::WaveRipple => VideoEffectParams::WaveRipple {
+                amplitude: 0.25,
+                frequency: 6.0,
+                speed: 2.0,
+            },
+            Self::Swirl => VideoEffectParams::Swirl {
+                strength: 0.45,
+                radius: 0.65,
+            },
+            Self::Fisheye => VideoEffectParams::Fisheye { strength: 0.55 },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum VideoEffectParams {
+    BrightnessContrast {
+        /// -1.0..=1.0
+        brightness: f32,
+        /// -1.0..=1.0
+        contrast: f32,
+    },
+    ExposureGamma {
+        /// -2.0..=2.0 EV stops
+        exposure: f32,
+        /// 0.2..=3.0 gamma
+        gamma: f32,
+    },
+    HueSaturation {
+        /// -180.0..=180.0 degrees
+        hue_deg: f32,
+        /// -1.0..=2.0 (-1.0 = grayscale, 0.0 = neutral, >0 = boosted)
+        saturation: f32,
+        /// -1.0..=1.0
+        lightness: f32,
+    },
+    ColorBalance {
+        /// -1.0 (cool blue) ..= 1.0 (warm amber)
+        temperature: f32,
+        /// -1.0 (green) ..= 1.0 (magenta)
+        tint: f32,
+        /// -1.0..=1.0 smart saturation boost for muted colors
+        vibrance: f32,
+    },
+    RgbChannels {
+        /// 0.0..=2.0 channel gain
+        red: f32,
+        green: f32,
+        blue: f32,
+    },
+    Grayscale,
+    Sepia,
+    Invert,
+    ColorTint {
+        color: [u8; 3],
+    },
+    Duotone {
+        shadow_color: [u8; 3],
+        highlight_color: [u8; 3],
+    },
+    GaussianBlur {
+        /// 0.0..=1.0 resolution-independent blur radius
+        radius: f32,
+    },
+    Sharpen {
+        /// 0.0..=2.5 unsharp mask strength
+        amount: f32,
+        /// 0.05..=1.0 unsharp mask radius
+        radius: f32,
+    },
+    BloomGlow {
+        /// 0.0..=1.0 luminance threshold
+        threshold: f32,
+        /// 0.0..=2.0 glow intensity
+        intensity: f32,
+        /// 0.05..=1.0 glow spread radius
+        radius: f32,
+    },
+    Vignette {
+        /// 0.0..=1.0 edge darkening intensity
+        intensity: f32,
+        /// 0.1..=1.2 clear inner radius
+        radius: f32,
+        /// 0.05..=1.0 falloff softness
+        softness: f32,
+    },
+    Pixelate {
+        /// 0.02..=1.0 resolution-independent block size
+        block_size: f32,
+    },
+    Posterize {
+        /// 2..=16 color levels per channel
+        levels: u8,
+    },
+    Solarize {
+        /// 0.0..=1.0 inversion threshold
+        threshold: f32,
+    },
+    EdgeDetect {
+        /// 0.1..=3.0 Sobel gradient gain
+        strength: f32,
+        /// When true, draws dark comic ink edges over original colors; when false, shows glowing edges on dark background.
+        overlay: bool,
+    },
+    Emboss {
+        /// 0.1..=3.0 emboss relief strength
+        strength: f32,
+    },
+    FilmGrain {
+        /// 0.0..=1.0 grain amplitude
+        amount: f32,
+        monochrome: bool,
+        animated: bool,
+    },
+    CrtScanlines {
+        /// 0.0..=1.0 scanline darkness
+        intensity: f32,
+        /// 0.1..=1.0 scanline density
+        density: f32,
+        /// 0.0..=1.0 subtle CRT screen barrel curvature
+        curvature: f32,
+    },
+    ChromaticAberration {
+        /// 0.0..=1.0 RGB split distance
+        offset: f32,
+        /// 0.0..=360.0 split direction angle
+        angle_deg: f32,
+    },
+    VhsGlitch {
+        /// 0.0..=1.0 overall glitch intensity
+        intensity: f32,
+        /// 0.1..=4.0 animation speed
+        speed: f32,
+        /// 0.0..=1.0 horizontal chroma smear / RGB split
+        color_bleed: f32,
+    },
+    Flip {
+        horizontal: bool,
+        vertical: bool,
+    },
+    Mirror {
+        mode: MirrorMode,
+    },
+    WaveRipple {
+        /// 0.0..=1.0 wave displacement amplitude
+        amplitude: f32,
+        /// 1.0..=24.0 spatial wave frequency
+        frequency: f32,
+        /// 0.0..=6.0 temporal wave animation speed
+        speed: f32,
+    },
+    Swirl {
+        /// -1.0..=1.0 twist angle & direction
+        strength: f32,
+        /// 0.1..=1.0 active swirl radius
+        radius: f32,
+    },
+    Fisheye {
+        /// -1.0 (pincushion) ..= 1.0 (fisheye barrel)
+        strength: f32,
+    },
+}
+
+impl VideoEffectParams {
+    pub fn kind(&self) -> VideoEffectKind {
+        match self {
+            Self::BrightnessContrast { .. } => VideoEffectKind::BrightnessContrast,
+            Self::ExposureGamma { .. } => VideoEffectKind::ExposureGamma,
+            Self::HueSaturation { .. } => VideoEffectKind::HueSaturation,
+            Self::ColorBalance { .. } => VideoEffectKind::ColorBalance,
+            Self::RgbChannels { .. } => VideoEffectKind::RgbChannels,
+            Self::Grayscale => VideoEffectKind::Grayscale,
+            Self::Sepia => VideoEffectKind::Sepia,
+            Self::Invert => VideoEffectKind::Invert,
+            Self::ColorTint { .. } => VideoEffectKind::ColorTint,
+            Self::Duotone { .. } => VideoEffectKind::Duotone,
+            Self::GaussianBlur { .. } => VideoEffectKind::GaussianBlur,
+            Self::Sharpen { .. } => VideoEffectKind::Sharpen,
+            Self::BloomGlow { .. } => VideoEffectKind::BloomGlow,
+            Self::Vignette { .. } => VideoEffectKind::Vignette,
+            Self::Pixelate { .. } => VideoEffectKind::Pixelate,
+            Self::Posterize { .. } => VideoEffectKind::Posterize,
+            Self::Solarize { .. } => VideoEffectKind::Solarize,
+            Self::EdgeDetect { .. } => VideoEffectKind::EdgeDetect,
+            Self::Emboss { .. } => VideoEffectKind::Emboss,
+            Self::FilmGrain { .. } => VideoEffectKind::FilmGrain,
+            Self::CrtScanlines { .. } => VideoEffectKind::CrtScanlines,
+            Self::ChromaticAberration { .. } => VideoEffectKind::ChromaticAberration,
+            Self::VhsGlitch { .. } => VideoEffectKind::VhsGlitch,
+            Self::Flip { .. } => VideoEffectKind::Flip,
+            Self::Mirror { .. } => VideoEffectKind::Mirror,
+            Self::WaveRipple { .. } => VideoEffectKind::WaveRipple,
+            Self::Swirl { .. } => VideoEffectKind::Swirl,
+            Self::Fisheye { .. } => VideoEffectKind::Fisheye,
+        }
+    }
+}
+
+fn default_effect_mix() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoEffect {
+    pub id: u64,
+    pub enabled: bool,
+    /// Wet/dry blend factor (`0.0` = bypass, `1.0` = full effect).
+    #[serde(default = "default_effect_mix")]
+    pub mix: f32,
+    pub params: VideoEffectParams,
+}
+
+impl VideoEffect {
+    pub fn new(id: u64, kind: VideoEffectKind) -> Self {
+        let default_mix = match kind {
+            VideoEffectKind::ColorTint => 0.40,
+            _ => 1.0,
+        };
+        Self {
+            id,
+            enabled: true,
+            mix: default_mix,
+            params: kind.default_params(),
+        }
+    }
+
+    pub fn with_params(id: u64, params: VideoEffectParams, mix: f32) -> Self {
+        Self {
+            id,
+            enabled: true,
+            mix: mix.clamp(0.0, 1.0),
+            params,
+        }
+    }
+
+    pub fn kind(&self) -> VideoEffectKind {
+        self.params.kind()
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.kind().label()
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        self.kind().short_label()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.mix > 1e-4
+    }
+
+    pub fn reset_to_defaults(&mut self) {
+        let kind = self.kind();
+        self.params = kind.default_params();
+        self.mix = match kind {
+            VideoEffectKind::ColorTint => 0.40,
+            _ => 1.0,
+        };
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EffectPreset {
+    CinematicTealOrange,
+    VintageFilm,
+    NoirBlackWhite,
+    CyberpunkNeon,
+    VhsTape,
+    DreamyGlow,
+    Retro8Bit,
+    ComicInk,
+}
+
+impl EffectPreset {
+    pub const ALL: &'static [EffectPreset] = &[
+        EffectPreset::CinematicTealOrange,
+        EffectPreset::VintageFilm,
+        EffectPreset::NoirBlackWhite,
+        EffectPreset::CyberpunkNeon,
+        EffectPreset::VhsTape,
+        EffectPreset::DreamyGlow,
+        EffectPreset::Retro8Bit,
+        EffectPreset::ComicInk,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CinematicTealOrange => "Cinematic",
+            Self::VintageFilm => "Vintage Film",
+            Self::NoirBlackWhite => "Noir B&W",
+            Self::CyberpunkNeon => "Cyberpunk",
+            Self::VhsTape => "VHS Tape",
+            Self::DreamyGlow => "Dreamy Glow",
+            Self::Retro8Bit => "Retro 8-Bit",
+            Self::ComicInk => "Comic Ink",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::CinematicTealOrange => "Teal & orange duotone lift, punchy contrast, and subtle vignette",
+            Self::VintageFilm => "Warm sepia fade, organic film grain, and soft dark corners",
+            Self::NoirBlackWhite => "High-contrast monochrome with film grain and dramatic vignette",
+            Self::CyberpunkNeon => "Vibrant neon glow, RGB split, and CRT scanlines",
+            Self::VhsTape => "Animated VHS glitch distortion, scanlines, chroma split, and grain",
+            Self::DreamyGlow => "Soft highlight bloom, warm color balance, and gentle lift",
+            Self::Retro8Bit => "Chunky mosaic pixels with posterized 6-level color palette",
+            Self::ComicInk => "Bold comic ink outlines with posterized vibrant colors",
+        }
+    }
+
+    pub fn build_effects(self, alloc_id: &mut dyn FnMut() -> u64) -> Vec<VideoEffect> {
+        match self {
+            Self::CinematicTealOrange => vec![
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::Duotone {
+                        shadow_color: [16, 54, 78],
+                        highlight_color: [255, 174, 96],
+                    },
+                    0.35,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::BrightnessContrast {
+                        brightness: 0.02,
+                        contrast: 0.22,
+                    },
+                    1.0,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::Vignette {
+                        intensity: 0.50,
+                        radius: 0.65,
+                        softness: 0.50,
+                    },
+                    1.0,
+                ),
+            ],
+            Self::VintageFilm => vec![
+                VideoEffect::with_params(alloc_id(), VideoEffectParams::Sepia, 0.55),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::ColorBalance {
+                        temperature: 0.25,
+                        tint: 0.06,
+                        vibrance: -0.15,
+                    },
+                    1.0,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::FilmGrain {
+                        amount: 0.26,
+                        monochrome: false,
+                        animated: true,
+                    },
+                    1.0,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::Vignette {
+                        intensity: 0.55,
+                        radius: 0.58,
+                        softness: 0.50,
+                    },
+                    1.0,
+                ),
+            ],
+            Self::NoirBlackWhite => vec![
+                VideoEffect::with_params(alloc_id(), VideoEffectParams::Grayscale, 1.0),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::BrightnessContrast {
+                        brightness: -0.02,
+                        contrast: 0.42,
+                    },
+                    1.0,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::FilmGrain {
+                        amount: 0.22,
+                        monochrome: true,
+                        animated: true,
+                    },
+                    1.0,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::Vignette {
+                        intensity: 0.72,
+                        radius: 0.52,
+                        softness: 0.45,
+                    },
+                    1.0,
+                ),
+            ],
+            Self::CyberpunkNeon => vec![
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::HueSaturation {
+                        hue_deg: -12.0,
+                        saturation: 0.48,
+                        lightness: 0.0,
+                    },
+                    1.0,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::BloomGlow {
+                        threshold: 0.55,
+                        intensity: 0.75,
+                        radius: 0.35,
+                    },
+                    1.0,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::ChromaticAberration {
+                        offset: 0.32,
+                        angle_deg: 0.0,
+                    },
+                    0.85,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::CrtScanlines {
+                        intensity: 0.30,
+                        density: 0.60,
+                        curvature: 0.08,
+                    },
+                    1.0,
+                ),
+            ],
+            Self::VhsTape => vec![
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::VhsGlitch {
+                        intensity: 0.48,
+                        speed: 1.2,
+                        color_bleed: 0.45,
+                    },
+                    1.0,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::CrtScanlines {
+                        intensity: 0.38,
+                        density: 0.55,
+                        curvature: 0.10,
+                    },
+                    1.0,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::FilmGrain {
+                        amount: 0.28,
+                        monochrome: false,
+                        animated: true,
+                    },
+                    1.0,
+                ),
+            ],
+            Self::DreamyGlow => vec![
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::BloomGlow {
+                        threshold: 0.48,
+                        intensity: 0.85,
+                        radius: 0.48,
+                    },
+                    1.0,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::ColorBalance {
+                        temperature: 0.22,
+                        tint: 0.12,
+                        vibrance: 0.15,
+                    },
+                    0.85,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::BrightnessContrast {
+                        brightness: 0.06,
+                        contrast: -0.08,
+                    },
+                    1.0,
+                ),
+            ],
+            Self::Retro8Bit => vec![
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::Pixelate { block_size: 0.28 },
+                    1.0,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::Posterize { levels: 6 },
+                    1.0,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::HueSaturation {
+                        hue_deg: 0.0,
+                        saturation: 0.28,
+                        lightness: 0.0,
+                    },
+                    1.0,
+                ),
+            ],
+            Self::ComicInk => vec![
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::Posterize { levels: 5 },
+                    0.85,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::HueSaturation {
+                        hue_deg: 0.0,
+                        saturation: 0.35,
+                        lightness: 0.02,
+                    },
+                    1.0,
+                ),
+                VideoEffect::with_params(
+                    alloc_id(),
+                    VideoEffectParams::EdgeDetect {
+                        strength: 1.25,
+                        overlay: true,
+                    },
+                    0.85,
+                ),
+            ],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioProperties {
     /// Gain multiplier (0.0 ..= 2.0, default 1.0)
@@ -999,6 +1824,8 @@ pub struct Clip {
     pub transition_out: ClipTransition,
     #[serde(default)]
     pub chroma_key: ChromaKeyFilter,
+    #[serde(default)]
+    pub effects: Vec<VideoEffect>,
     pub content: ClipContent,
 }
 
@@ -1009,6 +1836,16 @@ impl Clip {
             self.content,
             ClipContent::Video { .. } | ClipContent::Image { .. }
         )
+    }
+
+    /// Returns true if this clip has at least one enabled video effect with non-zero mix.
+    pub fn has_active_effects(&self) -> bool {
+        self.effects.iter().any(|e| e.is_active())
+    }
+
+    /// Number of active video effects on this clip.
+    pub fn active_effect_count(&self) -> usize {
+        self.effects.iter().filter(|e| e.is_active()).count()
     }
 
     pub fn end_time(&self) -> f64 {

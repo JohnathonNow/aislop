@@ -13,9 +13,10 @@ use crate::export::ExportProgress;
 use crate::media::MediaCache;
 use crate::model::{
     AssetId, AudioProperties, ChromaKeyFilter, Clip, ClipContent, ClipId, ClipTransition,
-    DrawingProperties, DrawingStroke, DrawingTool, Easing, ExportFormat, ExportSettings, MediaKind,
-    MotionKeyframe, Project, ResolutionPreset, SceneGroupId, TextProperties, TrackKind, Transform,
-    TransitionKind, UndoHistory,
+    DrawingProperties, DrawingStroke, DrawingTool, Easing, EffectPreset, ExportFormat,
+    ExportSettings, MediaKind, MotionKeyframe, Project, ResolutionPreset, SceneGroupId,
+    TextProperties, TrackKind, Transform, TransitionKind, UndoHistory, VideoEffect,
+    VideoEffectKind,
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -163,6 +164,7 @@ pub struct EditorApp {
     /// When set, clicking on the preview canvas samples the un-keyed RGB color of this clip for chromakey.
     pub chroma_picker_clip: Option<ClipId>,
     pub default_transition_duration: f64,
+    pub effect_search_query: String,
     pub canvas_mode: CanvasMode,
     pub auto_keyframe_on_drag: bool,
     pub default_easing: Easing,
@@ -258,6 +260,7 @@ impl EditorApp {
             selected_scene_group: None,
             chroma_picker_clip: None,
             default_transition_duration: 0.75,
+            effect_search_query: String::new(),
             canvas_mode: CanvasMode::SelectAndMove,
             auto_keyframe_on_drag: true,
             default_easing: Easing::EaseInOut,
@@ -853,6 +856,7 @@ impl EditorApp {
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
             chroma_key: ChromaKeyFilter::default(),
+            effects: Vec::new(),
             content,
         };
         self.project.add_clip_to_track(target_track, clip);
@@ -885,6 +889,7 @@ impl EditorApp {
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
             chroma_key: ChromaKeyFilter::default(),
+            effects: Vec::new(),
             content,
         };
         self.project.add_clip_to_track(track_id, clip);
@@ -914,6 +919,7 @@ impl EditorApp {
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
             chroma_key: ChromaKeyFilter::default(),
+            effects: Vec::new(),
             content,
         };
         self.project.add_clip_to_track(track_id, clip);
@@ -999,6 +1005,7 @@ impl EditorApp {
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
             chroma_key: ChromaKeyFilter::green_screen(),
+            effects: Vec::new(),
             content: ClipContent::Video {
                 asset_id,
                 audio: AudioProperties::default(),
@@ -1011,6 +1018,61 @@ impl EditorApp {
         self.dirty_preview = true;
         self.status_toast =
             "Added Sample Green-Screen Video with Chroma Key enabled (tune in Inspector!).".into();
+    }
+
+    pub fn add_effect_to_clip(&mut self, clip_id: ClipId, kind: VideoEffectKind) {
+        let is_visual = self
+            .project
+            .find_clip(clip_id)
+            .map(|(_, c)| c.is_visual())
+            .unwrap_or(false);
+        if !is_visual {
+            self.status_toast = "Video effects can only be applied to visual clips.".into();
+            return;
+        }
+        self.push_undo();
+        let eff_id = self.project.alloc_id();
+        if let Some((_, clip)) = self.project.find_clip_mut(clip_id) {
+            clip.effects.push(VideoEffect::new(eff_id, kind));
+        }
+        self.dirty_preview = true;
+        self.status_toast = format!("Added '{}' effect to selected clip.", kind.label());
+    }
+
+    pub fn apply_effect_preset_to_clip(&mut self, clip_id: ClipId, preset: EffectPreset) {
+        let is_visual = self
+            .project
+            .find_clip(clip_id)
+            .map(|(_, c)| c.is_visual())
+            .unwrap_or(false);
+        if !is_visual {
+            self.status_toast = "Effect presets can only be applied to visual clips.".into();
+            return;
+        }
+        self.push_undo();
+        let effects = preset.build_effects(&mut || self.project.alloc_id());
+        if let Some((_, clip)) = self.project.find_clip_mut(clip_id) {
+            clip.effects = effects;
+        }
+        self.dirty_preview = true;
+        self.status_toast = format!("Applied '{}' look preset to selected clip.", preset.label());
+    }
+
+    pub fn clear_clip_effects(&mut self, clip_id: ClipId) {
+        let had_any = self
+            .project
+            .find_clip(clip_id)
+            .map(|(_, c)| !c.effects.is_empty())
+            .unwrap_or(false);
+        if !had_any {
+            return;
+        }
+        self.push_undo();
+        if let Some((_, clip)) = self.project.find_clip_mut(clip_id) {
+            clip.effects.clear();
+        }
+        self.dirty_preview = true;
+        self.status_toast = "Cleared video effects on selected clip.".into();
     }
 
     fn start_export(&mut self) {
@@ -1922,6 +1984,7 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             transition_in: ClipTransition::new(TransitionKind::CrossDissolve, 0.6),
             transition_out: ClipTransition::default(),
             chroma_key: ChromaKeyFilter::default(),
+            effects: Vec::new(),
             content: ClipContent::Video {
                 asset_id: bg_asset_id,
                 audio: AudioProperties::default(),
@@ -1943,6 +2006,7 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             transition_in: ClipTransition::new(TransitionKind::IrisCircle, 0.9),
             transition_out: ClipTransition::new(TransitionKind::DipToBlack, 0.7),
             chroma_key: ChromaKeyFilter::default(),
+            effects: Vec::new(),
             content: ClipContent::Video {
                 asset_id: bg_asset_id,
                 audio: AudioProperties::default(),
@@ -2022,6 +2086,7 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             transition_in: ClipTransition::new(TransitionKind::ZoomIn, 0.5),
             transition_out: ClipTransition::new(TransitionKind::ZoomOut, 0.5),
             chroma_key: ChromaKeyFilter::default(),
+            effects: Vec::new(),
             content: ClipContent::Image {
                 asset_id: sticker_asset_id,
             },
@@ -2051,6 +2116,7 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             transition_in: ClipTransition::new(TransitionKind::SlideDown, 0.6),
             transition_out: ClipTransition::new(TransitionKind::CrossDissolve, 0.5),
             chroma_key: ChromaKeyFilter::default(),
+            effects: Vec::new(),
             content: ClipContent::Text(TextProperties {
                 text: "Rust Graphical Video Editor\nPress 'Record Mouse' to trace live!".to_string(),
                 font_name: if cfg!(target_arch = "wasm32") {
@@ -2087,6 +2153,7 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             transition_in: ClipTransition::new(TransitionKind::WipeRight, 0.6),
             transition_out: ClipTransition::default(),
             chroma_key: ChromaKeyFilter::default(),
+            effects: Vec::new(),
             content: ClipContent::Drawing(DrawingProperties {
                 strokes: vec![
                     DrawingStroke {
@@ -2130,6 +2197,7 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
             chroma_key: ChromaKeyFilter::default(),
+            effects: Vec::new(),
             content: ClipContent::Audio {
                 asset_id: audio_asset_id,
                 audio: AudioProperties {

@@ -2,7 +2,9 @@ use crate::media::{
     SUPPORTED_AUDIO_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_MEDIA_EXTENSIONS,
     SUPPORTED_VIDEO_EXTENSIONS,
 };
-use crate::model::{ClipTransition, DrawingTool, MediaKind, TransitionKind};
+use crate::model::{
+    ClipTransition, DrawingTool, EffectPreset, MediaKind, TransitionKind, VideoEffectKind,
+};
 use crate::ui::{CanvasMode, EditorApp};
 use eframe::egui;
 #[cfg(not(target_arch = "wasm32"))]
@@ -216,6 +218,106 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
                 kind.label(),
                 if is_in { "In" } else { "Out" }
             );
+        }
+    });
+
+    ui.separator();
+
+    // Video Filters & Effects Library browser
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Filters & Effects Library")
+            .strong()
+            .color(egui::Color32::from_rgb(255, 200, 95)),
+    )
+    .default_open(false)
+    .show(ui, |ui| {
+        let selected_visual = app.selected_clip.filter(|&cid| {
+            app.project
+                .find_clip(cid)
+                .map(|(_, c)| c.is_visual())
+                .unwrap_or(false)
+        });
+        if selected_visual.is_none() {
+            ui.label(
+                egui::RichText::new("Select a visual clip to add filters & effects.")
+                    .small()
+                    .weak(),
+            );
+        }
+
+        ui.label(egui::RichText::new("Look Presets:").small().strong().weak());
+        let mut preset_req: Option<EffectPreset> = None;
+        ui.horizontal_wrapped(|ui| {
+            for &preset in EffectPreset::ALL {
+                if ui
+                    .add_enabled(
+                        selected_visual.is_some(),
+                        egui::Button::new(preset.label()).small(),
+                    )
+                    .on_hover_text(preset.description())
+                    .clicked()
+                {
+                    preset_req = Some(preset);
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.effect_search_query)
+                    .hint_text("Filter effects...")
+                    .desired_width((ui.available_width() - 28.0).max(60.0)),
+            );
+            if !app.effect_search_query.is_empty() && ui.small_button("×").clicked() {
+                app.effect_search_query.clear();
+            }
+        });
+
+        let query = app.effect_search_query.trim().to_ascii_lowercase();
+        let mut add_fx_req: Option<VideoEffectKind> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("effects_lib_scroll")
+            .max_height(210.0)
+            .show(ui, |ui| {
+                let mut last_cat = "";
+                for &kind in VideoEffectKind::ALL {
+                    if !query.is_empty()
+                        && !kind.label().to_ascii_lowercase().contains(&query)
+                        && !kind.category().to_ascii_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    let cat = kind.category();
+                    if cat != last_cat {
+                        if !last_cat.is_empty() {
+                            ui.add_space(3.0);
+                        }
+                        ui.label(egui::RichText::new(cat).small().strong().weak());
+                        last_cat = cat;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(kind.label()).small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    selected_visual.is_some(),
+                                    egui::Button::new("+ Add").small(),
+                                )
+                                .clicked()
+                            {
+                                add_fx_req = Some(kind);
+                            }
+                        });
+                    });
+                }
+            });
+
+        if let (Some(cid), Some(preset)) = (selected_visual, preset_req) {
+            app.apply_effect_preset_to_clip(cid, preset);
+        }
+        if let (Some(cid), Some(kind)) = (selected_visual, add_fx_req) {
+            app.add_effect_to_clip(cid, kind);
         }
     });
 

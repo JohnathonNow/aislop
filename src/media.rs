@@ -125,6 +125,12 @@ impl RgbaFrame {
             self.data[idx + 3],
         ]
     }
+
+    #[inline]
+    pub fn set_pixel(&mut self, x: u32, y: u32, rgba: [u8; 4]) {
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        self.data[idx..idx + 4].copy_from_slice(&rgba);
+    }
 }
 
 #[derive(Debug, Clone)]

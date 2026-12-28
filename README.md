@@ -13,6 +13,14 @@ A cross-platform graphical non-linear video editor written in Rust for **Linux**
 - **Visual Transitions (In / Out & Clip-to-Clip)**
   - 22 built-in transitions across 6 categories: **Fade & Dip** (Cross Dissolve, Dip to Black, Dip to White), **Directional Wipes** (Left, Right, Up, Down), **Slides & Pushes** (Slide Left/Right/Up/Down, Push Left/Right), **Zoom & Spin** (Zoom In, Zoom Out, Spin & Zoom), **Geometric Reveals** (Iris Circle, Clock Wipe, Barn Doors, Venetian Blinds), and **Stylized** (Pixelate, Digital Glitch).
   - Works seamlessly on standalone clip intros/outros and adjacent/overlapping same-track clips, with configurable duration, easing, quick presets, timeline right-click menu, and a categorized Transitions Library.
+- **Video Filters & Effects Stack (28 Effects & 8 Look Presets)**
+  - Stackable, reorderable per-clip video effects with live preview, per-effect wet/dry **Mix** sliders, bypass toggles, reset controls, timeline **`FX` / `FX×N`** badges, right-click quick menus, batch scene look presets, and a searchable **Filters & Effects Library** across 5 categories:
+    - **Color & Tone**: Brightness & Contrast, Exposure & Gamma, Hue/Saturation/Lightness, Color Temp/Tint/Vibrance, RGB Channel Mixer, Grayscale (B&W), Sepia, Invert, Color Tint, Duotone Gradient Map.
+    - **Blur & Sharpen**: Soft Blur (premultiplied-alpha Gaussian approximation), Sharpen (Unsharp Mask), Bloom / Highlight Glow.
+    - **Stylize & Artistic**: Vignette, Pixelate / Mosaic, Posterize, Solarize, Edge Detect / Comic Ink, Emboss Relief.
+    - **Retro & Glitch**: Film Grain (animated or static, mono or color), CRT Scanlines (with optional curvature), Chromatic Aberration (RGB Split), VHS / Digital Glitch.
+    - **Distort & Transform**: Flip Horizontal/Vertical, Mirror / Quad Kaleidoscope, Wave / Ripple Distort, Swirl / Twirl, Fisheye / Pincushion Lens.
+  - One-click multi-effect **Look Presets**: **Cinematic**, **Vintage Film**, **Noir B&W**, **Cyberpunk**, **VHS Tape**, **Dreamy Glow**, **Retro 8-Bit**, and **Comic Ink**.
 - **Chroma Key (Green Screen) Filter**
   - Real-time YCbCr chromakey filtering for video and image clips with configurable **Key Color** (plus live **Preview Eyedropper** color picker), **Similarity**, **Smoothness**, **Spill Suppression** (hue-projected despill), **Luma Sensitivity**, **Edge Feathering**, and **Invert Mask**.
   - One-click presets (**Green**, **Studio Green**, **Blue**, **Magenta**, **Black/White Luma**), timeline `KEY` badge & context-menu toggle, and a built-in **`+ Sample Green-Screen Video`** generator for instant testing.

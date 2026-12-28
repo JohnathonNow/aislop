@@ -1,5 +1,6 @@
 use crate::model::{
-    ClipContent, ClipId, ClipTransition, SceneGroupId, TrackId, TrackKind, TransitionKind,
+    ClipContent, ClipId, ClipTransition, EffectPreset, SceneGroupId, TrackId, TrackKind,
+    TransitionKind, VideoEffectKind,
 };
 use crate::ui::EditorApp;
 use eframe::egui;
@@ -57,6 +58,9 @@ enum PendingTimelineAction {
         kind: TransitionKind,
     },
     ToggleChromaKey(ClipId),
+    AddClipEffect(ClipId, VideoEffectKind),
+    ApplyClipPreset(ClipId, EffectPreset),
+    ClearClipEffects(ClipId),
     SplitClip(ClipId),
     DeleteClip(ClipId),
 }
@@ -1080,14 +1084,16 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 }
                             }
 
-                            // Draw KEY badge on clips with Chroma Key active
+                            // Draw KEY and FX badges on top-right of clips
+                            let mut badge_right_x = clip_rect.max.x - 4.0;
                             if clip.supports_chroma_key()
                                 && clip.chroma_key.enabled
                                 && clip_rect.width() >= 44.0
                             {
+                                let badge_w = 28.0;
                                 let badge = egui::Rect::from_min_size(
-                                    egui::pos2(clip_rect.max.x - 32.0, clip_rect.min.y + 3.0),
-                                    egui::vec2(28.0, 13.0),
+                                    egui::pos2(badge_right_x - badge_w, clip_rect.min.y + 3.0),
+                                    egui::vec2(badge_w, 13.0),
                                 );
                                 painter.rect_filled(
                                     badge,
@@ -1101,6 +1107,35 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                     egui::FontId::proportional(9.0),
                                     egui::Color32::from_rgb(125, 250, 165),
                                 );
+                                badge_right_x -= badge_w + 3.0;
+                            }
+                            let active_fx_count = clip.active_effect_count();
+                            if clip.is_visual() && active_fx_count > 0 && clip_rect.width() >= 48.0
+                            {
+                                let fx_text = if active_fx_count == 1 {
+                                    "FX".to_string()
+                                } else {
+                                    format!("FX×{active_fx_count}")
+                                };
+                                let badge_w = if active_fx_count == 1 { 22.0 } else { 34.0 };
+                                if badge_right_x - badge_w >= clip_rect.min.x + 12.0 {
+                                    let badge = egui::Rect::from_min_size(
+                                        egui::pos2(badge_right_x - badge_w, clip_rect.min.y + 3.0),
+                                        egui::vec2(badge_w, 13.0),
+                                    );
+                                    painter.rect_filled(
+                                        badge,
+                                        3.0,
+                                        egui::Color32::from_rgba_unmultiplied(82, 54, 14, 230),
+                                    );
+                                    painter.text(
+                                        badge.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        fx_text,
+                                        egui::FontId::proportional(9.0),
+                                        egui::Color32::from_rgb(255, 210, 105),
+                                    );
+                                }
                             }
 
                             // Clip border
@@ -1163,6 +1198,15 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         clip.chroma_key.similarity, clip.chroma_key.smoothness
                                     ));
                                 }
+                                if clip.has_active_effects() {
+                                    let names: Vec<&str> = clip
+                                        .effects
+                                        .iter()
+                                        .filter(|e| e.is_active())
+                                        .map(|e| e.short_label())
+                                        .collect();
+                                    tip.push_str(&format!("\nEffects: {}", names.join(" → ")));
+                                }
                                 if let ClipContent::Drawing(props) = &clip.content {
                                     if props.has_recorded_timing() {
                                         tip.push_str(&format!(
@@ -1207,6 +1251,64 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         }
                                     });
                                     ui.separator();
+                                    ui.menu_button("Video Filters & Effects", |ui| {
+                                        ui.menu_button("Look Presets", |ui| {
+                                            for &preset in EffectPreset::ALL {
+                                                if ui
+                                                    .button(preset.label())
+                                                    .on_hover_text(preset.description())
+                                                    .clicked()
+                                                {
+                                                    pending_actions.push(
+                                                        PendingTimelineAction::ApplyClipPreset(
+                                                            clip.id, preset,
+                                                        ),
+                                                    );
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+                                        ui.menu_button("Add Effect", |ui| {
+                                            for &kind in &[
+                                                VideoEffectKind::BrightnessContrast,
+                                                VideoEffectKind::HueSaturation,
+                                                VideoEffectKind::Grayscale,
+                                                VideoEffectKind::Sepia,
+                                                VideoEffectKind::GaussianBlur,
+                                                VideoEffectKind::Sharpen,
+                                                VideoEffectKind::BloomGlow,
+                                                VideoEffectKind::Vignette,
+                                                VideoEffectKind::Pixelate,
+                                                VideoEffectKind::FilmGrain,
+                                                VideoEffectKind::CrtScanlines,
+                                                VideoEffectKind::ChromaticAberration,
+                                                VideoEffectKind::VhsGlitch,
+                                                VideoEffectKind::Mirror,
+                                                VideoEffectKind::WaveRipple,
+                                                VideoEffectKind::Fisheye,
+                                            ] {
+                                                if ui.button(kind.label()).clicked() {
+                                                    pending_actions.push(
+                                                        PendingTimelineAction::AddClipEffect(
+                                                            clip.id, kind,
+                                                        ),
+                                                    );
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+                                        if !clip.effects.is_empty() {
+                                            ui.separator();
+                                            if ui.button("Clear All Effects").clicked() {
+                                                pending_actions.push(
+                                                    PendingTimelineAction::ClearClipEffects(
+                                                        clip.id,
+                                                    ),
+                                                );
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
                                     if clip.supports_chroma_key() {
                                         let ck_label = if clip.chroma_key.enabled {
                                             "Disable Chroma Key"
@@ -1467,6 +1569,15 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                     }
                 }
                 app.dirty_preview = true;
+            }
+            PendingTimelineAction::AddClipEffect(cid, kind) => {
+                app.add_effect_to_clip(cid, kind);
+            }
+            PendingTimelineAction::ApplyClipPreset(cid, preset) => {
+                app.apply_effect_preset_to_clip(cid, preset);
+            }
+            PendingTimelineAction::ClearClipEffects(cid) => {
+                app.clear_clip_effects(cid);
             }
             PendingTimelineAction::SplitClip(cid) => {
                 app.push_undo();

@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod compositor;
+pub mod effects;
 pub mod export;
 pub mod media;
 pub mod model;

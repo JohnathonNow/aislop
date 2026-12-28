@@ -29,6 +29,7 @@ fn test_keyframe_motion_and_mouse_path_processing() {
         transition_in: ClipTransition::default(),
         transition_out: ClipTransition::default(),
         chroma_key: ChromaKeyFilter::default(),
+        effects: Vec::new(),
         content: ClipContent::Image { asset_id: 10 },
     };
 
@@ -108,6 +109,7 @@ fn test_clip_split_preserves_keyframes_and_timing() {
             transition_in: ClipTransition::new(TransitionKind::CrossDissolve, 0.5),
             transition_out: ClipTransition::new(TransitionKind::DipToBlack, 0.5),
             chroma_key: ChromaKeyFilter::default(),
+        effects: Vec::new(),
             content: ClipContent::Text(TextProperties::default()),
         },
     );
@@ -149,6 +151,7 @@ fn test_compositor_renders_video_moving_image_text_and_drawings_at_multiple_reso
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
             chroma_key: ChromaKeyFilter::default(),
+        effects: Vec::new(),
             content: ClipContent::Drawing(DrawingProperties {
                 strokes: vec![
                     DrawingStroke {
@@ -687,6 +690,7 @@ fn test_timed_drawing_recording_replay_speed_undo_and_split() {
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
             chroma_key: ChromaKeyFilter::default(),
+        effects: Vec::new(),
             content: ClipContent::Drawing(DrawingProperties {
                 strokes: vec![DrawingStroke {
                     tool: DrawingTool::Freehand,
@@ -964,6 +968,7 @@ fn test_chromakey_filter_despill_feather_compositing_eyedropper_and_persistence(
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
             chroma_key: ChromaKeyFilter::default(),
+        effects: Vec::new(),
             content: ClipContent::Image {
                 asset_id: bg_asset_id,
             },
@@ -984,6 +989,7 @@ fn test_chromakey_filter_despill_feather_compositing_eyedropper_and_persistence(
             transition_in: ClipTransition::default(),
             transition_out: ClipTransition::default(),
             chroma_key: ChromaKeyFilter::green_screen(),
+            effects: Vec::new(),
             content: ClipContent::Video {
                 asset_id: gs_asset_id,
                 audio: AudioProperties::default(),
@@ -1358,4 +1364,315 @@ fn test_extended_media_import_formats_mp4_mov_y4m_mjpeg_images_and_aiff() {
     assert!((aiff_asset.duration - 0.1).abs() < 0.02);
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_video_filters_and_effects_engine_presets_compositor_and_persistence() {
+    use rust_video_editor::effects::{apply_single_effect, apply_video_effects};
+    use rust_video_editor::model::{EffectPreset, MirrorMode, VideoEffect, VideoEffectKind, VideoEffectParams};
+    use rust_video_editor::ui::EditorApp;
+
+    // Create a colorful, high-contrast 64x48 synthetic test frame with gradients, bright box, and stripes
+    let make_test_frame = || -> RgbaFrame {
+        let mut f = RgbaFrame::new(64, 48, [0, 0, 0, 255]);
+        for y in 0..48u32 {
+            for x in 0..64u32 {
+                let mut r = ((x * 4) as u8).saturating_add(10);
+                let mut g = ((y * 5) as u8).saturating_add(15);
+                let mut b = (220u32.saturating_sub(x * 3)) as u8;
+                // Bright white square in upper-left quadrant for bloom/edge/flip/mirror assertions
+                if (6..18).contains(&x) && (6..18).contains(&y) {
+                    r = 250;
+                    g = 245;
+                    b = 240;
+                }
+                // Dark crimson stripe on the right
+                if (44..56).contains(&x) && (20..40).contains(&y) {
+                    r = 190;
+                    g = 25;
+                    b = 35;
+                }
+                f.set_pixel(x, y, [r, g, b, 255]);
+            }
+        }
+        f
+    };
+
+    let base = make_test_frame();
+
+    // 1. Every single VideoEffectKind renders cleanly, respects enabled/mix bypass, and modifies pixels
+    for (idx, &kind) in VideoEffectKind::ALL.iter().enumerate() {
+        let mut eff = VideoEffect::new(idx as u64 + 1, kind);
+        // RgbChannels defaults to neutral (1,1,1); tweak one channel so it visibly changes the frame
+        if let VideoEffectParams::RgbChannels { red, .. } = &mut eff.params {
+            *red = 1.6;
+        }
+
+        // Disabled effect must be a no-op
+        let mut disabled_eff = eff.clone();
+        disabled_eff.enabled = false;
+        let mut f_disabled = base.clone();
+        apply_single_effect(&mut f_disabled, &disabled_eff, 1.25);
+        assert_eq!(
+            f_disabled.data, base.data,
+            "Disabled effect {kind:?} should not alter frame"
+        );
+
+        // Zero-mix effect must be a no-op
+        let mut zero_mix = eff.clone();
+        zero_mix.mix = 0.0;
+        let mut f_zero = base.clone();
+        apply_single_effect(&mut f_zero, &zero_mix, 1.25);
+        assert_eq!(
+            f_zero.data, base.data,
+            "Zero-mix effect {kind:?} should not alter frame"
+        );
+
+        // Full effect must alter pixels and preserve dimensions
+        let mut f_full = base.clone();
+        apply_single_effect(&mut f_full, &eff, 1.25);
+        assert_eq!((f_full.width, f_full.height), (64, 48));
+        assert_ne!(
+            f_full.data, base.data,
+            "Active effect {kind:?} should visually change the test frame"
+        );
+
+        // Half mix should differ from both base and full (for continuous effects)
+        let mut half_eff = eff.clone();
+        half_eff.mix = 0.5;
+        let mut f_half = base.clone();
+        apply_single_effect(&mut f_half, &half_eff, 1.25);
+        assert_ne!(
+            f_half.data, base.data,
+            "Half-mix effect {kind:?} should differ from base"
+        );
+    }
+
+    // 2. Semantic correctness checks for core filters
+    // Grayscale produces R == G == B on every opaque pixel
+    {
+        let mut f = base.clone();
+        apply_single_effect(&mut f, &VideoEffect::new(1, VideoEffectKind::Grayscale), 0.0);
+        for px in f.data.chunks_exact(4) {
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+            assert_eq!(px[3], 255);
+        }
+    }
+
+    // Invert twice returns original pixels
+    {
+        let mut f = base.clone();
+        let inv = VideoEffect::new(2, VideoEffectKind::Invert);
+        apply_single_effect(&mut f, &inv, 0.0);
+        assert_eq!(f.get_pixel(10, 10)[0], 255 - base.get_pixel(10, 10)[0]);
+        apply_single_effect(&mut f, &inv, 0.0);
+        assert_eq!(f.data, base.data);
+    }
+
+    // Horizontal Flip moves pixel (10, 10) to (63 - 10, 10)
+    {
+        let mut f = base.clone();
+        apply_single_effect(
+            &mut f,
+            &VideoEffect::with_params(
+                3,
+                VideoEffectParams::Flip {
+                    horizontal: true,
+                    vertical: false,
+                },
+                1.0,
+            ),
+            0.0,
+        );
+        assert_eq!(f.get_pixel(53, 10), base.get_pixel(10, 10));
+    }
+
+    // Quad Mirror makes all 4 corners identical to top-left corner
+    {
+        let mut f = base.clone();
+        apply_single_effect(
+            &mut f,
+            &VideoEffect::with_params(
+                4,
+                VideoEffectParams::Mirror {
+                    mode: MirrorMode::Quad,
+                },
+                1.0,
+            ),
+            0.0,
+        );
+        let tl = f.get_pixel(4, 4);
+        assert_eq!(f.get_pixel(59, 4), tl);
+        assert_eq!(f.get_pixel(4, 43), tl);
+        assert_eq!(f.get_pixel(59, 43), tl);
+    }
+
+    // Vignette darkens corners significantly more than center
+    {
+        let mut f = RgbaFrame::new(64, 48, [200, 200, 200, 255]);
+        apply_single_effect(&mut f, &VideoEffect::new(5, VideoEffectKind::Vignette), 0.0);
+        let center_l = f.get_pixel(32, 24)[0];
+        let corner_l = f.get_pixel(0, 0)[0];
+        assert!(
+            center_l > corner_l + 60,
+            "Vignette center ({center_l}) should be much brighter than corner ({corner_l})"
+        );
+    }
+
+    // Animated FilmGrain & VhsGlitch change over time while static grain stays constant
+    {
+        let grain_anim = VideoEffect::with_params(
+            6,
+            VideoEffectParams::FilmGrain {
+                amount: 0.4,
+                monochrome: true,
+                animated: true,
+            },
+            1.0,
+        );
+        let mut g1 = base.clone();
+        let mut g2 = base.clone();
+        apply_single_effect(&mut g1, &grain_anim, 0.0);
+        apply_single_effect(&mut g2, &grain_anim, 1.0);
+        assert_ne!(g1.data, g2.data, "Animated film grain should vary with time");
+
+        let grain_static = VideoEffect::with_params(
+            7,
+            VideoEffectParams::FilmGrain {
+                amount: 0.4,
+                monochrome: true,
+                animated: false,
+            },
+            1.0,
+        );
+        let mut s1 = base.clone();
+        let mut s2 = base.clone();
+        apply_single_effect(&mut s1, &grain_static, 0.0);
+        apply_single_effect(&mut s2, &grain_static, 1.0);
+        assert_eq!(s1.data, s2.data, "Static film grain should be time-invariant");
+    }
+
+    // Alpha transparency preservation on point ops (transparent pixels remain alpha == 0)
+    {
+        let mut sticker = RgbaFrame::new(32, 32, [0, 0, 0, 0]);
+        for y in 8..24 {
+            for x in 8..24 {
+                sticker.set_pixel(x, y, [240, 120, 40, 255]);
+            }
+        }
+        let stack = vec![
+            VideoEffect::new(10, VideoEffectKind::HueSaturation),
+            VideoEffect::new(11, VideoEffectKind::Sepia),
+            VideoEffect::new(12, VideoEffectKind::BrightnessContrast),
+        ];
+        apply_video_effects(&mut sticker, &stack, 0.5);
+        assert_eq!(sticker.get_pixel(0, 0)[3], 0, "Transparent background must stay alpha=0");
+        assert_eq!(sticker.get_pixel(16, 16)[3], 255, "Opaque foreground must stay alpha=255");
+    }
+
+    // 3. All Look Presets build non-empty effect stacks and render cleanly
+    let mut next_id = 100u64;
+    for &preset in EffectPreset::ALL {
+        let effects = preset.build_effects(&mut || {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        assert!(
+            !effects.is_empty(),
+            "Preset {preset:?} should contain at least one effect"
+        );
+        let mut f = base.clone();
+        apply_video_effects(&mut f, &effects, 0.75);
+        assert_ne!(
+            f.data, base.data,
+            "Preset {preset:?} should visually transform the frame"
+        );
+    }
+
+    // 4. Full compositor pipeline: Video, Image, Text, and Drawing clips with effects + split + JSON persistence
+    let mut cache = MediaCache::new();
+    let (mut project, sticker_opt) = build_demo_project(&mut cache);
+    let fonts = FontRegistry::new();
+    let sticker_id = sticker_opt.expect("demo sticker");
+
+    let before_fx = render_frame(&project, &cache, &fonts, 2.0, 160, 90);
+
+    // Apply effects to background video, sticker image, text overlay, and drawing overlay
+    let fx_id_1 = project.alloc_id();
+    let fx_id_2 = project.alloc_id();
+    let fx_id_3 = project.alloc_id();
+    let fx_id_4 = project.alloc_id();
+
+    // Video 1 clip 0 (background)
+    project.tracks[0].clips[0]
+        .effects
+        .push(VideoEffect::new(fx_id_1, VideoEffectKind::Duotone));
+    // Sticker clip on Video 2
+    if let Some((_, c)) = project.find_clip_mut(sticker_id) {
+        c.effects
+            .push(VideoEffect::new(fx_id_2, VideoEffectKind::ChromaticAberration));
+    }
+    // Text & Drawing clips on Video 3
+    for clip in &mut project.tracks[2].clips {
+        let id = if matches!(clip.content, ClipContent::Text(_)) {
+            fx_id_3
+        } else {
+            fx_id_4
+        };
+        clip.effects
+            .push(VideoEffect::new(id, VideoEffectKind::BloomGlow));
+    }
+
+    let after_fx = render_frame(&project, &cache, &fonts, 2.0, 160, 90);
+    assert_ne!(
+        before_fx.data, after_fx.data,
+        "Applying video effects across visual layers must alter composited output"
+    );
+
+    // Clip splitting preserves effects stack on both halves
+    let right_id = project
+        .split_clip(sticker_id, 4.0)
+        .expect("splitting sticker clip should succeed");
+    let (_, left_c) = project.find_clip(sticker_id).unwrap();
+    let (_, right_c) = project.find_clip(right_id).unwrap();
+    assert_eq!(left_c.effects.len(), 1);
+    assert_eq!(left_c.effects, right_c.effects);
+
+    // JSON round-trip preserves effect stacks
+    let json = project.to_json_bytes().expect("serialize with effects");
+    let reloaded = Project::from_json_bytes(&json).expect("reload with effects");
+    let (_, reloaded_bg) = reloaded.find_clip(reloaded.tracks[0].clips[0].id).unwrap();
+    assert_eq!(reloaded_bg.effects.len(), 1);
+    assert_eq!(reloaded_bg.effects[0].kind(), VideoEffectKind::Duotone);
+
+    // Backwards-compatible JSON deserialization without `effects` field
+    let legacy_clip_json = r#"{
+        "id": 77,
+        "name": "Legacy Clip",
+        "start_time": 0.0,
+        "duration": 2.0,
+        "source_in": 0.0,
+        "transform": {"x":0.5,"y":0.5,"scale_x":1.0,"scale_y":1.0,"rotation_deg":0.0,"opacity":1.0},
+        "keyframes": [],
+        "mouse_track_armed": false,
+        "content": {"Image": {"asset_id": 1}}
+    }"#;
+    let legacy_clip: Clip =
+        serde_json::from_str(legacy_clip_json).expect("legacy clip without effects should parse");
+    assert!(legacy_clip.effects.is_empty());
+    assert!(!legacy_clip.has_active_effects());
+
+    // 5. EditorApp helper methods (add effect, apply preset, undo, clear)
+    let mut app = EditorApp::new(true);
+    let cid = app.selected_clip.expect("demo selects sticker");
+    app.add_effect_to_clip(cid, VideoEffectKind::Pixelate);
+    assert_eq!(app.project.find_clip(cid).unwrap().1.effects.len(), 1);
+
+    app.apply_effect_preset_to_clip(cid, EffectPreset::CyberpunkNeon);
+    assert!(app.project.find_clip(cid).unwrap().1.effects.len() >= 3);
+
+    app.clear_clip_effects(cid);
+    assert!(app.project.find_clip(cid).unwrap().1.effects.is_empty());
 }

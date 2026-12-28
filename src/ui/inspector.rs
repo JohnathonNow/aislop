@@ -1,6 +1,7 @@
 use crate::model::{
-    ChromaKeyFilter, ClipContent, ClipTransition, DrawingTool, Easing, SceneGroupId, TextAlign,
-    TrackKind, TransitionKind, SCENE_GROUP_PALETTE,
+    ChromaKeyFilter, ClipContent, ClipTransition, DrawingTool, Easing, EffectPreset, MirrorMode,
+    SceneGroupId, TextAlign, TrackKind, TransitionKind, VideoEffect, VideoEffectKind,
+    VideoEffectParams, SCENE_GROUP_PALETTE,
 };
 use crate::ui::{CanvasMode, EditorApp};
 use eframe::egui;
@@ -66,6 +67,9 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut record_draw_undo_requested = false;
     let mut record_draw_clear_requested = false;
     let mut toggle_chroma_picker = false;
+    let mut add_effect_req: Option<VideoEffectKind> = None;
+    let mut apply_preset_req: Option<EffectPreset> = None;
+    let mut clear_effects_req = false;
     let mut seek_to_time: Option<f64> = None;
 
     let playhead = app.playhead;
@@ -142,6 +146,206 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
             });
 
             ui.separator();
+
+            // Video Filters & Effects Stack for all visual clips
+            if clip.is_visual() {
+                let active_fx = clip.active_effect_count();
+                let total_fx = clip.effects.len();
+                let fx_color = if active_fx > 0 {
+                    egui::Color32::from_rgb(255, 200, 95)
+                } else {
+                    egui::Color32::from_rgb(210, 185, 145)
+                };
+                let fx_title = if active_fx > 0 {
+                    format!("Video Filters & Effects ({active_fx} active)")
+                } else if total_fx > 0 {
+                    format!("Video Filters & Effects ({total_fx} bypassed)")
+                } else {
+                    "Video Filters & Effects".to_string()
+                };
+                egui::CollapsingHeader::new(
+                    egui::RichText::new(fx_title).strong().color(fx_color),
+                )
+                .default_open(total_fx > 0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.menu_button("+ Add Effect", |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("inspector_add_effect_menu")
+                                .max_height(320.0)
+                                .show(ui, |ui| {
+                                    let mut last_cat = "";
+                                    for &kind in VideoEffectKind::ALL {
+                                        let cat = kind.category();
+                                        if cat != last_cat {
+                                            if !last_cat.is_empty() {
+                                                ui.separator();
+                                            }
+                                            ui.label(egui::RichText::new(cat).small().strong().weak());
+                                            last_cat = cat;
+                                        }
+                                        if ui.button(kind.label()).clicked() {
+                                            add_effect_req = Some(kind);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                        });
+
+                        ui.menu_button("Look Presets", |ui| {
+                            for &preset in EffectPreset::ALL {
+                                if ui
+                                    .button(preset.label())
+                                    .on_hover_text(preset.description())
+                                    .clicked()
+                                {
+                                    apply_preset_req = Some(preset);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+
+                        if !clip.effects.is_empty() {
+                            let all_enabled = clip.effects.iter().all(|e| e.enabled);
+                            let toggle_lbl = if all_enabled { "Bypass All" } else { "Enable All" };
+                            if ui.small_button(toggle_lbl).clicked() {
+                                let target = !all_enabled;
+                                for e in &mut clip.effects {
+                                    e.enabled = target;
+                                }
+                                changed = true;
+                            }
+                            if ui
+                                .small_button(
+                                    egui::RichText::new("Clear")
+                                        .color(egui::Color32::from_rgb(255, 130, 120)),
+                                )
+                                .clicked()
+                            {
+                                clear_effects_req = true;
+                            }
+                        }
+                    });
+
+                    if clip.effects.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "No effects added yet. Stack color grading, blur/glow, stylize, retro/glitch, or lens distortions.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                    } else {
+                        ui.add_space(4.0);
+                        let mut move_up: Option<usize> = None;
+                        let mut move_down: Option<usize> = None;
+                        let mut remove_idx: Option<usize> = None;
+                        let fx_len = clip.effects.len();
+
+                        for (idx, effect) in clip.effects.iter_mut().enumerate() {
+                            egui::Frame::group(ui.style())
+                                .fill(egui::Color32::from_rgb(28, 31, 40))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if ui.checkbox(&mut effect.enabled, "").changed() {
+                                            changed = true;
+                                        }
+                                        let lbl = egui::RichText::new(effect.label()).small().strong();
+                                        ui.label(if effect.enabled {
+                                            lbl.color(egui::Color32::from_rgb(255, 220, 135))
+                                        } else {
+                                            lbl.weak()
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button("×")
+                                                    .on_hover_text("Remove effect")
+                                                    .clicked()
+                                                {
+                                                    remove_idx = Some(idx);
+                                                }
+                                                if ui
+                                                    .small_button("↺")
+                                                    .on_hover_text("Reset parameters to defaults")
+                                                    .clicked()
+                                                {
+                                                    effect.reset_to_defaults();
+                                                    changed = true;
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        idx + 1 < fx_len,
+                                                        egui::Button::new("▼").small(),
+                                                    )
+                                                    .on_hover_text("Move effect down")
+                                                    .clicked()
+                                                {
+                                                    move_down = Some(idx);
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        idx > 0,
+                                                        egui::Button::new("▲").small(),
+                                                    )
+                                                    .on_hover_text("Move effect up")
+                                                    .clicked()
+                                                {
+                                                    move_up = Some(idx);
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    if effect.enabled {
+                                        if show_video_effect_params(ui, effect) {
+                                            changed = true;
+                                        }
+                                        ui.horizontal(|ui| {
+                                            let mix_label = match effect.params {
+                                                VideoEffectParams::Grayscale
+                                                | VideoEffectParams::Sepia
+                                                | VideoEffectParams::Invert => "Intensity:",
+                                                _ => "Mix:",
+                                            };
+                                            ui.label(egui::RichText::new(mix_label).small().weak());
+                                            let mut mix_pct = effect.mix * 100.0;
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(&mut mix_pct, 0.0..=100.0)
+                                                        .suffix("%")
+                                                        .fixed_decimals(0),
+                                                )
+                                                .changed()
+                                            {
+                                                effect.mix = (mix_pct / 100.0).clamp(0.0, 1.0);
+                                                changed = true;
+                                            }
+                                        });
+                                    }
+                                });
+                            ui.add_space(3.0);
+                        }
+
+                        if let Some(i) = move_up {
+                            if i > 0 {
+                                clip.effects.swap(i, i - 1);
+                                changed = true;
+                            }
+                        } else if let Some(i) = move_down {
+                            if i + 1 < clip.effects.len() {
+                                clip.effects.swap(i, i + 1);
+                                changed = true;
+                            }
+                        } else if let Some(i) = remove_idx {
+                            clip.effects.remove(i);
+                            changed = true;
+                        }
+                    }
+                });
+                ui.separator();
+            }
 
             // Chroma Key (Green Screen) Filter for Video & Image clips
             if clip.supports_chroma_key() {
@@ -1151,6 +1355,15 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     if record_draw_clear_requested {
         app.record_drawing_clear_op();
     }
+    if let Some(kind) = add_effect_req {
+        app.add_effect_to_clip(clip_id, kind);
+    }
+    if let Some(preset) = apply_preset_req {
+        app.apply_effect_preset_to_clip(clip_id, preset);
+    }
+    if clear_effects_req {
+        app.clear_clip_effects(clip_id);
+    }
     if toggle_chroma_picker {
         if app.chroma_picker_clip == Some(clip_id) {
             app.chroma_picker_clip = None;
@@ -1169,6 +1382,593 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                     .into();
         }
     }
+}
+
+fn show_video_effect_params(ui: &mut egui::Ui, effect: &mut VideoEffect) -> bool {
+    let mut changed = false;
+    let id_base = effect.id;
+
+    match &mut effect.params {
+        VideoEffectParams::BrightnessContrast {
+            brightness,
+            contrast,
+        } => {
+            egui::Grid::new(("fx_bc", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Brightness:").small());
+                    if ui
+                        .add(egui::Slider::new(brightness, -1.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Contrast:").small());
+                    if ui
+                        .add(egui::Slider::new(contrast, -1.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::ExposureGamma { exposure, gamma } => {
+            egui::Grid::new(("fx_eg", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Exposure:").small());
+                    if ui
+                        .add(
+                            egui::Slider::new(exposure, -2.0..=2.0)
+                                .suffix(" EV")
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Gamma:").small());
+                    if ui
+                        .add(egui::Slider::new(gamma, 0.20..=3.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::HueSaturation {
+            hue_deg,
+            saturation,
+            lightness,
+        } => {
+            egui::Grid::new(("fx_hsl", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Hue:").small());
+                    if ui
+                        .add(
+                            egui::Slider::new(hue_deg, -180.0..=180.0)
+                                .suffix("°")
+                                .fixed_decimals(0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Saturation:").small());
+                    if ui
+                        .add(egui::Slider::new(saturation, -1.0..=2.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Lightness:").small());
+                    if ui
+                        .add(egui::Slider::new(lightness, -1.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::ColorBalance {
+            temperature,
+            tint,
+            vibrance,
+        } => {
+            egui::Grid::new(("fx_cb", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Temp:").small());
+                    if ui
+                        .add(egui::Slider::new(temperature, -1.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Tint:").small());
+                    if ui
+                        .add(egui::Slider::new(tint, -1.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Vibrance:").small());
+                    if ui
+                        .add(egui::Slider::new(vibrance, -1.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::RgbChannels { red, green, blue } => {
+            egui::Grid::new(("fx_rgb", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Red:")
+                            .small()
+                            .color(egui::Color32::from_rgb(255, 120, 120)),
+                    );
+                    if ui
+                        .add(egui::Slider::new(red, 0.0..=2.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(
+                        egui::RichText::new("Green:")
+                            .small()
+                            .color(egui::Color32::from_rgb(120, 240, 145)),
+                    );
+                    if ui
+                        .add(egui::Slider::new(green, 0.0..=2.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(
+                        egui::RichText::new("Blue:")
+                            .small()
+                            .color(egui::Color32::from_rgb(120, 175, 255)),
+                    );
+                    if ui
+                        .add(egui::Slider::new(blue, 0.0..=2.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::Grayscale | VideoEffectParams::Sepia | VideoEffectParams::Invert => {}
+        VideoEffectParams::ColorTint { color } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Tint Color:").small());
+                if ui.color_edit_button_srgb(color).changed() {
+                    changed = true;
+                }
+            });
+        }
+        VideoEffectParams::Duotone {
+            shadow_color,
+            highlight_color,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Shadows:").small());
+                if ui.color_edit_button_srgb(shadow_color).changed() {
+                    changed = true;
+                }
+                ui.label(egui::RichText::new("Highlights:").small());
+                if ui.color_edit_button_srgb(highlight_color).changed() {
+                    changed = true;
+                }
+            });
+        }
+        VideoEffectParams::GaussianBlur { radius } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Radius:").small());
+                if ui
+                    .add(egui::Slider::new(radius, 0.0..=1.0).fixed_decimals(2))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        }
+        VideoEffectParams::Sharpen { amount, radius } => {
+            egui::Grid::new(("fx_sharp", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Amount:").small());
+                    if ui
+                        .add(egui::Slider::new(amount, 0.0..=2.5).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Radius:").small());
+                    if ui
+                        .add(egui::Slider::new(radius, 0.05..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::BloomGlow {
+            threshold,
+            intensity,
+            radius,
+        } => {
+            egui::Grid::new(("fx_bloom", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Threshold:").small());
+                    if ui
+                        .add(egui::Slider::new(threshold, 0.05..=0.95).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Intensity:").small());
+                    if ui
+                        .add(egui::Slider::new(intensity, 0.0..=2.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Spread:").small());
+                    if ui
+                        .add(egui::Slider::new(radius, 0.05..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::Vignette {
+            intensity,
+            radius,
+            softness,
+        } => {
+            egui::Grid::new(("fx_vig", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Strength:").small());
+                    if ui
+                        .add(egui::Slider::new(intensity, 0.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Radius:").small());
+                    if ui
+                        .add(egui::Slider::new(radius, 0.1..=1.2).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Softness:").small());
+                    if ui
+                        .add(egui::Slider::new(softness, 0.05..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::Pixelate { block_size } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Block Size:").small());
+                if ui
+                    .add(egui::Slider::new(block_size, 0.02..=1.0).fixed_decimals(2))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        }
+        VideoEffectParams::Posterize { levels } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Levels:").small());
+                if ui.add(egui::Slider::new(levels, 2..=16)).changed() {
+                    changed = true;
+                }
+            });
+        }
+        VideoEffectParams::Solarize { threshold } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Threshold:").small());
+                if ui
+                    .add(egui::Slider::new(threshold, 0.0..=1.0).fixed_decimals(2))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        }
+        VideoEffectParams::EdgeDetect { strength, overlay } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Strength:").small());
+                if ui
+                    .add(egui::Slider::new(strength, 0.1..=3.0).fixed_decimals(2))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            if ui
+                .checkbox(overlay, "Comic Ink Overlay (keep fill colors)")
+                .changed()
+            {
+                changed = true;
+            }
+        }
+        VideoEffectParams::Emboss { strength } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Strength:").small());
+                if ui
+                    .add(egui::Slider::new(strength, 0.1..=3.0).fixed_decimals(2))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        }
+        VideoEffectParams::FilmGrain {
+            amount,
+            monochrome,
+            animated,
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Amount:").small());
+                if ui
+                    .add(egui::Slider::new(amount, 0.0..=1.0).fixed_decimals(2))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.checkbox(monochrome, "Monochrome").changed() {
+                    changed = true;
+                }
+                if ui.checkbox(animated, "Animated").changed() {
+                    changed = true;
+                }
+            });
+        }
+        VideoEffectParams::CrtScanlines {
+            intensity,
+            density,
+            curvature,
+        } => {
+            egui::Grid::new(("fx_crt", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Intensity:").small());
+                    if ui
+                        .add(egui::Slider::new(intensity, 0.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Density:").small());
+                    if ui
+                        .add(egui::Slider::new(density, 0.1..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Curvature:").small());
+                    if ui
+                        .add(egui::Slider::new(curvature, 0.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::ChromaticAberration { offset, angle_deg } => {
+            egui::Grid::new(("fx_ca", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Offset:").small());
+                    if ui
+                        .add(egui::Slider::new(offset, 0.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Angle:").small());
+                    if ui
+                        .add(
+                            egui::Slider::new(angle_deg, 0.0..=360.0)
+                                .suffix("°")
+                                .fixed_decimals(0),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::VhsGlitch {
+            intensity,
+            speed,
+            color_bleed,
+        } => {
+            egui::Grid::new(("fx_vhs", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Intensity:").small());
+                    if ui
+                        .add(egui::Slider::new(intensity, 0.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Speed:").small());
+                    if ui
+                        .add(
+                            egui::Slider::new(speed, 0.1..=4.0)
+                                .suffix("x")
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Color Bleed:").small());
+                    if ui
+                        .add(egui::Slider::new(color_bleed, 0.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::Flip {
+            horizontal,
+            vertical,
+        } => {
+            ui.horizontal(|ui| {
+                if ui.checkbox(horizontal, "Horizontal").changed() {
+                    changed = true;
+                }
+                if ui.checkbox(vertical, "Vertical").changed() {
+                    changed = true;
+                }
+            });
+        }
+        VideoEffectParams::Mirror { mode } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Mode:").small());
+                egui::ComboBox::from_id_salt(("fx_mirror", id_base))
+                    .selected_text(mode.label())
+                    .width(145.0)
+                    .show_ui(ui, |ui| {
+                        for &m in MirrorMode::ALL {
+                            if ui.selectable_value(mode, m, m.label()).clicked() {
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+        }
+        VideoEffectParams::WaveRipple {
+            amplitude,
+            frequency,
+            speed,
+        } => {
+            egui::Grid::new(("fx_wave", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Amplitude:").small());
+                    if ui
+                        .add(egui::Slider::new(amplitude, 0.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Frequency:").small());
+                    if ui
+                        .add(egui::Slider::new(frequency, 1.0..=24.0).fixed_decimals(1))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Speed:").small());
+                    if ui
+                        .add(egui::Slider::new(speed, 0.0..=6.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::Swirl { strength, radius } => {
+            egui::Grid::new(("fx_swirl", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Twist:").small());
+                    if ui
+                        .add(egui::Slider::new(strength, -1.0..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Radius:").small());
+                    if ui
+                        .add(egui::Slider::new(radius, 0.1..=1.0).fixed_decimals(2))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::Fisheye { strength } => {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Strength:").small());
+                if ui
+                    .add(egui::Slider::new(strength, -1.0..=1.0).fixed_decimals(2))
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        }
+    }
+
+    changed
 }
 
 fn show_transition_editor(
@@ -1252,6 +2052,7 @@ fn show_scene_group_inspector(app: &mut EditorApp, ui: &mut egui::Ui, group_id: 
     let mut assign_track_req: Option<(u64, Option<SceneGroupId>)> = None;
     let mut shift_req: f64 = 0.0;
     let mut batch_transition_req: Option<TransitionKind> = None;
+    let mut batch_effect_preset_req: Option<Option<EffectPreset>> = None;
 
     let bounds = app.project.scene_group_bounds(group_id);
     let tracks_in_group: Vec<(u64, String, TrackKind, usize)> = app
@@ -1434,6 +2235,28 @@ fn show_scene_group_inspector(app: &mut EditorApp, ui: &mut egui::Ui, group_id: 
             });
 
             ui.separator();
+            ui.label(egui::RichText::new("Batch Scene Video Looks").strong());
+            ui.label(
+                egui::RichText::new("Apply a filter preset to all visual clips in this scene:")
+                    .small()
+                    .weak(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for &preset in EffectPreset::ALL {
+                    if ui
+                        .small_button(preset.label())
+                        .on_hover_text(preset.description())
+                        .clicked()
+                    {
+                        batch_effect_preset_req = Some(Some(preset));
+                    }
+                }
+                if ui.small_button("Clear FX").clicked() {
+                    batch_effect_preset_req = Some(None);
+                }
+            });
+
+            ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Ungroup (Keep Tracks)").clicked() {
                     ungroup_req = true;
@@ -1503,6 +2326,33 @@ fn show_scene_group_inspector(app: &mut EditorApp, ui: &mut egui::Ui, group_id: 
         }
         app.dirty_preview = true;
         app.status_toast = format!("Applied '{}' transition to scene clips.", kind.label());
+    }
+    if let Some(preset_opt) = batch_effect_preset_req {
+        app.push_undo();
+        let mut clip_ids = Vec::new();
+        for track in &app.project.tracks {
+            if track.scene_group_id == Some(group_id) {
+                for clip in &track.clips {
+                    if clip.is_visual() {
+                        clip_ids.push(clip.id);
+                    }
+                }
+            }
+        }
+        for cid in clip_ids {
+            let new_effects = match preset_opt {
+                Some(preset) => preset.build_effects(&mut || app.project.alloc_id()),
+                None => Vec::new(),
+            };
+            if let Some((_, clip)) = app.project.find_clip_mut(cid) {
+                clip.effects = new_effects;
+            }
+        }
+        app.dirty_preview = true;
+        app.status_toast = match preset_opt {
+            Some(preset) => format!("Applied '{}' look to scene clips.", preset.label()),
+            None => "Cleared video effects on scene clips.".to_string(),
+        };
     }
     if ungroup_req {
         app.push_undo();

@@ -292,9 +292,22 @@ fn render_clip_onto(
             if let Some(asset) = project.get_asset(*asset_id) {
                 let source_time = clip.source_in + (timeline_time - clip.start_time).max(0.0);
                 if let Some(src) = cache.get_visual_frame(asset, source_time, out_w, out_h) {
-                    if clip.chroma_key.enabled {
-                        let keyed = apply_chroma_key(&src, &clip.chroma_key);
-                        composite_transformed_frame(dst, &keyed, &transform);
+                    let has_chroma = clip.chroma_key.enabled;
+                    let has_effects = clip.has_active_effects();
+                    if has_chroma || has_effects {
+                        let mut processed = if has_chroma {
+                            apply_chroma_key(&src, &clip.chroma_key)
+                        } else {
+                            (*src).clone()
+                        };
+                        if has_effects {
+                            crate::effects::apply_video_effects(
+                                &mut processed,
+                                &clip.effects,
+                                local_time,
+                            );
+                        }
+                        composite_transformed_frame(dst, &processed, &transform);
                     } else {
                         composite_transformed_frame(dst, &src, &transform);
                     }
@@ -302,14 +315,48 @@ fn render_clip_onto(
             }
         }
         ClipContent::Text(props) => {
-            if let Some(text_frame) = rasterize_text(props, fonts, out_w, out_h) {
+            if let Some(mut text_frame) = rasterize_text(props, fonts, out_w, out_h) {
+                if clip.has_active_effects() {
+                    crate::effects::apply_video_effects(&mut text_frame, &clip.effects, local_time);
+                }
                 composite_text_or_overlay(dst, &text_frame, &transform);
             }
         }
         ClipContent::Drawing(props) => {
-            rasterize_drawing(dst, props, local_time, clip.duration, transform.opacity);
+            if clip.has_active_effects() {
+                let mut draw_layer = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
+                rasterize_drawing(
+                    &mut draw_layer,
+                    props,
+                    local_time,
+                    clip.duration,
+                    transform.opacity,
+                );
+                crate::effects::apply_video_effects(&mut draw_layer, &clip.effects, local_time);
+                composite_over_layer(dst, &draw_layer);
+            } else {
+                rasterize_drawing(dst, props, local_time, clip.duration, transform.opacity);
+            }
         }
         ClipContent::Audio { .. } => {}
+    }
+}
+
+/// Alpha-composites a same-sized `src` layer directly over `dst`.
+fn composite_over_layer(dst: &mut RgbaFrame, src: &RgbaFrame) {
+    if dst.width != src.width || dst.height != src.height {
+        return;
+    }
+    for (d, s) in dst
+        .data
+        .chunks_exact_mut(4)
+        .zip(src.data.chunks_exact(4))
+    {
+        if s[3] == 0 {
+            continue;
+        }
+        let sa = s[3] as f32 / 255.0;
+        blend_pixel(d, s[0], s[1], s[2], sa);
     }
 }
 
