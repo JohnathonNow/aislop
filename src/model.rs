@@ -388,6 +388,8 @@ impl ClipTransition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolutionPreset {
     Uhd4K,
+    Cinema4KDci,
+    Ultrawide1440p,
     Qhd1440p,
     FullHd1080p,
     Hd720p,
@@ -395,14 +397,19 @@ pub enum ResolutionPreset {
     Low360p,
     Vertical1080x1920,
     Vertical720x1280,
+    Portrait4x5,
     Square1080,
+    Classic4x3,
     Cinema2K,
+    GifCompact480,
     Custom,
 }
 
 impl ResolutionPreset {
     pub const ALL: &'static [ResolutionPreset] = &[
         ResolutionPreset::Uhd4K,
+        ResolutionPreset::Cinema4KDci,
+        ResolutionPreset::Ultrawide1440p,
         ResolutionPreset::Qhd1440p,
         ResolutionPreset::FullHd1080p,
         ResolutionPreset::Hd720p,
@@ -410,14 +417,19 @@ impl ResolutionPreset {
         ResolutionPreset::Low360p,
         ResolutionPreset::Vertical1080x1920,
         ResolutionPreset::Vertical720x1280,
+        ResolutionPreset::Portrait4x5,
         ResolutionPreset::Square1080,
+        ResolutionPreset::Classic4x3,
         ResolutionPreset::Cinema2K,
+        ResolutionPreset::GifCompact480,
         ResolutionPreset::Custom,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Uhd4K => "4K UHD (3840x2160, 16:9)",
+            Self::Cinema4KDci => "Cinema 4K DCI (4096x2160)",
+            Self::Ultrawide1440p => "Ultrawide 21:9 (3440x1440)",
             Self::Qhd1440p => "1440p QHD (2560x1440, 16:9)",
             Self::FullHd1080p => "1080p Full HD (1920x1080, 16:9)",
             Self::Hd720p => "720p HD (1280x720, 16:9)",
@@ -425,8 +437,11 @@ impl ResolutionPreset {
             Self::Low360p => "360p Web (640x360, 16:9)",
             Self::Vertical1080x1920 => "Vertical Full HD (1080x1920, 9:16)",
             Self::Vertical720x1280 => "Vertical HD (720x1280, 9:16)",
+            Self::Portrait4x5 => "Portrait 4:5 (1080x1350, Instagram)",
             Self::Square1080 => "Square (1080x1080, 1:1)",
+            Self::Classic4x3 => "Classic 4:3 (1440x1080)",
             Self::Cinema2K => "Cinema 2K DCI (2048x1080)",
+            Self::GifCompact480 => "Compact Web / GIF (480x270)",
             Self::Custom => "Custom Resolution",
         }
     }
@@ -434,6 +449,8 @@ impl ResolutionPreset {
     pub fn dimensions(self) -> Option<(u32, u32)> {
         match self {
             Self::Uhd4K => Some((3840, 2160)),
+            Self::Cinema4KDci => Some((4096, 2160)),
+            Self::Ultrawide1440p => Some((3440, 1440)),
             Self::Qhd1440p => Some((2560, 1440)),
             Self::FullHd1080p => Some((1920, 1080)),
             Self::Hd720p => Some((1280, 720)),
@@ -441,8 +458,11 @@ impl ResolutionPreset {
             Self::Low360p => Some((640, 360)),
             Self::Vertical1080x1920 => Some((1080, 1920)),
             Self::Vertical720x1280 => Some((720, 1280)),
+            Self::Portrait4x5 => Some((1080, 1350)),
             Self::Square1080 => Some((1080, 1080)),
+            Self::Classic4x3 => Some((1440, 1080)),
             Self::Cinema2K => Some((2048, 1080)),
+            Self::GifCompact480 => Some((480, 270)),
             Self::Custom => None,
         }
     }
@@ -452,62 +472,115 @@ impl ResolutionPreset {
 pub enum ExportFormat {
     AviMjpeg,
     Mp4H264,
+    Mp4Hevc,
     WebmVp9,
+    WebmVp8,
     MovH264,
+    MovProRes,
+    MkvH264,
+    Y4mRaw,
     AnimatedGif,
     PngSequence,
+    JpegSequence,
+    WavAudio,
+    Mp3Audio,
+    FlacAudio,
+    StillPng,
+    StillJpeg,
 }
 
 impl ExportFormat {
     pub const ALL: &'static [ExportFormat] = &[
         ExportFormat::Mp4H264,
-        ExportFormat::AviMjpeg,
+        ExportFormat::Mp4Hevc,
         ExportFormat::WebmVp9,
+        ExportFormat::WebmVp8,
         ExportFormat::MovH264,
+        ExportFormat::MovProRes,
+        ExportFormat::MkvH264,
+        ExportFormat::AviMjpeg,
+        ExportFormat::Y4mRaw,
         ExportFormat::AnimatedGif,
         ExportFormat::PngSequence,
+        ExportFormat::JpegSequence,
+        ExportFormat::WavAudio,
+        ExportFormat::Mp3Audio,
+        ExportFormat::FlacAudio,
+        ExportFormat::StillPng,
+        ExportFormat::StillJpeg,
     ];
 
     pub const WEB_SUPPORTED: &'static [ExportFormat] = &[
+        ExportFormat::WebmVp9,
+        ExportFormat::Mp4H264,
         ExportFormat::AviMjpeg,
+        ExportFormat::Y4mRaw,
         ExportFormat::AnimatedGif,
         ExportFormat::PngSequence,
+        ExportFormat::JpegSequence,
+        ExportFormat::WavAudio,
+        ExportFormat::StillPng,
+        ExportFormat::StillJpeg,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Mp4H264 => "MP4 (H.264 + AAC, requires ffmpeg)",
+            Self::Mp4H264 => "MP4 (H.264 + AAC, ffmpeg)",
+            Self::Mp4Hevc => "MP4 (H.265 / HEVC + AAC, ffmpeg)",
+            Self::WebmVp9 => "WebM (VP9 + Opus, ffmpeg)",
+            Self::WebmVp8 => "WebM (VP8 + Vorbis, ffmpeg)",
+            Self::MovH264 => "MOV (H.264 + AAC, ffmpeg)",
+            Self::MovProRes => "MOV (Apple ProRes 422 HQ + PCM, ffmpeg)",
+            Self::MkvH264 => "MKV (Matroska H.264 + FLAC, ffmpeg)",
             Self::AviMjpeg => "AVI (MJPEG + PCM Audio, built-in)",
-            Self::WebmVp9 => "WebM (VP9 + Opus, requires ffmpeg)",
-            Self::MovH264 => "MOV (H.264 + AAC, requires ffmpeg)",
+            Self::Y4mRaw => "Y4M (YUV4MPEG2 Raw 4:2:0, built-in)",
             Self::AnimatedGif => "Animated GIF (built-in)",
             Self::PngSequence => "PNG Frame Sequence + WAV (built-in)",
+            Self::JpegSequence => "JPEG Frame Sequence + WAV (built-in)",
+            Self::WavAudio => "Audio Only: WAV (16-bit PCM, built-in)",
+            Self::Mp3Audio => "Audio Only: MP3 (ffmpeg)",
+            Self::FlacAudio => "Audio Only: FLAC Lossless (ffmpeg)",
+            Self::StillPng => "Still Frame Snapshot: PNG (built-in)",
+            Self::StillJpeg => "Still Frame Snapshot: JPEG (built-in)",
         }
     }
 
     pub fn web_label(self) -> &'static str {
         match self {
-            Self::AviMjpeg => "AVI (MJPEG + PCM Audio)",
-            Self::AnimatedGif => "Animated GIF",
-            Self::PngSequence => "PNG Frame Sequence + WAV (.zip)",
+            Self::WebmVp9 => "WebM (VP9/VP8 Browser MediaRecorder)",
+            Self::Mp4H264 => "MP4 (H.264 Browser MediaRecorder)",
+            Self::AviMjpeg => "AVI (MJPEG + PCM Audio, pure-Rust)",
+            Self::Y4mRaw => "Y4M (YUV4MPEG2 Raw 4:2:0, pure-Rust)",
+            Self::AnimatedGif => "Animated GIF (pure-Rust)",
+            Self::PngSequence => "PNG Frame Sequence + WAV (.zip, pure-Rust)",
+            Self::JpegSequence => "JPEG Frame Sequence + WAV (.zip, pure-Rust)",
+            Self::WavAudio => "Audio Only: WAV 16-bit PCM (pure-Rust)",
+            Self::StillPng => "Current Frame Snapshot: PNG (pure-Rust)",
+            Self::StillJpeg => "Current Frame Snapshot: JPEG (pure-Rust)",
             other => other.label(),
         }
     }
 
     pub fn extension(self) -> &'static str {
         match self {
-            Self::Mp4H264 => "mp4",
+            Self::Mp4H264 | Self::Mp4Hevc => "mp4",
             Self::AviMjpeg => "avi",
-            Self::WebmVp9 => "webm",
-            Self::MovH264 => "mov",
+            Self::WebmVp9 | Self::WebmVp8 => "webm",
+            Self::MovH264 | Self::MovProRes => "mov",
+            Self::MkvH264 => "mkv",
+            Self::Y4mRaw => "y4m",
             Self::AnimatedGif => "gif",
-            Self::PngSequence => "png",
+            Self::PngSequence | Self::StillPng => "png",
+            Self::JpegSequence | Self::StillJpeg => "jpg",
+            Self::WavAudio => "wav",
+            Self::Mp3Audio => "mp3",
+            Self::FlacAudio => "flac",
         }
     }
 
     pub fn web_extension(self) -> &'static str {
         match self {
-            Self::PngSequence => "zip",
+            Self::PngSequence | Self::JpegSequence => "zip",
             other => other.extension(),
         }
     }
@@ -516,16 +589,332 @@ impl ExportFormat {
         match self {
             Self::AviMjpeg => "video/x-msvideo",
             Self::AnimatedGif => "image/gif",
-            Self::PngSequence => "application/zip",
-            Self::Mp4H264 => "video/mp4",
-            Self::WebmVp9 => "video/webm",
-            Self::MovH264 => "video/quicktime",
+            Self::PngSequence | Self::JpegSequence => "application/zip",
+            Self::Mp4H264 | Self::Mp4Hevc => "video/mp4",
+            Self::WebmVp9 | Self::WebmVp8 => "video/webm",
+            Self::MovH264 | Self::MovProRes => "video/quicktime",
+            Self::MkvH264 => "video/x-matroska",
+            Self::Y4mRaw => "video/x-raw-yuv",
+            Self::WavAudio => "audio/wav",
+            Self::Mp3Audio => "audio/mpeg",
+            Self::FlacAudio => "audio/flac",
+            Self::StillPng => "image/png",
+            Self::StillJpeg => "image/jpeg",
         }
     }
 
     pub fn requires_ffmpeg(self) -> bool {
-        matches!(self, Self::Mp4H264 | Self::WebmVp9 | Self::MovH264)
+        matches!(
+            self,
+            Self::Mp4H264
+                | Self::Mp4Hevc
+                | Self::WebmVp9
+                | Self::WebmVp8
+                | Self::MovH264
+                | Self::MovProRes
+                | Self::MkvH264
+                | Self::Mp3Audio
+                | Self::FlacAudio
+        )
     }
+
+    pub fn is_audio_only(self) -> bool {
+        matches!(self, Self::WavAudio | Self::Mp3Audio | Self::FlacAudio)
+    }
+
+    pub fn is_still_image(self) -> bool {
+        matches!(self, Self::StillPng | Self::StillJpeg)
+    }
+
+    pub fn supports_audio(self) -> bool {
+        !matches!(
+            self,
+            Self::AnimatedGif | Self::Y4mRaw | Self::StillPng | Self::StillJpeg
+        )
+    }
+}
+
+/// FFmpeg / GIF encoder speed vs compression efficiency trade-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EncoderSpeedPreset {
+    Ultrafast,
+    Fast,
+    #[default]
+    Medium,
+    Slow,
+    Best,
+}
+
+impl EncoderSpeedPreset {
+    pub const ALL: &'static [EncoderSpeedPreset] = &[
+        EncoderSpeedPreset::Ultrafast,
+        EncoderSpeedPreset::Fast,
+        EncoderSpeedPreset::Medium,
+        EncoderSpeedPreset::Slow,
+        EncoderSpeedPreset::Best,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ultrafast => "Ultrafast (Draft)",
+            Self::Fast => "Fast",
+            Self::Medium => "Balanced (Medium)",
+            Self::Slow => "Slow (Smaller File)",
+            Self::Best => "Best Quality (Slower)",
+        }
+    }
+
+    pub fn ffmpeg_x264_preset(self) -> &'static str {
+        match self {
+            Self::Ultrafast => "ultrafast",
+            Self::Fast => "fast",
+            Self::Medium => "medium",
+            Self::Slow => "slow",
+            Self::Best => "veryslow",
+        }
+    }
+
+    pub fn ffmpeg_vpx_cpu_used(self) -> &'static str {
+        match self {
+            Self::Ultrafast => "5",
+            Self::Fast => "4",
+            Self::Medium => "2",
+            Self::Slow => "1",
+            Self::Best => "0",
+        }
+    }
+}
+
+/// Video bitrate / rate control mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RateControlMode {
+    /// Constant visual quality (CRF / JPEG quality slider).
+    #[default]
+    QualityCrf,
+    /// Explicit target video bitrate in kbps (great for platform upload caps).
+    TargetBitrate,
+}
+
+impl RateControlMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::QualityCrf => "Constant Quality (CRF / %)",
+            Self::TargetBitrate => "Target Bitrate (kbps)",
+        }
+    }
+}
+
+/// Output audio channel configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AudioChannelLayout {
+    #[default]
+    Stereo,
+    Mono,
+}
+
+impl AudioChannelLayout {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stereo => "Stereo (2.0)",
+            Self::Mono => "Mono (1.0 Downmix)",
+        }
+    }
+}
+
+/// One-click delivery presets tailored to common platforms and workflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportDeliveryPreset {
+    YouTube1080p,
+    YouTube4K60,
+    ShortsReelsTikTok,
+    InstagramPortrait4x5,
+    DiscordCompact,
+    WebGifLoop,
+    ProResMaster,
+    PodcastWav,
+    ThumbnailPng,
+}
+
+impl ExportDeliveryPreset {
+    pub const ALL: &'static [ExportDeliveryPreset] = &[
+        ExportDeliveryPreset::YouTube1080p,
+        ExportDeliveryPreset::YouTube4K60,
+        ExportDeliveryPreset::ShortsReelsTikTok,
+        ExportDeliveryPreset::InstagramPortrait4x5,
+        ExportDeliveryPreset::DiscordCompact,
+        ExportDeliveryPreset::WebGifLoop,
+        ExportDeliveryPreset::ProResMaster,
+        ExportDeliveryPreset::PodcastWav,
+        ExportDeliveryPreset::ThumbnailPng,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::YouTube1080p => "YouTube 1080p",
+            Self::YouTube4K60 => "YouTube 4K 60fps",
+            Self::ShortsReelsTikTok => "Shorts / Reels (9:16)",
+            Self::InstagramPortrait4x5 => "Instagram (4:5)",
+            Self::DiscordCompact => "Discord / Web (Compact)",
+            Self::WebGifLoop => "Web GIF Loop",
+            Self::ProResMaster => "ProRes 422 Master",
+            Self::PodcastWav => "Podcast Audio (WAV)",
+            Self::ThumbnailPng => "Thumbnail (PNG)",
+        }
+    }
+
+    pub fn apply_to(self, settings: &mut ExportSettings, has_ffmpeg: bool, is_wasm: bool) {
+        let video_fmt = if has_ffmpeg || is_wasm {
+            ExportFormat::Mp4H264
+        } else {
+            ExportFormat::AviMjpeg
+        };
+        let set_ext = |s: &mut ExportSettings, stem: &str| {
+            let ext = if is_wasm {
+                s.format.web_extension()
+            } else {
+                s.format.extension()
+            };
+            s.output_path = PathBuf::from(format!("{stem}.{ext}"));
+        };
+
+        match self {
+            Self::YouTube1080p => {
+                settings.preset = ResolutionPreset::FullHd1080p;
+                settings.width = 1920;
+                settings.height = 1080;
+                settings.fps = 30.0;
+                settings.format = video_fmt;
+                settings.quality = 88;
+                settings.rate_control = RateControlMode::QualityCrf;
+                settings.video_bitrate_kbps = 12_000;
+                settings.encoder_preset = EncoderSpeedPreset::Medium;
+                settings.include_audio = true;
+                settings.audio_bitrate_kbps = 192;
+                settings.audio_channels = AudioChannelLayout::Stereo;
+                settings.audio_normalize_lufs = Some(-14.0);
+                set_ext(settings, "youtube_1080p");
+            }
+            Self::YouTube4K60 => {
+                settings.preset = ResolutionPreset::Uhd4K;
+                settings.width = 3840;
+                settings.height = 2160;
+                settings.fps = 60.0;
+                settings.format = if has_ffmpeg && !is_wasm {
+                    ExportFormat::Mp4Hevc
+                } else {
+                    video_fmt
+                };
+                settings.quality = 90;
+                settings.rate_control = RateControlMode::QualityCrf;
+                settings.video_bitrate_kbps = 45_000;
+                settings.encoder_preset = EncoderSpeedPreset::Medium;
+                settings.include_audio = true;
+                settings.audio_bitrate_kbps = 256;
+                settings.audio_channels = AudioChannelLayout::Stereo;
+                settings.audio_normalize_lufs = Some(-14.0);
+                set_ext(settings, "youtube_4k60");
+            }
+            Self::ShortsReelsTikTok => {
+                settings.preset = ResolutionPreset::Vertical1080x1920;
+                settings.width = 1080;
+                settings.height = 1920;
+                settings.fps = 30.0;
+                settings.format = video_fmt;
+                settings.quality = 85;
+                settings.rate_control = RateControlMode::QualityCrf;
+                settings.video_bitrate_kbps = 10_000;
+                settings.include_audio = true;
+                settings.audio_bitrate_kbps = 192;
+                settings.audio_normalize_lufs = Some(-14.0);
+                set_ext(settings, "vertical_short_9x16");
+            }
+            Self::InstagramPortrait4x5 => {
+                settings.preset = ResolutionPreset::Portrait4x5;
+                settings.width = 1080;
+                settings.height = 1350;
+                settings.fps = 30.0;
+                settings.format = video_fmt;
+                settings.quality = 85;
+                settings.rate_control = RateControlMode::QualityCrf;
+                settings.video_bitrate_kbps = 8_000;
+                settings.include_audio = true;
+                settings.audio_bitrate_kbps = 192;
+                set_ext(settings, "instagram_4x5");
+            }
+            Self::DiscordCompact => {
+                settings.preset = ResolutionPreset::Hd720p;
+                settings.width = 1280;
+                settings.height = 720;
+                settings.fps = 30.0;
+                settings.format = video_fmt;
+                settings.quality = 68;
+                settings.rate_control = RateControlMode::TargetBitrate;
+                settings.video_bitrate_kbps = 2_500;
+                settings.encoder_preset = EncoderSpeedPreset::Fast;
+                settings.include_audio = true;
+                settings.audio_bitrate_kbps = 128;
+                set_ext(settings, "discord_720p");
+            }
+            Self::WebGifLoop => {
+                settings.preset = ResolutionPreset::GifCompact480;
+                settings.width = 480;
+                settings.height = 270;
+                settings.fps = 15.0;
+                settings.format = ExportFormat::AnimatedGif;
+                settings.gif_loop = true;
+                settings.gif_speed = 10;
+                settings.include_audio = false;
+                set_ext(settings, "animation_loop");
+            }
+            Self::ProResMaster => {
+                settings.preset = ResolutionPreset::FullHd1080p;
+                settings.width = 1920;
+                settings.height = 1080;
+                settings.fps = 30.0;
+                settings.format = if has_ffmpeg && !is_wasm {
+                    ExportFormat::MovProRes
+                } else {
+                    ExportFormat::Y4mRaw
+                };
+                settings.quality = 100;
+                settings.include_audio = true;
+                settings.audio_channels = AudioChannelLayout::Stereo;
+                set_ext(settings, "master_prores");
+            }
+            Self::PodcastWav => {
+                settings.format = ExportFormat::WavAudio;
+                settings.include_audio = true;
+                settings.audio_sample_rate = 48_000;
+                settings.audio_channels = AudioChannelLayout::Stereo;
+                settings.audio_normalize_lufs = Some(-16.0);
+                set_ext(settings, "podcast_audio");
+            }
+            Self::ThumbnailPng => {
+                settings.preset = ResolutionPreset::FullHd1080p;
+                settings.width = 1920;
+                settings.height = 1080;
+                settings.format = ExportFormat::StillPng;
+                settings.include_audio = false;
+                set_ext(settings, "thumbnail");
+            }
+        }
+    }
+}
+
+fn default_video_bitrate_kbps() -> u32 {
+    8_000
+}
+
+fn default_audio_bitrate_kbps() -> u32 {
+    192
+}
+
+fn default_gif_loop() -> bool {
+    true
+}
+
+fn default_gif_speed() -> u8 {
+    10
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -541,6 +930,51 @@ pub struct ExportSettings {
     /// When true, exports only the project's In/Out work area instead of the full timeline.
     #[serde(default)]
     pub export_work_area_only: bool,
+    /// Rate control strategy (`QualityCrf` or `TargetBitrate`).
+    #[serde(default)]
+    pub rate_control: RateControlMode,
+    /// Target video bitrate in kbps when `rate_control == TargetBitrate` (also used by Web MediaRecorder).
+    #[serde(default = "default_video_bitrate_kbps")]
+    pub video_bitrate_kbps: u32,
+    /// Encoder speed vs compression trade-off (FFmpeg presets / VPx cpu-used).
+    #[serde(default)]
+    pub encoder_preset: EncoderSpeedPreset,
+    /// Audio bitrate in kbps for lossy codecs (AAC, Opus, Vorbis, MP3).
+    #[serde(default = "default_audio_bitrate_kbps")]
+    pub audio_bitrate_kbps: u32,
+    /// Output audio sample rate in Hz (`0` = match project sample rate).
+    #[serde(default)]
+    pub audio_sample_rate: u32,
+    /// Stereo (2.0) or Mono (1.0) audio mixdown.
+    #[serde(default)]
+    pub audio_channels: AudioChannelLayout,
+    /// Optional master loudness normalization target in LUFS (e.g., `-14.0` streaming, `-16.0` podcast, `-23.0` broadcast).
+    #[serde(default)]
+    pub audio_normalize_lufs: Option<f32>,
+    /// Infinite loop for Animated GIF exports (`false` = play once).
+    #[serde(default = "default_gif_loop")]
+    pub gif_loop: bool,
+    /// GIF quantization speed (`1` = highest quality/slowest, `30` = fastest).
+    #[serde(default = "default_gif_speed")]
+    pub gif_speed: u8,
+    /// Burn a `HH:MM:SS:FF` review timecode stamp onto exported video frames.
+    #[serde(default)]
+    pub burn_timecode: bool,
+    /// Optional subtle corner watermark text rendered onto exported video frames.
+    #[serde(default)]
+    pub watermark_text: String,
+    /// When true, also exports a matching `.srt` subtitle sidecar file if text layers exist.
+    #[serde(default)]
+    pub export_subtitles_sidecar: bool,
+    /// Timestamp (seconds) used when exporting a Still PNG / JPEG frame snapshot.
+    #[serde(default)]
+    pub snapshot_time: Option<f64>,
+    /// Container metadata title (written via FFmpeg `-metadata title=...`).
+    #[serde(default)]
+    pub metadata_title: String,
+    /// Container metadata author/artist (written via FFmpeg `-metadata artist=...`).
+    #[serde(default)]
+    pub metadata_author: String,
     pub output_path: PathBuf,
 }
 
@@ -555,6 +989,21 @@ impl Default for ExportSettings {
             quality: 85,
             include_audio: true,
             export_work_area_only: false,
+            rate_control: RateControlMode::QualityCrf,
+            video_bitrate_kbps: default_video_bitrate_kbps(),
+            encoder_preset: EncoderSpeedPreset::Medium,
+            audio_bitrate_kbps: default_audio_bitrate_kbps(),
+            audio_sample_rate: 0,
+            audio_channels: AudioChannelLayout::Stereo,
+            audio_normalize_lufs: None,
+            gif_loop: true,
+            gif_speed: default_gif_speed(),
+            burn_timecode: false,
+            watermark_text: String::new(),
+            export_subtitles_sidecar: false,
+            snapshot_time: None,
+            metadata_title: String::new(),
+            metadata_author: String::new(),
             output_path: PathBuf::from("output.avi"),
         }
     }
@@ -589,7 +1038,7 @@ pub enum TrackKind {
     Audio,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub id: TrackId,
     pub name: String,
@@ -599,6 +1048,9 @@ pub struct Track {
     pub locked: bool,
     #[serde(default)]
     pub scene_group_id: Option<SceneGroupId>,
+    /// Optional track-level video effect stack applied to the composited track output.
+    #[serde(default)]
+    pub effects: Vec<VideoEffect>,
     pub clips: Vec<Clip>,
 }
 
@@ -612,8 +1064,17 @@ impl Track {
             hidden: false,
             locked: false,
             scene_group_id: None,
+            effects: Vec::new(),
             clips: Vec::new(),
         }
+    }
+
+    pub fn has_active_effects(&self) -> bool {
+        self.effects.iter().any(|e| e.is_active())
+    }
+
+    pub fn active_effect_count(&self) -> usize {
+        self.effects.iter().filter(|e| e.is_active()).count()
     }
 }
 
@@ -725,6 +1186,55 @@ pub enum TextAlign {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TextAnimationKind {
+    #[default]
+    None,
+    Typewriter,
+    WordByWord,
+    FadeIn,
+    SlideUp,
+    PopScale,
+}
+
+impl TextAnimationKind {
+    pub const ALL: &'static [TextAnimationKind] = &[
+        TextAnimationKind::None,
+        TextAnimationKind::Typewriter,
+        TextAnimationKind::WordByWord,
+        TextAnimationKind::FadeIn,
+        TextAnimationKind::SlideUp,
+        TextAnimationKind::PopScale,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None (Static)",
+            Self::Typewriter => "Typewriter Reveal",
+            Self::WordByWord => "Word-by-Word Pop",
+            Self::FadeIn => "Fade In",
+            Self::SlideUp => "Slide Up & Fade",
+            Self::PopScale => "Pop Scale Bounce",
+        }
+    }
+}
+
+fn default_line_height_mult() -> f32 {
+    1.25
+}
+
+fn default_text_anim_duration() -> f64 {
+    0.8
+}
+
+fn default_shadow_color() -> [u8; 4] {
+    [0, 0, 0, 180]
+}
+
+fn default_shadow_offset() -> f32 {
+    0.004
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextProperties {
     pub text: String,
@@ -739,6 +1249,27 @@ pub struct TextProperties {
     pub bg_color: [u8; 4],
     pub bg_padding_rel: f32,
     pub alignment: TextAlign,
+    /// Drop shadow behind glyphs
+    #[serde(default)]
+    pub shadow_enabled: bool,
+    #[serde(default = "default_shadow_color")]
+    pub shadow_color: [u8; 4],
+    #[serde(default = "default_shadow_offset")]
+    pub shadow_offset_x_rel: f32,
+    #[serde(default = "default_shadow_offset")]
+    pub shadow_offset_y_rel: f32,
+    /// Extra letter spacing as fraction of canvas height (`-0.01..=0.05`)
+    #[serde(default)]
+    pub letter_spacing_rel: f32,
+    /// Line height multiplier (`0.8..=2.5`, default `1.25`)
+    #[serde(default = "default_line_height_mult")]
+    pub line_height_mult: f32,
+    /// Built-in text entrance animation preset
+    #[serde(default)]
+    pub animation: TextAnimationKind,
+    /// Duration of the entrance animation in seconds
+    #[serde(default = "default_text_anim_duration")]
+    pub animation_duration: f64,
 }
 
 impl Default for TextProperties {
@@ -755,6 +1286,44 @@ impl Default for TextProperties {
             bg_color: [0, 0, 0, 140],
             bg_padding_rel: 0.015,
             alignment: TextAlign::Center,
+            shadow_enabled: false,
+            shadow_color: default_shadow_color(),
+            shadow_offset_x_rel: default_shadow_offset(),
+            shadow_offset_y_rel: default_shadow_offset(),
+            letter_spacing_rel: 0.0,
+            line_height_mult: default_line_height_mult(),
+            animation: TextAnimationKind::None,
+            animation_duration: default_text_anim_duration(),
+        }
+    }
+}
+
+/// Reusable animated motion-graphics templates built from styled text & transforms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MotionGraphicTemplate {
+    LowerThirdModern,
+    LowerThirdNews,
+    CalloutBadge,
+    TitleCardCinema,
+    SubscribeBanner,
+}
+
+impl MotionGraphicTemplate {
+    pub const ALL: &'static [MotionGraphicTemplate] = &[
+        MotionGraphicTemplate::LowerThirdModern,
+        MotionGraphicTemplate::LowerThirdNews,
+        MotionGraphicTemplate::CalloutBadge,
+        MotionGraphicTemplate::TitleCardCinema,
+        MotionGraphicTemplate::SubscribeBanner,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LowerThirdModern => "Lower Third (Modern)",
+            Self::LowerThirdNews => "Lower Third (Breaking News)",
+            Self::CalloutBadge => "Callout Badge (Pop)",
+            Self::TitleCardCinema => "Cinema Title Card",
+            Self::SubscribeBanner => "Subscribe / CTA Banner",
         }
     }
 }
@@ -1123,6 +1692,9 @@ pub enum VideoEffectKind {
     HueSaturation,
     ColorBalance,
     RgbChannels,
+    ColorWheels,
+    RgbCurves,
+    Lut3D,
     Grayscale,
     Sepia,
     Invert,
@@ -1160,6 +1732,9 @@ impl VideoEffectKind {
         VideoEffectKind::HueSaturation,
         VideoEffectKind::ColorBalance,
         VideoEffectKind::RgbChannels,
+        VideoEffectKind::ColorWheels,
+        VideoEffectKind::RgbCurves,
+        VideoEffectKind::Lut3D,
         VideoEffectKind::Grayscale,
         VideoEffectKind::Sepia,
         VideoEffectKind::Invert,
@@ -1196,6 +1771,9 @@ impl VideoEffectKind {
             Self::HueSaturation => "Hue / Saturation / Lightness",
             Self::ColorBalance => "Color Temp / Tint / Vibrance",
             Self::RgbChannels => "RGB Channel Mixer",
+            Self::ColorWheels => "Color Wheels (Lift / Gamma / Gain)",
+            Self::RgbCurves => "RGB & Luma Tone Curves",
+            Self::Lut3D => "3D Color LUT (.cube)",
             Self::Grayscale => "Black & White (Grayscale)",
             Self::Sepia => "Sepia Tone",
             Self::Invert => "Invert Colors (Negative)",
@@ -1229,6 +1807,9 @@ impl VideoEffectKind {
             Self::HueSaturation => "Hue/Sat",
             Self::ColorBalance => "Temp/Tint",
             Self::RgbChannels => "RGB",
+            Self::ColorWheels => "Wheels",
+            Self::RgbCurves => "Curves",
+            Self::Lut3D => "3D LUT",
             Self::Grayscale => "B&W",
             Self::Sepia => "Sepia",
             Self::Invert => "Invert",
@@ -1262,6 +1843,9 @@ impl VideoEffectKind {
             | Self::HueSaturation
             | Self::ColorBalance
             | Self::RgbChannels
+            | Self::ColorWheels
+            | Self::RgbCurves
+            | Self::Lut3D
             | Self::Grayscale
             | Self::Sepia
             | Self::Invert
@@ -1309,6 +1893,25 @@ impl VideoEffectKind {
                 green: 1.0,
                 blue: 1.0,
             },
+            Self::ColorWheels => VideoEffectParams::ColorWheels {
+                lift: [0.0, 0.0, 0.0],
+                gamma: [0.0, 0.0, 0.0],
+                gain: [0.0, 0.0, 0.0],
+                master_lift: 0.0,
+                master_gamma: 0.0,
+                master_gain: 0.0,
+                saturation: 1.0,
+            },
+            Self::RgbCurves => VideoEffectParams::RgbCurves {
+                luma: [0.0, 0.25, 0.5, 0.75, 1.0],
+                red: [0.0, 0.25, 0.5, 0.75, 1.0],
+                green: [0.0, 0.25, 0.5, 0.75, 1.0],
+                blue: [0.0, 0.25, 0.5, 0.75, 1.0],
+            },
+            Self::Lut3D => {
+                let (name, size, table) = LutPreset::TealOrange.generate_lut(9);
+                VideoEffectParams::Lut3D { name, size, table }
+            }
             Self::Grayscale => VideoEffectParams::Grayscale,
             Self::Sepia => VideoEffectParams::Sepia,
             Self::Invert => VideoEffectParams::Invert,
@@ -1417,6 +2020,36 @@ pub enum VideoEffectParams {
         red: f32,
         green: f32,
         blue: f32,
+    },
+    /// 3-way Lift (shadows) / Gamma (midtones) / Gain (highlights) color grading wheels.
+    ColorWheels {
+        /// RGB shadow lift offset (`-0.5..=0.5`)
+        lift: [f32; 3],
+        /// RGB midtone gamma offset (`-0.5..=0.5`)
+        gamma: [f32; 3],
+        /// RGB highlight gain offset (`-0.5..=0.5`)
+        gain: [f32; 3],
+        /// Master lift (`-0.5..=0.5`)
+        master_lift: f32,
+        /// Master gamma (`-0.5..=0.5`)
+        master_gamma: f32,
+        /// Master gain (`-0.5..=0.5`)
+        master_gain: f32,
+        /// Post-grade saturation (`0.0..=2.0`, default `1.0`)
+        saturation: f32,
+    },
+    /// 5-point Luma / Red / Green / Blue spline tone curves at x = [0.0, 0.25, 0.5, 0.75, 1.0].
+    RgbCurves {
+        luma: [f32; 5],
+        red: [f32; 5],
+        green: [f32; 5],
+        blue: [f32; 5],
+    },
+    /// Trilinear-interpolated 3D Color Lookup Table (`.cube` standard ordering: R fastest, then G, then B).
+    Lut3D {
+        name: String,
+        size: usize,
+        table: Vec<[f32; 3]>,
     },
     Grayscale,
     Sepia,
@@ -1539,6 +2172,9 @@ impl VideoEffectParams {
             Self::HueSaturation { .. } => VideoEffectKind::HueSaturation,
             Self::ColorBalance { .. } => VideoEffectKind::ColorBalance,
             Self::RgbChannels { .. } => VideoEffectKind::RgbChannels,
+            Self::ColorWheels { .. } => VideoEffectKind::ColorWheels,
+            Self::RgbCurves { .. } => VideoEffectKind::RgbCurves,
+            Self::Lut3D { .. } => VideoEffectKind::Lut3D,
             Self::Grayscale => VideoEffectKind::Grayscale,
             Self::Sepia => VideoEffectKind::Sepia,
             Self::Invert => VideoEffectKind::Invert,
@@ -1712,6 +2348,172 @@ impl VideoEffect {
             _ => 1.0,
         };
     }
+}
+
+/// Built-in procedural 3D color LUT presets plus `.cube` file parser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LutPreset {
+    Neutral,
+    TealOrange,
+    KodakWarm,
+    FujiCool,
+    BleachBypass,
+}
+
+impl LutPreset {
+    pub const ALL: &'static [LutPreset] = &[
+        LutPreset::TealOrange,
+        LutPreset::KodakWarm,
+        LutPreset::FujiCool,
+        LutPreset::BleachBypass,
+        LutPreset::Neutral,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Neutral => "Identity (Neutral)",
+            Self::TealOrange => "Cinema Teal & Orange",
+            Self::KodakWarm => "Kodak 2383 Warm Film",
+            Self::FujiCool => "Fuji Eterna Cool",
+            Self::BleachBypass => "Bleach Bypass High-Contrast",
+        }
+    }
+
+    pub fn generate_lut(self, size: usize) -> (String, usize, Vec<[f32; 3]>) {
+        let size = size.clamp(2, 33);
+        let mut table = Vec::with_capacity(size * size * size);
+        let denom = (size - 1) as f32;
+        for b_i in 0..size {
+            let b = b_i as f32 / denom;
+            for g_i in 0..size {
+                let g = g_i as f32 / denom;
+                for r_i in 0..size {
+                    let r = r_i as f32 / denom;
+                    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    let (mut nr, mut ng, mut nb) = (r, g, b);
+                    match self {
+                        Self::Neutral => {}
+                        Self::TealOrange => {
+                            let shadow_w = (1.0 - luma).powf(1.4);
+                            let hi_w = luma.powf(1.2);
+                            nr = (r + 0.14 * hi_w - 0.08 * shadow_w).clamp(0.0, 1.0);
+                            ng = (g + 0.03 * hi_w + 0.04 * shadow_w).clamp(0.0, 1.0);
+                            nb = (b - 0.12 * hi_w + 0.14 * shadow_w).clamp(0.0, 1.0);
+                            // Gentle S-curve
+                            nr = s_curve(nr, 0.12);
+                            ng = s_curve(ng, 0.12);
+                            nb = s_curve(nb, 0.12);
+                        }
+                        Self::KodakWarm => {
+                            nr = s_curve((r * 1.06 + 0.02).clamp(0.0, 1.0), 0.15);
+                            ng = s_curve((g * 1.01 + 0.01).clamp(0.0, 1.0), 0.14);
+                            nb = s_curve((b * 0.90 + 0.02 * (1.0 - luma)).clamp(0.0, 1.0), 0.14);
+                        }
+                        Self::FujiCool => {
+                            nr = s_curve((r * 0.94 + 0.01).clamp(0.0, 1.0), 0.10);
+                            ng = s_curve((g * 1.03 + 0.015).clamp(0.0, 1.0), 0.10);
+                            nb = s_curve((b * 1.08 + 0.02).clamp(0.0, 1.0), 0.10);
+                        }
+                        Self::BleachBypass => {
+                            let desat_r = r * 0.45 + luma * 0.55;
+                            let desat_g = g * 0.45 + luma * 0.55;
+                            let desat_b = b * 0.45 + luma * 0.55;
+                            nr = s_curve(desat_r, 0.35);
+                            ng = s_curve(desat_g, 0.35);
+                            nb = s_curve(desat_b, 0.35);
+                        }
+                    }
+                    table.push([nr.clamp(0.0, 1.0), ng.clamp(0.0, 1.0), nb.clamp(0.0, 1.0)]);
+                }
+            }
+        }
+        (self.label().to_string(), size, table)
+    }
+}
+
+fn s_curve(x: f32, amount: f32) -> f32 {
+    let smooth = x * x * (3.0 - 2.0 * x);
+    (x * (1.0 - amount) + smooth * amount).clamp(0.0, 1.0)
+}
+
+/// Parses an industry-standard Adobe/Resolve `.cube` 3D LUT file.
+pub fn parse_cube_lut(input: &str) -> anyhow::Result<(String, usize, Vec<[f32; 3]>)> {
+    let mut title = "Custom LUT".to_string();
+    let mut size: usize = 0;
+    let mut table: Vec<[f32; 3]> = Vec::new();
+    let mut domain_min = [0.0_f32; 3];
+    let mut domain_max = [1.0_f32; 3];
+
+    for raw_line in input.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("TITLE") {
+            let t = rest.trim().trim_matches('"').trim();
+            if !t.is_empty() {
+                title = t.to_string();
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("LUT_3D_SIZE") {
+            size = rest
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| anyhow::anyhow!("Invalid LUT_3D_SIZE in .cube file"))?;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("DOMAIN_MIN") {
+            let vals: Vec<f32> = rest
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if vals.len() == 3 {
+                domain_min = [vals[0], vals[1], vals[2]];
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("DOMAIN_MAX") {
+            let vals: Vec<f32> = rest
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect();
+            if vals.len() == 3 {
+                domain_max = [vals[0], vals[1], vals[2]];
+            }
+            continue;
+        }
+        if line.starts_with("LUT_1D_SIZE") {
+            anyhow::bail!("Only 3D .cube LUTs (LUT_3D_SIZE) are currently supported");
+        }
+        let nums: Vec<f32> = line
+            .split_whitespace()
+            .filter_map(|s| s.parse::<f32>().ok())
+            .collect();
+        if nums.len() == 3 {
+            let norm = |v: f32, lo: f32, hi: f32| {
+                let span = (hi - lo).abs().max(1e-5);
+                ((v - lo) / span).clamp(0.0, 1.0)
+            };
+            table.push([
+                norm(nums[0], domain_min[0], domain_max[0]),
+                norm(nums[1], domain_min[1], domain_max[1]),
+                norm(nums[2], domain_min[2], domain_max[2]),
+            ]);
+        }
+    }
+
+    if size < 2 || size > 65 {
+        anyhow::bail!("Invalid or missing LUT_3D_SIZE ({size}) in .cube file");
+    }
+    let expected = size * size * size;
+    if table.len() != expected {
+        anyhow::bail!(
+            ".cube LUT entry count mismatch: expected {expected} ({size}^3), got {}",
+            table.len()
+        );
+    }
+    Ok((title, size, table))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -2063,6 +2865,10 @@ impl AudioEffects {
     }
 }
 
+fn default_auto_crossfade() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioProperties {
     /// Gain multiplier (0.0 ..= 2.0, default 1.0)
@@ -2078,6 +2884,9 @@ pub struct AudioProperties {
     /// Per-clip audio effects (3-band EQ, noise gate, dynamics compressor).
     #[serde(default)]
     pub effects: AudioEffects,
+    /// When true, overlapping same-track audio clips blend with an equal-power crossfade.
+    #[serde(default = "default_auto_crossfade")]
+    pub auto_crossfade: bool,
 }
 
 impl Default for AudioProperties {
@@ -2090,6 +2899,7 @@ impl Default for AudioProperties {
             muted: false,
             keyframes: Vec::new(),
             effects: AudioEffects::default(),
+            auto_crossfade: true,
         }
     }
 }
@@ -2171,6 +2981,23 @@ impl AudioProperties {
     }
 }
 
+/// Keyframed speed ramp point in clip-local time.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpeedKeyframe {
+    /// Clip-local time offset in seconds
+    pub time_offset: f64,
+    /// Playback speed multiplier (`0.1..=8.0`) at this point
+    pub speed: f64,
+    pub easing: Easing,
+}
+
+/// Nested multi-track sequence inside a Compound Clip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompoundClipData {
+    pub tracks: Vec<Track>,
+    pub internal_duration: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClipContent {
     Video {
@@ -2186,6 +3013,10 @@ pub enum ClipContent {
     },
     Text(TextProperties),
     Drawing(DrawingProperties),
+    /// Applies its effect stack, crop/mask, opacity, and blend mode to all composited layers beneath it.
+    Adjustment,
+    /// Nested multi-track sequence rendered and mixed as a single clip.
+    Compound(CompoundClipData),
 }
 
 fn default_playback_rate() -> f64 {
@@ -2205,6 +3036,12 @@ pub struct Clip {
     /// Playback speed multiplier (`0.1`..=`8.0`, default `1.0`) for video & audio clips
     #[serde(default = "default_playback_rate")]
     pub playback_rate: f64,
+    /// Optional keyframed speed-ramp curve (overrides constant `playback_rate` when non-empty)
+    #[serde(default)]
+    pub speed_keyframes: Vec<SpeedKeyframe>,
+    /// Linearly blends neighboring video source frames during slow-motion / speed ramps
+    #[serde(default)]
+    pub frame_blending: bool,
     /// Play video/audio source in reverse
     #[serde(default)]
     pub reverse: bool,
@@ -2248,6 +3085,8 @@ impl Clip {
             duration: duration.max(0.05),
             source_in: 0.0,
             playback_rate: 1.0,
+            speed_keyframes: Vec::new(),
+            frame_blending: false,
             reverse: false,
             freeze_frame: None,
             transform: Transform::default(),
@@ -2264,40 +3103,148 @@ impl Clip {
         }
     }
 
+    /// Evaluates the instantaneous playback speed multiplier at clip-local time `local_t`.
+    pub fn evaluate_speed_at(&self, local_t: f64) -> f64 {
+        if self.speed_keyframes.is_empty() {
+            return self.playback_rate.clamp(0.1, 8.0);
+        }
+        let t = local_t.max(0.0);
+        if t <= self.speed_keyframes[0].time_offset {
+            return self.speed_keyframes[0].speed.clamp(0.1, 8.0);
+        }
+        let last = &self.speed_keyframes[self.speed_keyframes.len() - 1];
+        if t >= last.time_offset {
+            return last.speed.clamp(0.1, 8.0);
+        }
+        let idx = self
+            .speed_keyframes
+            .partition_point(|kf| kf.time_offset <= t);
+        let a = &self.speed_keyframes[idx - 1];
+        let b = &self.speed_keyframes[idx];
+        let span = (b.time_offset - a.time_offset).max(1e-6);
+        let raw_t = ((t - a.time_offset) / span) as f32;
+        let eased = a.easing.apply(raw_t) as f64;
+        (a.speed + (b.speed - a.speed) * eased).clamp(0.1, 8.0)
+    }
+
+    /// Computes exact integral of speed over `[0, local_t]` in source seconds.
+    pub fn integrated_source_offset(&self, local_t: f64) -> f64 {
+        let t = local_t.max(0.0);
+        if self.speed_keyframes.is_empty() {
+            return t * self.playback_rate.clamp(0.1, 8.0);
+        }
+        let mut total = 0.0_f64;
+        let first = &self.speed_keyframes[0];
+        if t <= first.time_offset {
+            return t * first.speed.clamp(0.1, 8.0);
+        }
+        total += first.time_offset.max(0.0) * first.speed.clamp(0.1, 8.0);
+        for pair in self.speed_keyframes.windows(2) {
+            let a = &pair[0];
+            let b = &pair[1];
+            if t <= a.time_offset {
+                break;
+            }
+            let seg_end = t.min(b.time_offset);
+            let dt = (seg_end - a.time_offset).max(0.0);
+            if dt <= 1e-9 {
+                continue;
+            }
+            let span = (b.time_offset - a.time_offset).max(1e-6);
+            let sa = a.speed.clamp(0.1, 8.0);
+            let sb = b.speed.clamp(0.1, 8.0);
+            // Closed-form antiderivative of easing on [0, u] where u = dt / span
+            let u = (dt / span).clamp(0.0, 1.0);
+            let ease_integral = match a.easing {
+                Easing::Linear => 0.5 * u * u,
+                Easing::EaseIn => (u * u * u) / 3.0,
+                Easing::EaseOut => u * u - (u * u * u) / 3.0,
+                Easing::EaseInOut => u * u * u - 0.5 * u * u * u * u,
+                Easing::Hold => 0.0,
+            };
+            total += sa * dt + (sb - sa) * span * ease_integral;
+            if t <= b.time_offset {
+                return total;
+            }
+        }
+        let last = &self.speed_keyframes[self.speed_keyframes.len() - 1];
+        if t > last.time_offset {
+            total += (t - last.time_offset) * last.speed.clamp(0.1, 8.0);
+        }
+        total
+    }
+
+    pub fn upsert_speed_keyframe(&mut self, time_offset: f64, speed: f64, easing: Easing) {
+        let clamped_t = time_offset.clamp(0.0, self.duration.max(0.0));
+        let spd = speed.clamp(0.1, 8.0);
+        if let Some(existing) = self
+            .speed_keyframes
+            .iter_mut()
+            .find(|kf| (kf.time_offset - clamped_t).abs() < 0.015)
+        {
+            existing.speed = spd;
+            existing.easing = easing;
+        } else {
+            self.speed_keyframes.push(SpeedKeyframe {
+                time_offset: clamped_t,
+                speed: spd,
+                easing,
+            });
+            self.speed_keyframes.sort_by(|a, b| {
+                a.time_offset
+                    .partial_cmp(&b.time_offset)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+    }
+
+    pub fn remove_speed_keyframe_near(&mut self, time_offset: f64, tolerance: f64) -> bool {
+        if let Some(idx) = self
+            .speed_keyframes
+            .iter()
+            .position(|kf| (kf.time_offset - time_offset).abs() <= tolerance)
+        {
+            self.speed_keyframes.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Computes the source media timestamp for this clip at `timeline_time`,
-    /// taking `source_in`, `playback_rate`, `reverse`, and `freeze_frame` into account.
+    /// taking `source_in`, `playback_rate`, `speed_keyframes`, `reverse`, and `freeze_frame` into account.
     pub fn source_time_at(&self, timeline_time: f64, asset_duration: f64) -> f64 {
         if let Some(frozen) = self.freeze_frame {
             return frozen.max(0.0);
         }
-        let rate = self.playback_rate.clamp(0.1, 8.0);
-        let local = (timeline_time - self.start_time).max(0.0) * rate;
+        let local_t = (timeline_time - self.start_time).max(0.0);
+        let mapped = self.integrated_source_offset(local_t);
         if self.reverse {
-            let span = self.duration.max(0.0) * rate;
+            let span = self.integrated_source_offset(self.duration.max(0.0));
             let raw_end = self.source_in + span;
             let start_from = if asset_duration > 0.0 {
                 raw_end.min(asset_duration)
             } else {
                 raw_end
             };
-            (start_from - local).max(0.0)
+            (start_from - mapped).max(0.0)
         } else {
-            self.source_in + local
+            self.source_in + mapped
         }
     }
 
     pub fn supports_speed_control(&self) -> bool {
         matches!(
             self.content,
-            ClipContent::Video { .. } | ClipContent::Audio { .. }
+            ClipContent::Video { .. } | ClipContent::Audio { .. } | ClipContent::Compound(_)
         )
     }
 
-    /// Returns true if this clip supports chromakey filtering (Video and Image clips).
+    /// Returns true if this clip supports chromakey filtering (Video, Image, and Compound clips).
     pub fn supports_chroma_key(&self) -> bool {
         matches!(
             self.content,
-            ClipContent::Video { .. } | ClipContent::Image { .. }
+            ClipContent::Video { .. } | ClipContent::Image { .. } | ClipContent::Compound(_)
         )
     }
 
@@ -2346,7 +3293,7 @@ impl Clip {
     pub fn has_audio(&self) -> bool {
         matches!(
             self.content,
-            ClipContent::Audio { .. } | ClipContent::Video { .. }
+            ClipContent::Audio { .. } | ClipContent::Video { .. } | ClipContent::Compound(_)
         )
     }
 
@@ -2498,6 +3445,9 @@ pub struct Project {
     pub work_area_in: Option<f64>,
     #[serde(default)]
     pub work_area_out: Option<f64>,
+    /// When true, timeline preview prefers lightweight proxy media when available (exports always use full-res).
+    #[serde(default)]
+    pub use_proxies: bool,
     pub next_id: u64,
 }
 
@@ -2516,6 +3466,7 @@ impl Default for Project {
             markers: Vec::new(),
             work_area_in: None,
             work_area_out: None,
+            use_proxies: false,
             next_id: 1,
         };
         let v1 = p.alloc_id();
@@ -2777,13 +3728,344 @@ impl Project {
             return None;
         }
         match content {
-            ClipContent::Video { .. } => Some(video_tracks[0]),
+            ClipContent::Video { .. } | ClipContent::Compound(_) => Some(video_tracks[0]),
             ClipContent::Image { .. } => Some(*video_tracks.get(1).unwrap_or(&video_tracks[0])),
-            ClipContent::Text(_) | ClipContent::Drawing(_) => {
+            ClipContent::Text(_) | ClipContent::Drawing(_) | ClipContent::Adjustment => {
                 Some(*video_tracks.last().unwrap_or(&video_tracks[0]))
             }
             ClipContent::Audio { .. } => self.first_track_of_kind(TrackKind::Audio),
         }
+    }
+
+    /// Creates and adds an Adjustment Layer clip at `start_time` with `duration` on the top video track.
+    pub fn add_adjustment_clip(&mut self, start_time: f64, duration: f64) -> ClipId {
+        let track_id = self
+            .preferred_video_track_for(&ClipContent::Adjustment)
+            .unwrap_or_else(|| self.add_track("Adjustment Track", TrackKind::Video));
+        let id = self.alloc_id();
+        let clip = Clip::new(
+            id,
+            "Adjustment Layer",
+            start_time.max(0.0),
+            duration.max(0.25),
+            ClipContent::Adjustment,
+        );
+        self.add_clip_to_track(track_id, clip);
+        id
+    }
+
+    /// Detaches embedded audio from a Video clip onto an Audio track, muting the Video clip's audio.
+    pub fn detach_audio_from_video(&mut self, clip_id: ClipId) -> Option<ClipId> {
+        let (orig_clip, asset_id, audio_props) = {
+            let (_, clip) = self.find_clip(clip_id)?;
+            let ClipContent::Video { asset_id, audio } = &clip.content else {
+                return None;
+            };
+            (clip.clone(), *asset_id, audio.clone())
+        };
+        let audio_track_id = self
+            .first_track_of_kind(TrackKind::Audio)
+            .unwrap_or_else(|| self.add_track("Audio (Detached)", TrackKind::Audio));
+        let new_id = self.alloc_id();
+        let mut audio_clip = Clip::new(
+            new_id,
+            format!("{} (Audio)", orig_clip.name),
+            orig_clip.start_time,
+            orig_clip.duration,
+            ClipContent::Audio {
+                asset_id,
+                audio: AudioProperties {
+                    muted: false,
+                    ..audio_props
+                },
+            },
+        );
+        audio_clip.source_in = orig_clip.source_in;
+        audio_clip.playback_rate = orig_clip.playback_rate;
+        audio_clip.speed_keyframes = orig_clip.speed_keyframes.clone();
+        audio_clip.reverse = orig_clip.reverse;
+        audio_clip.freeze_frame = orig_clip.freeze_frame;
+
+        if let Some((_, vid)) = self.find_clip_mut(clip_id) {
+            if let ClipContent::Video { audio, .. } = &mut vid.content {
+                audio.muted = true;
+            }
+        }
+        self.add_clip_to_track(audio_track_id, audio_clip);
+        Some(new_id)
+    }
+
+    /// Inserts a styled, animated motion-graphics template clip at `at_time`.
+    pub fn add_motion_graphic_template(
+        &mut self,
+        template: MotionGraphicTemplate,
+        at_time: f64,
+    ) -> ClipId {
+        let track_id = self
+            .preferred_video_track_for(&ClipContent::Text(TextProperties::default()))
+            .unwrap_or_else(|| self.add_track("Graphics", TrackKind::Video));
+        let id = self.alloc_id();
+        let (name, duration, props, transform, tr_in, tr_out) = match template {
+            MotionGraphicTemplate::LowerThirdModern => (
+                "Lower Third (Modern)",
+                4.5,
+                TextProperties {
+                    text: "JORDAN TAYLOR\nLead Designer & Director".into(),
+                    font_size_rel: 0.044,
+                    color: [255, 255, 255, 255],
+                    outline_enabled: false,
+                    bg_enabled: true,
+                    bg_color: [24, 96, 210, 220],
+                    bg_padding_rel: 0.018,
+                    alignment: TextAlign::Left,
+                    shadow_enabled: true,
+                    shadow_color: [0, 0, 0, 170],
+                    shadow_offset_x_rel: 0.003,
+                    shadow_offset_y_rel: 0.004,
+                    animation: TextAnimationKind::SlideUp,
+                    animation_duration: 0.65,
+                    ..TextProperties::default()
+                },
+                Transform {
+                    x: 0.24,
+                    y: 0.84,
+                    ..Transform::default()
+                },
+                ClipTransition::new(TransitionKind::SlideRight, 0.35),
+                ClipTransition::new(TransitionKind::CrossDissolve, 0.35),
+            ),
+            MotionGraphicTemplate::LowerThirdNews => (
+                "Breaking News Banner",
+                5.0,
+                TextProperties {
+                    text: "LIVE UPDATE  |  RUST VIDEO EDITOR".into(),
+                    font_size_rel: 0.042,
+                    color: [255, 255, 255, 255],
+                    outline_enabled: false,
+                    bg_enabled: true,
+                    bg_color: [200, 32, 42, 235],
+                    bg_padding_rel: 0.016,
+                    alignment: TextAlign::Center,
+                    shadow_enabled: true,
+                    letter_spacing_rel: 0.002,
+                    animation: TextAnimationKind::Typewriter,
+                    animation_duration: 1.0,
+                    ..TextProperties::default()
+                },
+                Transform {
+                    x: 0.5,
+                    y: 0.89,
+                    ..Transform::default()
+                },
+                ClipTransition::new(TransitionKind::WipeRight, 0.3),
+                ClipTransition::new(TransitionKind::WipeLeft, 0.3),
+            ),
+            MotionGraphicTemplate::CalloutBadge => (
+                "Callout Badge",
+                3.5,
+                TextProperties {
+                    text: "PRO TIP!".into(),
+                    font_size_rel: 0.052,
+                    color: [20, 22, 28, 255],
+                    outline_enabled: false,
+                    bg_enabled: true,
+                    bg_color: [250, 204, 42, 245],
+                    bg_padding_rel: 0.018,
+                    alignment: TextAlign::Center,
+                    shadow_enabled: true,
+                    animation: TextAnimationKind::PopScale,
+                    animation_duration: 0.5,
+                    ..TextProperties::default()
+                },
+                Transform {
+                    x: 0.78,
+                    y: 0.20,
+                    ..Transform::default()
+                },
+                ClipTransition::default(),
+                ClipTransition::new(TransitionKind::ZoomOut, 0.25),
+            ),
+            MotionGraphicTemplate::TitleCardCinema => (
+                "Cinema Title Card",
+                4.0,
+                TextProperties {
+                    text: "CHAPTER ONE\nTHE JOURNEY BEGINS".into(),
+                    font_size_rel: 0.072,
+                    color: [248, 245, 236, 255],
+                    outline_enabled: false,
+                    bg_enabled: false,
+                    alignment: TextAlign::Center,
+                    shadow_enabled: true,
+                    shadow_color: [0, 0, 0, 210],
+                    shadow_offset_x_rel: 0.004,
+                    shadow_offset_y_rel: 0.006,
+                    letter_spacing_rel: 0.005,
+                    line_height_mult: 1.35,
+                    animation: TextAnimationKind::FadeIn,
+                    animation_duration: 1.1,
+                    ..TextProperties::default()
+                },
+                Transform {
+                    x: 0.5,
+                    y: 0.48,
+                    ..Transform::default()
+                },
+                ClipTransition::new(TransitionKind::CrossDissolve, 0.5),
+                ClipTransition::new(TransitionKind::CrossDissolve, 0.6),
+            ),
+            MotionGraphicTemplate::SubscribeBanner => (
+                "Subscribe CTA",
+                3.5,
+                TextProperties {
+                    text: "LIKE & SUBSCRIBE".into(),
+                    font_size_rel: 0.048,
+                    color: [255, 255, 255, 255],
+                    outline_enabled: true,
+                    outline_color: [120, 10, 20, 230],
+                    bg_enabled: true,
+                    bg_color: [224, 38, 48, 240],
+                    bg_padding_rel: 0.018,
+                    alignment: TextAlign::Center,
+                    shadow_enabled: true,
+                    animation: TextAnimationKind::WordByWord,
+                    animation_duration: 0.7,
+                    ..TextProperties::default()
+                },
+                Transform {
+                    x: 0.5,
+                    y: 0.82,
+                    ..Transform::default()
+                },
+                ClipTransition::new(TransitionKind::SlideUp, 0.3),
+                ClipTransition::new(TransitionKind::SlideDown, 0.3),
+            ),
+        };
+        let mut clip = Clip::new(
+            id,
+            name,
+            at_time.max(0.0),
+            duration,
+            ClipContent::Text(props),
+        );
+        clip.transform = transform;
+        clip.transition_in = tr_in;
+        clip.transition_out = tr_out;
+        self.add_clip_to_track(track_id, clip);
+        id
+    }
+
+    /// Groups one or more timeline clips into a single nested Compound Clip preserving track order & timing.
+    pub fn create_compound_clip(
+        &mut self,
+        clip_ids: &[ClipId],
+        name: impl Into<String>,
+    ) -> Option<ClipId> {
+        if clip_ids.is_empty() {
+            return None;
+        }
+        let id_set: std::collections::HashSet<ClipId> = clip_ids.iter().copied().collect();
+        let mut min_start = f64::INFINITY;
+        let mut max_end = 0.0_f64;
+        let mut target_video_track: Option<TrackId> = None;
+
+        for track in &self.tracks {
+            for c in &track.clips {
+                if id_set.contains(&c.id) {
+                    min_start = min_start.min(c.start_time);
+                    max_end = max_end.max(c.end_time());
+                    if track.kind == TrackKind::Video && target_video_track.is_none() {
+                        target_video_track = Some(track.id);
+                    }
+                }
+            }
+        }
+        if !min_start.is_finite() || max_end <= min_start {
+            return None;
+        }
+
+        let mut nested_tracks: Vec<Track> = Vec::new();
+        for track in &mut self.tracks {
+            let mut extracted: Vec<Clip> = Vec::new();
+            let mut i = 0;
+            while i < track.clips.len() {
+                if id_set.contains(&track.clips[i].id) {
+                    let mut c = track.clips.remove(i);
+                    c.start_time = (c.start_time - min_start).max(0.0);
+                    extracted.push(c);
+                } else {
+                    i += 1;
+                }
+            }
+            if !extracted.is_empty() {
+                let mut t_copy = Track::new(track.id, track.name.clone(), track.kind);
+                t_copy.muted = track.muted;
+                t_copy.hidden = track.hidden;
+                t_copy.effects = track.effects.clone();
+                t_copy.clips = extracted;
+                nested_tracks.push(t_copy);
+            }
+        }
+        if nested_tracks.is_empty() {
+            return None;
+        }
+
+        let dur = (max_end - min_start).max(0.1);
+        let dest_track = target_video_track
+            .or_else(|| self.first_track_of_kind(TrackKind::Video))
+            .unwrap_or_else(|| self.add_track("Compound Track", TrackKind::Video));
+        let comp_id = self.alloc_id();
+        let comp_clip = Clip::new(
+            comp_id,
+            name,
+            min_start,
+            dur,
+            ClipContent::Compound(CompoundClipData {
+                tracks: nested_tracks,
+                internal_duration: dur,
+            }),
+        );
+        self.add_clip_to_track(dest_track, comp_clip);
+        Some(comp_id)
+    }
+
+    /// Unpacks a Compound Clip back onto main timeline tracks at its current start time.
+    pub fn decompose_compound_clip(&mut self, clip_id: ClipId) -> Vec<ClipId> {
+        let Some((base_start, base_source_in, data)) = ({
+            let mut found = None;
+            for track in &mut self.tracks {
+                if let Some(pos) = track.clips.iter().position(|c| c.id == clip_id) {
+                    if let ClipContent::Compound(data) = &track.clips[pos].content {
+                        let start = track.clips[pos].start_time;
+                        let src_in = track.clips[pos].source_in;
+                        let cloned = data.clone();
+                        track.clips.remove(pos);
+                        found = Some((start, src_in, cloned));
+                    }
+                    break;
+                }
+            }
+            found
+        }) else {
+            return Vec::new();
+        };
+
+        let mut restored_ids = Vec::new();
+        for nested_track in data.tracks {
+            let dest_tid = if self.tracks.iter().any(|t| t.id == nested_track.id && t.kind == nested_track.kind) {
+                nested_track.id
+            } else {
+                self.first_track_of_kind(nested_track.kind)
+                    .unwrap_or_else(|| self.add_track(nested_track.name.clone(), nested_track.kind))
+            };
+            for mut c in nested_track.clips {
+                let new_id = self.alloc_id();
+                c.id = new_id;
+                c.start_time = (base_start + c.start_time - base_source_in).max(0.0);
+                self.add_clip_to_track(dest_tid, c);
+                restored_ids.push(new_id);
+            }
+        }
+        restored_ids
     }
 
     pub fn add_clip_to_track(&mut self, track_id: TrackId, clip: Clip) -> Option<ClipId> {
@@ -3047,14 +4329,22 @@ impl Project {
         let left_dur = split_time - orig.start_time;
         let right_dur = orig.duration - left_dur;
         let mid_transform = orig.evaluate_transform(split_time);
-        let rate = orig.playback_rate.clamp(0.1, 8.0);
+        let left_src_span = orig.integrated_source_offset(left_dur);
+        let total_src_span = orig.integrated_source_offset(orig.duration);
+        let right_src_span = (total_src_span - left_src_span).max(0.0);
 
         let mut left = orig.clone();
         left.duration = left_dur;
         left.transition_out = ClipTransition::default();
         if orig.reverse && orig.freeze_frame.is_none() {
             // In reverse, the left segment covers the later source range
-            left.source_in += right_dur * rate;
+            left.source_in += right_src_span;
+        }
+        if !orig.speed_keyframes.is_empty() {
+            let mid_speed = orig.evaluate_speed_at(left_dur);
+            left.speed_keyframes
+                .retain(|kf| kf.time_offset <= left_dur + 1e-4);
+            left.upsert_speed_keyframe(left_dur, mid_speed, Easing::Linear);
         }
         left.keyframes.retain(|kf| kf.time_offset <= left_dur + 1e-4);
         if !orig.keyframes.is_empty() {
@@ -3090,7 +4380,30 @@ impl Project {
         right.start_time = split_time;
         right.duration = right_dur;
         if !right.reverse && right.freeze_frame.is_none() {
-            right.source_in += left_dur * rate;
+            right.source_in += left_src_span;
+        }
+        if !right.speed_keyframes.is_empty() {
+            let mid_speed = right.evaluate_speed_at(left_dur);
+            let mut r_skfs: Vec<SpeedKeyframe> = right
+                .speed_keyframes
+                .into_iter()
+                .filter(|kf| kf.time_offset >= left_dur - 1e-4)
+                .map(|mut kf| {
+                    kf.time_offset = (kf.time_offset - left_dur).max(0.0);
+                    kf
+                })
+                .collect();
+            if !r_skfs.is_empty() && r_skfs[0].time_offset > 0.01 {
+                r_skfs.insert(
+                    0,
+                    SpeedKeyframe {
+                        time_offset: 0.0,
+                        speed: mid_speed,
+                        easing: Easing::Linear,
+                    },
+                );
+            }
+            right.speed_keyframes = r_skfs;
         }
         right.transition_in = ClipTransition::default();
         let mut right_kfs: Vec<MotionKeyframe> = right
@@ -3235,6 +4548,141 @@ impl Project {
         let json = std::fs::read_to_string(path)?;
         let proj = serde_json::from_str(&json)?;
         Ok(proj)
+    }
+}
+
+/// Built-in project templates for common video workflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProjectTemplateKind {
+    YouTube16x9,
+    VerticalShorts9x16,
+    PipTutorial,
+    PodcastAudiogram1x1,
+}
+
+impl ProjectTemplateKind {
+    pub const ALL: &'static [ProjectTemplateKind] = &[
+        ProjectTemplateKind::YouTube16x9,
+        ProjectTemplateKind::VerticalShorts9x16,
+        ProjectTemplateKind::PipTutorial,
+        ProjectTemplateKind::PodcastAudiogram1x1,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::YouTube16x9 => "YouTube 16:9 (Intro + Main + Outro)",
+            Self::VerticalShorts9x16 => "Vertical Shorts / Reels (9:16)",
+            Self::PipTutorial => "Picture-in-Picture Tutorial (16:9)",
+            Self::PodcastAudiogram1x1 => "Podcast Audiogram (Square 1:1)",
+        }
+    }
+
+    pub fn build_project(self) -> Project {
+        let mut p = Project::default();
+        p.tracks.clear();
+        p.scene_groups.clear();
+        p.markers.clear();
+        match self {
+            Self::YouTube16x9 => {
+                p.name = "YouTube Video (16:9)".into();
+                p.width = 1920;
+                p.height = 1080;
+                p.fps = 30.0;
+                let g_intro = p.add_scene_group("Intro", Some([76, 154, 245]));
+                let g_main = p.add_scene_group("Main Content", Some([72, 198, 152]));
+                p.add_track_to_scene_group("V1 Main Footage", TrackKind::Video, Some(g_main));
+                p.add_track_to_scene_group("V2 B-Roll / Overlays", TrackKind::Video, Some(g_main));
+                p.add_track_to_scene_group("V3 Titles & Graphics", TrackKind::Video, Some(g_intro));
+                p.add_track_to_scene_group("A1 Dialogue", TrackKind::Audio, Some(g_main));
+                p.add_track_to_scene_group("A2 Music Bed", TrackKind::Audio, Some(g_main));
+                p.add_motion_graphic_template(MotionGraphicTemplate::TitleCardCinema, 0.0);
+                p.add_motion_graphic_template(MotionGraphicTemplate::LowerThirdModern, 4.5);
+                p.add_motion_graphic_template(MotionGraphicTemplate::SubscribeBanner, 10.0);
+                p.add_marker(0.0, "Intro", None);
+                p.add_marker(4.5, "Main Segment", None);
+                p.add_marker(10.0, "CTA / Outro", None);
+            }
+            Self::VerticalShorts9x16 => {
+                p.name = "Vertical Short (9:16)".into();
+                p.width = 1080;
+                p.height = 1920;
+                p.fps = 30.0;
+                p.add_track("V1 Vertical Video", TrackKind::Video);
+                p.add_track("V2 Captions & Hook", TrackKind::Video);
+                p.add_track("V3 Color Adjustment", TrackKind::Video);
+                p.add_track("A1 Voice & Music", TrackKind::Audio);
+                p.add_motion_graphic_template(MotionGraphicTemplate::CalloutBadge, 0.0);
+                let adj = p.add_adjustment_clip(0.0, 15.0);
+                let eid = p.alloc_id();
+                if let Some((_, c)) = p.find_clip_mut(adj) {
+                    c.effects.push(VideoEffect::new(eid, VideoEffectKind::ColorBalance));
+                }
+                p.add_marker(0.0, "Hook (0-3s)", None);
+                p.add_marker(3.0, "Body", None);
+            }
+            Self::PipTutorial => {
+                p.name = "Tutorial (PiP)".into();
+                p.width = 1920;
+                p.height = 1080;
+                p.fps = 30.0;
+                p.add_track("V1 Screen Recording", TrackKind::Video);
+                p.add_track("V2 Webcam (PiP)", TrackKind::Video);
+                p.add_track("V3 Annotations & Callouts", TrackKind::Video);
+                p.add_track("A1 Voiceover", TrackKind::Audio);
+                p.add_motion_graphic_template(MotionGraphicTemplate::LowerThirdModern, 0.5);
+                p.add_marker(0.0, "Step 1", None);
+                p.add_marker(5.0, "Step 2", None);
+            }
+            Self::PodcastAudiogram1x1 => {
+                p.name = "Podcast Clip (1:1)".into();
+                p.width = 1080;
+                p.height = 1080;
+                p.fps = 30.0;
+                p.background_color = [18, 22, 34, 255];
+                p.add_track("V1 Cover Art", TrackKind::Video);
+                p.add_track("V2 Captions & Header", TrackKind::Video);
+                p.add_track("A1 Podcast Audio", TrackKind::Audio);
+                p.add_motion_graphic_template(MotionGraphicTemplate::TitleCardCinema, 0.0);
+                p.add_marker(0.0, "Quote Start", None);
+            }
+        }
+        p
+    }
+}
+
+/// Serializable reusable project template file (`.rvet.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectTemplate {
+    pub name: String,
+    pub description: String,
+    pub project: Project,
+}
+
+impl ProjectTemplate {
+    pub fn from_project(name: impl Into<String>, description: impl Into<String>, mut project: Project) -> Self {
+        // Strip external file references so the template acts as a clean structural scaffold
+        project.assets.clear();
+        for track in &mut project.tracks {
+            track.clips.retain(|c| {
+                matches!(
+                    c.content,
+                    ClipContent::Text(_) | ClipContent::Drawing(_) | ClipContent::Adjustment
+                )
+            });
+        }
+        Self {
+            name: name.into(),
+            description: description.into(),
+            project,
+        }
+    }
+
+    pub fn to_json_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(serde_json::to_vec_pretty(self)?)
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        Ok(serde_json::from_slice(bytes)?)
     }
 }
 

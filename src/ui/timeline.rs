@@ -18,6 +18,7 @@ pub enum KeyframeLaneKind {
     Motion,
     EffectMix(usize),
     AudioVol,
+    Speed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,6 +89,9 @@ enum PendingTimelineAction {
     RippleDeleteClip(ClipId),
     DuplicateClip(ClipId),
     InsertFreezeFrame(ClipId),
+    DetachAudio(ClipId),
+    DecomposeCompound(ClipId),
+    SelectTrack(TrackId),
     DeleteMarker(MarkerId),
 }
 
@@ -196,6 +200,16 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
         if ui
             .add_enabled(
                 !app.selected_clips.is_empty() || app.selected_clip.is_some(),
+                egui::Button::new("Compound").small(),
+            )
+            .on_hover_text("Group selected clip(s) into a nested Compound Clip (Ctrl+G)")
+            .clicked()
+        {
+            app.create_compound_from_selection();
+        }
+        if ui
+            .add_enabled(
+                !app.selected_clips.is_empty() || app.selected_clip.is_some(),
                 egui::Button::new("Delete").small(),
             )
             .on_hover_text("Delete selected clip(s) (Shift+Del or Ripple mode for Ripple Delete)")
@@ -243,6 +257,8 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
             .on_hover_text("Ripple Delete & Ripple Trim automatically shift downstream clips on the track");
         ui.checkbox(&mut app.show_keyframe_lane, "KF Lane")
             .on_hover_text("Show interactive keyframe editor lane for the selected clip");
+        ui.checkbox(&mut app.show_filmstrips, "Thumbs")
+            .on_hover_text("Show video & image filmstrip thumbnails inside timeline clips");
 
         if app.selected_clips.len() > 1 {
             ui.label(
@@ -577,6 +593,9 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                 if let Some(pos) = ruler_resp.interact_pointer_pos() {
                     let sec = ((pos.x - tracks_origin_x) / pps).max(0.0) as f64;
                     app.seek(sec);
+                    if ruler_resp.dragged() {
+                        app.trigger_audio_scrub(sec);
+                    }
                 }
             }
 
@@ -1068,7 +1087,9 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                         );
                         child_ui.spacing_mut().item_spacing = egui::vec2(3.0, 1.0);
                         let can_delete_track = app.project.tracks.len() > 2;
+                        let is_track_selected = app.selected_track == Some(track_id);
                         let track = &mut app.project.tracks[track_idx];
+                        let track_fx_count = track.active_effect_count();
                         child_ui.horizontal(|ui| {
                             let tag = if track.kind == TrackKind::Video {
                                 egui::RichText::new("V")
@@ -1082,7 +1103,17 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                     .color(egui::Color32::from_rgb(100, 225, 140))
                             };
                             ui.label(tag);
-                            ui.label(egui::RichText::new(&track.name).small().strong());
+                            let name_rt = egui::RichText::new(&track.name)
+                                .small()
+                                .strong()
+                                .color(if is_track_selected {
+                                    egui::Color32::from_rgb(255, 225, 120)
+                                } else {
+                                    egui::Color32::from_gray(230)
+                                });
+                            if ui.selectable_label(is_track_selected, name_rt).clicked() {
+                                pending_actions.push(PendingTimelineAction::SelectTrack(track_id));
+                            }
                         });
                         child_ui.horizontal(|ui| {
                             if ui
@@ -1110,6 +1141,29 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 .clicked()
                             {
                                 track.locked = !track.locked;
+                            }
+                            if track.kind == TrackKind::Video {
+                                let fx_lbl = if track_fx_count > 0 {
+                                    format!("FX×{track_fx_count}")
+                                } else {
+                                    "FX".to_string()
+                                };
+                                let fx_col = if track_fx_count > 0 {
+                                    egui::Color32::from_rgb(255, 205, 95)
+                                } else {
+                                    egui::Color32::from_gray(165)
+                                };
+                                if ui
+                                    .selectable_label(
+                                        is_track_selected,
+                                        egui::RichText::new(fx_lbl).small().color(fx_col),
+                                    )
+                                    .on_hover_text("Open Track-Level Effect Stack in Inspector")
+                                    .clicked()
+                                {
+                                    pending_actions
+                                        .push(PendingTimelineAction::SelectTrack(track_id));
+                                }
                             }
                             // Scene group assignment menu
                             ui.menu_button(egui::RichText::new("Grp").small(), |ui| {
@@ -1165,6 +1219,121 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                             let is_selected = app.is_clip_selected(clip.id);
                             let fill = clip_color(&clip.content, is_selected);
                             painter.rect_filled(clip_rect, 4.0, fill);
+
+                            // Draw video/image filmstrip thumbnails inside clips when enabled
+                            if app.show_filmstrips && clip_rect.width() >= 34.0 {
+                                if let ClipContent::Video { asset_id, .. }
+                                | ClipContent::Image { asset_id } = &clip.content
+                                {
+                                    if let Some(asset) = app.project.get_asset(*asset_id).cloned() {
+                                        let strip_count = if matches!(clip.content, ClipContent::Image { .. }) {
+                                            1usize
+                                        } else {
+                                            8usize
+                                        };
+                                        let key = (*asset_id, strip_count);
+                                        if !app.thumbnail_textures.contains_key(&key) {
+                                            let frames = app
+                                                .media_cache
+                                                .get_thumbnail_strip(&asset, strip_count, 48, 28);
+                                            if !frames.is_empty() {
+                                                let handles: Vec<egui::TextureHandle> = frames
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(fi, f)| {
+                                                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                                                            [f.width as usize, f.height as usize],
+                                                            &f.data,
+                                                        );
+                                                        ui.ctx().load_texture(
+                                                            format!("thumb_{}_{}", asset_id, fi),
+                                                            img,
+                                                            egui::TextureOptions::LINEAR,
+                                                        )
+                                                    })
+                                                    .collect();
+                                                app.thumbnail_textures.insert(key, handles);
+                                            }
+                                        }
+                                        if let Some(handles) = app.thumbnail_textures.get(&key) {
+                                            if !handles.is_empty() {
+                                                let thumb_h = (clip_rect.height() - 4.0).max(8.0);
+                                                let thumb_w = (thumb_h * (16.0 / 9.0)).clamp(24.0, 56.0);
+                                                let slots = ((clip_rect.width() / thumb_w).ceil() as usize).clamp(1, 32);
+                                                let clip_painter = painter.with_clip_rect(clip_rect.shrink(1.0));
+                                                let asset_dur = asset.duration.max(0.1);
+                                                for s_i in 0..slots {
+                                                    let frac = (s_i as f64 + 0.5) / slots as f64;
+                                                    let t_clip = clip.start_time + frac * clip.duration;
+                                                    let src_t = clip.source_time_at(t_clip, asset_dur);
+                                                    let idx = ((src_t / asset_dur) * handles.len() as f64)
+                                                        .floor()
+                                                        .clamp(0.0, (handles.len() - 1) as f64)
+                                                        as usize;
+                                                    let tr = egui::Rect::from_min_size(
+                                                        egui::pos2(
+                                                            clip_rect.min.x + s_i as f32 * thumb_w,
+                                                            clip_rect.min.y + 2.0,
+                                                        ),
+                                                        egui::vec2(thumb_w, thumb_h),
+                                                    );
+                                                    clip_painter.image(
+                                                        handles[idx].id(),
+                                                        tr,
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(0.0, 0.0),
+                                                            egui::pos2(1.0, 1.0),
+                                                        ),
+                                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 135),
+                                                    );
+                                                }
+                                                // Subtle top gradient band so clip title remains legible
+                                                clip_painter.rect_filled(
+                                                    egui::Rect::from_min_size(
+                                                        clip_rect.min,
+                                                        egui::vec2(clip_rect.width(), 16.0),
+                                                    ),
+                                                    0.0,
+                                                    egui::Color32::from_rgba_unmultiplied(12, 16, 24, 145),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Draw equal-power crossfade X overlay when same-track audio clips overlap
+                            if let ClipContent::Audio { audio, .. } = &clip.content {
+                                if audio.auto_crossfade {
+                                    for o_idx in 0..clip_count {
+                                        if o_idx == c_idx {
+                                            continue;
+                                        }
+                                        let other = &app.project.tracks[track_idx].clips[o_idx];
+                                        if other.start_time < clip.start_time && other.end_time() > clip.start_time {
+                                            let ov_end = other.end_time().min(clip.end_time());
+                                            let ov_w = ((ov_end - clip.start_time) as f32 * pps).max(4.0);
+                                            let xr = egui::Rect::from_min_size(
+                                                clip_rect.min,
+                                                egui::vec2(ov_w.min(clip_rect.width()), clip_rect.height()),
+                                            );
+                                            painter.rect_filled(
+                                                xr,
+                                                2.0,
+                                                egui::Color32::from_rgba_unmultiplied(255, 225, 110, 50),
+                                            );
+                                            painter.line_segment(
+                                                [xr.min, xr.max],
+                                                egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(255, 225, 110)),
+                                            );
+                                            painter.line_segment(
+                                                [egui::pos2(xr.min.x, xr.max.y), egui::pos2(xr.max.x, xr.min.y)],
+                                                egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(255, 225, 110)),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
 
                             // Draw waveform inside Audio/Video clips
                             if let ClipContent::Audio { asset_id, .. }
@@ -1617,6 +1786,21 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         );
                                         ui.close_menu();
                                     }
+                                    if matches!(clip.content, ClipContent::Video { .. })
+                                        && ui.button("Detach Audio to Track").clicked()
+                                    {
+                                        pending_actions
+                                            .push(PendingTimelineAction::DetachAudio(clip.id));
+                                        ui.close_menu();
+                                    }
+                                    if matches!(clip.content, ClipContent::Compound(_))
+                                        && ui.button("Decompose Compound Clip").clicked()
+                                    {
+                                        pending_actions.push(
+                                            PendingTimelineAction::DecomposeCompound(clip.id),
+                                        );
+                                        ui.close_menu();
+                                    }
                                     if ui.button("Duplicate Clip (Ctrl+D)").clicked() {
                                         pending_actions
                                             .push(PendingTimelineAction::DuplicateClip(clip.id));
@@ -1914,6 +2098,17 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 ));
                             }
                         }
+                        for (i, skf) in sel_clip.speed_keyframes.iter().enumerate() {
+                            diamonds.push((
+                                KeyframeLaneKind::Speed,
+                                i,
+                                skf.time_offset,
+                                skf.easing,
+                                y_cursor + 46.0,
+                                egui::Color32::from_rgb(255, 130, 195),
+                                format!("Speed Ramp {:.2}x ({:.2}s)", skf.speed, skf.time_offset),
+                            ));
+                        }
 
                         for (kind, kf_idx, t_off, easing, dy, col, tip) in diamonds {
                             let abs_t = sel_clip.start_time + t_off;
@@ -1976,6 +2171,11 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                                         }
                                                     }
                                                 }
+                                                KeyframeLaneKind::Speed => {
+                                                    if let Some(k) = c.speed_keyframes.get_mut(kf_idx) {
+                                                        k.time_offset = new_off;
+                                                    }
+                                                }
                                             }
                                             app.mark_dirty();
                                         }
@@ -1996,6 +2196,9 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                                 if let ClipContent::Audio { audio, .. } | ClipContent::Video { audio, .. } = &mut c.content {
                                                     audio.keyframes.sort_by(|a, b| a.time_offset.partial_cmp(&b.time_offset).unwrap_or(std::cmp::Ordering::Equal));
                                                 }
+                                            }
+                                            KeyframeLaneKind::Speed => {
+                                                c.speed_keyframes.sort_by(|a, b| a.time_offset.partial_cmp(&b.time_offset).unwrap_or(std::cmp::Ordering::Equal));
                                             }
                                         }
                                     }
@@ -2021,6 +2224,9 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                                         if let Some(k) = audio.keyframes.get_mut(kf_idx) { k.easing = e; }
                                                     }
                                                 }
+                                                KeyframeLaneKind::Speed => {
+                                                    if let Some(k) = c.speed_keyframes.get_mut(kf_idx) { k.easing = e; }
+                                                }
                                             }
                                             app.mark_dirty();
                                         }
@@ -2044,6 +2250,9 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                                 if let ClipContent::Audio { audio, .. } | ClipContent::Video { audio, .. } = &mut c.content {
                                                     if kf_idx < audio.keyframes.len() { audio.keyframes.remove(kf_idx); }
                                                 }
+                                            }
+                                            KeyframeLaneKind::Speed => {
+                                                if kf_idx < c.speed_keyframes.len() { c.speed_keyframes.remove(kf_idx); }
                                             }
                                         }
                                         app.mark_dirty();
@@ -2227,6 +2436,15 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
             PendingTimelineAction::InsertFreezeFrame(cid) => {
                 app.insert_freeze_frame_for_clip(cid, 2.0);
             }
+            PendingTimelineAction::DetachAudio(cid) => {
+                app.detach_audio_selected(cid);
+            }
+            PendingTimelineAction::DecomposeCompound(cid) => {
+                app.decompose_selected_compound(cid);
+            }
+            PendingTimelineAction::SelectTrack(tid) => {
+                app.select_track(tid);
+            }
             PendingTimelineAction::DeleteMarker(mid) => {
                 app.push_undo();
                 app.project.remove_marker(mid);
@@ -2240,6 +2458,7 @@ fn kind_id(kind: KeyframeLaneKind) -> u64 {
     match kind {
         KeyframeLaneKind::Motion => 0,
         KeyframeLaneKind::AudioVol => 1,
+        KeyframeLaneKind::Speed => 2,
         KeyframeLaneKind::EffectMix(i) => 100 + i as u64,
     }
 }
@@ -2264,6 +2483,8 @@ fn clip_color(content: &ClipContent, selected: bool) -> egui::Color32 {
         ClipContent::Text(_) => [190, 128, 40],
         ClipContent::Drawing(_) => [138, 72, 192],
         ClipContent::Audio { .. } => [52, 152, 86],
+        ClipContent::Adjustment => [196, 86, 152],
+        ClipContent::Compound(_) => [42, 156, 198],
     };
     if selected {
         egui::Color32::from_rgb(

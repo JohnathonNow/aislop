@@ -1,9 +1,10 @@
 use crate::media::{
-    SUPPORTED_AUDIO_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_MEDIA_EXTENSIONS,
-    SUPPORTED_VIDEO_EXTENSIONS,
+    ProxyStatus, SUPPORTED_AUDIO_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS,
+    SUPPORTED_MEDIA_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS,
 };
 use crate::model::{
-    ClipTransition, DrawingTool, EffectPreset, MediaKind, TransitionKind, VideoEffectKind,
+    ClipTransition, DrawingTool, EffectPreset, MediaKind, MotionGraphicTemplate, TransitionKind,
+    VideoEffectKind,
 };
 use crate::subtitles::{
     apply_text_style_to_track, shift_track_clips, SubtitleStylePreset,
@@ -111,6 +112,17 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
     if ui
         .add_sized(
             [ui.available_width(), 24.0],
+            egui::Button::new("+ Adjustment Layer"),
+        )
+        .on_hover_text("Adds an Adjustment Layer clip that applies color grading & effects to all layers below it")
+        .clicked()
+    {
+        app.add_adjustment_layer();
+    }
+
+    if ui
+        .add_sized(
+            [ui.available_width(), 24.0],
             egui::Button::new("+ Sample Trackable Sticker"),
         )
         .on_hover_text("Adds a transparent badge image you can animate with Record Mouse Tracking")
@@ -129,6 +141,24 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
     {
         app.add_sample_greenscreen_video();
     }
+
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Motion Graphics Templates")
+            .strong()
+            .color(egui::Color32::from_rgb(160, 235, 190)),
+    )
+    .default_open(false)
+    .show(ui, |ui| {
+        for &tpl in MotionGraphicTemplate::ALL {
+            if ui
+                .add_sized([ui.available_width(), 22.0], egui::Button::new(tpl.label()).small())
+                .clicked()
+            {
+                app.add_motion_graphic(tpl);
+            }
+        }
+    });
 
     ui.add_space(6.0);
     ui.separator();
@@ -536,7 +566,18 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
         ui.separator();
     }
 
-    ui.label(egui::RichText::new("Project Media Bin").strong());
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Project Media Bin").strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Gen Proxies")
+                .on_hover_text("Generate lightweight 270p proxies for faster preview scrubbing (exports always use full-res)")
+                .clicked()
+            {
+                app.generate_all_proxies();
+            }
+        });
+    });
     ui.add_space(4.0);
 
     let assets: Vec<_> = app.project.assets.clone();
@@ -559,6 +600,7 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
                             ("DEMO", egui::Color32::from_rgb(185, 130, 240))
                         }
                     };
+                    let proxy_st = app.media_cache.get_proxy_status(asset.id);
                     egui::Frame::group(ui.style())
                         .fill(egui::Color32::from_rgb(30, 33, 42))
                         .show(ui, |ui| {
@@ -570,6 +612,23 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         .color(badge_color),
                                 );
                                 ui.label(egui::RichText::new(&asset.name).strong());
+                                match &proxy_st {
+                                    ProxyStatus::Ready { width, height, .. } => {
+                                        ui.label(
+                                            egui::RichText::new(format!("PROXY {width}x{height}"))
+                                                .small()
+                                                .color(egui::Color32::from_rgb(110, 225, 165)),
+                                        );
+                                    }
+                                    ProxyStatus::Generating => {
+                                        ui.label(
+                                            egui::RichText::new("Indexing...")
+                                                .small()
+                                                .color(egui::Color32::from_rgb(245, 200, 90)),
+                                        );
+                                    }
+                                    _ => {}
+                                }
                             });
                             ui.horizontal(|ui| {
                                 let info = if asset.width > 0 {
@@ -586,6 +645,18 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
                                     |ui| {
                                         if ui.small_button("+ Timeline").clicked() {
                                             app.add_asset_to_timeline(asset.id, app.playhead);
+                                        }
+                                        if asset.kind != MediaKind::Audio
+                                            && matches!(proxy_st, ProxyStatus::None | ProxyStatus::Failed(_))
+                                            && ui
+                                                .small_button("Proxy")
+                                                .on_hover_text("Generate lightweight proxy for this asset")
+                                                .clicked()
+                                        {
+                                            app.media_cache
+                                                .start_proxy_generation_async(asset.clone());
+                                            app.project.use_proxies = true;
+                                            app.mark_dirty();
                                         }
                                     },
                                 );

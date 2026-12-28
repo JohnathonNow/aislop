@@ -1,5 +1,7 @@
-use crate::media::MediaCache;
-use crate::model::{AudioEffects, AudioProperties, ClipContent, Project};
+use crate::media::{AudioBuffer, MediaCache};
+use crate::model::{
+    AudioEffects, AudioProperties, ClipContent, ClipId, Easing, Project, Track, TrackId,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -197,8 +199,9 @@ fn apply_audio_effects_inplace(buf: &mut [f32], sample_rate: u32, fx: &AudioEffe
     }
 }
 
-/// Mixes all active audio clips (and audio from video clips) in `[start_time, start_time + num_frames/sample_rate)`.
-/// Honors clip speed, reverse playback, freeze-frames, audio volume/pan keyframes, fades, and per-clip EQ/gate/compressor.
+/// Mixes all active audio clips (and audio from video & compound clips) in `[start_time, start_time + num_frames/sample_rate)`.
+/// Honors clip speed/speed-ramps, reverse playback, freeze-frames, equal-power overlap crossfades,
+/// audio volume/pan keyframes, fades, and per-clip EQ/gate/compressor.
 /// Returns interleaved stereo f32 samples (length = `num_frames * 2`).
 pub fn mix_audio_range(
     project: &Project,
@@ -212,14 +215,48 @@ pub fn mix_audio_range(
         return out;
     }
 
+    mix_tracks_into(
+        &mut out,
+        &project.tracks,
+        project,
+        cache,
+        start_time,
+        num_frames,
+        sample_rate,
+        0,
+    );
+
+    // Soft-clipping limiter to prevent harsh digital wrap-around
+    for s in &mut out {
+        if *s > 1.0 || *s < -1.0 {
+            *s = s.tanh();
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mix_tracks_into(
+    out: &mut [f32],
+    tracks: &[Track],
+    project: &Project,
+    cache: &MediaCache,
+    start_time: f64,
+    num_frames: usize,
+    sample_rate: u32,
+    depth: usize,
+) {
+    if depth > 6 {
+        return;
+    }
     let dt = 1.0 / sample_rate as f64;
     let end_time = start_time + num_frames as f64 * dt;
 
-    for track in &project.tracks {
+    for track in tracks {
         if project.is_track_effectively_muted(track) {
             continue;
         }
-        for clip in &track.clips {
+        for (clip_idx, clip) in track.clips.iter().enumerate() {
             if clip.end_time() <= start_time || clip.start_time >= end_time {
                 continue;
             }
@@ -227,6 +264,70 @@ pub fn mix_audio_range(
             if clip.freeze_frame.is_some() {
                 continue;
             }
+
+            // Recursive audio mixing for Compound Clips
+            if let ClipContent::Compound(data) = &clip.content {
+                let first_frame = ((clip.start_time - start_time).max(0.0) * sample_rate as f64)
+                    .floor() as usize;
+                let last_frame = (((clip.end_time() - start_time).max(0.0) * sample_rate as f64)
+                    .ceil() as usize)
+                    .min(num_frames);
+                if first_frame >= last_frame {
+                    continue;
+                }
+                let nested_frames = last_frame - first_frame;
+                let nested_start_t = clip.source_time_at(
+                    start_time + first_frame as f64 * dt,
+                    data.internal_duration,
+                );
+                // If constant 1x forward speed, mix nested chunk directly for full fidelity
+                if !clip.reverse
+                    && clip.speed_keyframes.is_empty()
+                    && (clip.playback_rate - 1.0).abs() < 1e-3
+                {
+                    let mut nested_buf = vec![0.0_f32; nested_frames * 2];
+                    mix_tracks_into(
+                        &mut nested_buf,
+                        &data.tracks,
+                        project,
+                        cache,
+                        nested_start_t,
+                        nested_frames,
+                        sample_rate,
+                        depth + 1,
+                    );
+                    for i in first_frame..last_frame {
+                        let k = (i - first_frame) * 2;
+                        out[i * 2] += nested_buf[k];
+                        out[i * 2 + 1] += nested_buf[k + 1];
+                    }
+                } else {
+                    // Resample nested compound mix when speed-ramped or reversed
+                    let span_secs = data.internal_duration.max(0.1);
+                    let total_nested = ((span_secs * sample_rate as f64).ceil() as usize).min(sample_rate as usize * 120);
+                    let mut full_nested = vec![0.0_f32; total_nested * 2];
+                    mix_tracks_into(
+                        &mut full_nested,
+                        &data.tracks,
+                        project,
+                        cache,
+                        0.0,
+                        total_nested,
+                        sample_rate,
+                        depth + 1,
+                    );
+                    let temp_buf = AudioBuffer::new(sample_rate, 2, full_nested);
+                    for i in first_frame..last_frame {
+                        let t = start_time + i as f64 * dt;
+                        let src_t = clip.source_time_at(t, data.internal_duration);
+                        let (sl, sr) = temp_buf.sample_stereo(src_t);
+                        out[i * 2] += sl;
+                        out[i * 2 + 1] += sr;
+                    }
+                }
+                continue;
+            }
+
             let (asset_id, audio_props): (u64, &AudioProperties) = match &clip.content {
                 ClipContent::Audio { asset_id, audio } => (*asset_id, audio),
                 ClipContent::Video { asset_id, audio } => (*asset_id, audio),
@@ -247,6 +348,27 @@ pub fn mix_audio_range(
                 .min(num_frames);
             if first_frame >= last_frame {
                 continue;
+            }
+
+            // Detect equal-power crossfade overlap regions with neighboring same-track audio clips
+            let mut xfade_in_dur = 0.0_f64;
+            let mut xfade_out_dur = 0.0_f64;
+            if audio_props.auto_crossfade {
+                for (other_idx, other) in track.clips.iter().enumerate() {
+                    if other_idx == clip_idx || !other.has_audio() || other.freeze_frame.is_some() {
+                        continue;
+                    }
+                    // Other clip overlaps our start => we fade in across the overlap
+                    if other.start_time < clip.start_time && other.end_time() > clip.start_time {
+                        let ov = (other.end_time().min(clip.end_time()) - clip.start_time).max(0.0);
+                        xfade_in_dur = xfade_in_dur.max(ov);
+                    }
+                    // Other clip overlaps our end => we fade out across the overlap
+                    if other.start_time > clip.start_time && other.start_time < clip.end_time() {
+                        let ov = (clip.end_time() - other.start_time).max(0.0);
+                        xfade_out_dur = xfade_out_dur.max(ov);
+                    }
+                }
             }
 
             let has_fx = audio_props.effects.is_active();
@@ -277,6 +399,15 @@ pub fn mix_audio_range(
                 if audio_props.fade_out > 0.001 && rem < audio_props.fade_out {
                     env *= (rem / audio_props.fade_out) as f32;
                 }
+                // Equal-power crossfade curves (sin / cos quarter-wave)
+                if xfade_in_dur > 0.005 && local_t < xfade_in_dur {
+                    let p = (local_t / xfade_in_dur).clamp(0.0, 1.0) as f32;
+                    env *= (p * std::f32::consts::FRAC_PI_2).sin();
+                }
+                if xfade_out_dur > 0.005 && rem < xfade_out_dur {
+                    let p = (rem / xfade_out_dur).clamp(0.0, 1.0) as f32;
+                    env *= (p * std::f32::consts::FRAC_PI_2).sin();
+                }
 
                 let src_t = clip.source_time_at(t, asset_dur);
                 let (sl, sr) = buf.sample_stereo(src_t);
@@ -302,14 +433,6 @@ pub fn mix_audio_range(
             }
         }
     }
-
-    // Soft-clipping limiter to prevent harsh digital wrap-around
-    for s in &mut out {
-        if *s > 1.0 || *s < -1.0 {
-            *s = s.tanh();
-        }
-    }
-    out
 }
 
 /// Converts interleaved stereo f32 samples in [-1, 1] into interleaved stereo i16 PCM.
@@ -956,3 +1079,561 @@ fn play_pcm16_blocking(_pcm16: &[i16], _sample_rate: u32, _stop: &AtomicBool) {}
 
 /// Helper to keep audio state cleanly shareable if needed
 pub type SharedAudioLock = Arc<Mutex<()>>;
+
+/// Loudness & peak statistics for an audio clip/region.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AudioLoudnessStats {
+    pub peak_linear: f32,
+    pub peak_db: f32,
+    pub rms_db: f32,
+    /// Approximate integrated loudness in LUFS (K-weighted-approximated stereo RMS).
+    pub approx_lufs: f32,
+}
+
+/// Analyzes peak dBFS, RMS dBFS, and approximate integrated LUFS over `[start_t, end_t]`.
+pub fn analyze_audio_loudness(buf: &AudioBuffer, start_t: f64, end_t: f64) -> AudioLoudnessStats {
+    let sr = buf.sample_rate.max(1) as f64;
+    let total_frames = buf.num_frames();
+    if total_frames == 0 {
+        return AudioLoudnessStats {
+            peak_linear: 0.0,
+            peak_db: -96.0,
+            rms_db: -96.0,
+            approx_lufs: -96.0,
+        };
+    }
+    let f0 = ((start_t.max(0.0) * sr).floor() as usize).min(total_frames);
+    let f1 = ((end_t.max(start_t) * sr).ceil() as usize).min(total_frames);
+    if f1 <= f0 {
+        return AudioLoudnessStats {
+            peak_linear: 0.0,
+            peak_db: -96.0,
+            rms_db: -96.0,
+            approx_lufs: -96.0,
+        };
+    }
+    let mut peak = 0.0_f32;
+    let mut sum_sq = 0.0_f64;
+    let mut count = 0usize;
+    let step = ((f1 - f0) / 120_000).max(1);
+    for fi in (f0..f1).step_by(step) {
+        let t = fi as f64 / sr;
+        let (l, r) = buf.sample_stereo(t);
+        peak = peak.max(l.abs()).max(r.abs());
+        sum_sq += (l as f64 * l as f64 + r as f64 * r as f64) * 0.5;
+        count += 1;
+    }
+    let rms = if count > 0 {
+        (sum_sq / count as f64).sqrt() as f32
+    } else {
+        0.0
+    };
+    let to_db = |v: f32| {
+        if v <= 1e-5 {
+            -96.0
+        } else {
+            20.0 * v.log10()
+        }
+    };
+    let rms_db = to_db(rms);
+    AudioLoudnessStats {
+        peak_linear: peak,
+        peak_db: to_db(peak),
+        rms_db,
+        // ITU-R BS.1770 stereo integrated loudness offset (-0.691 dB for stereo sum)
+        approx_lufs: (rms_db - 0.691).max(-96.0),
+    }
+}
+
+/// Computes a clamped volume gain (`0.05..=2.0`) to normalize audio to `target_db` (either LUFS or peak).
+pub fn compute_normalize_gain(
+    stats: AudioLoudnessStats,
+    target_db: f32,
+    use_peak: bool,
+) -> f32 {
+    let current = if use_peak {
+        stats.peak_db
+    } else {
+        stats.approx_lufs
+    };
+    if current <= -90.0 {
+        return 1.0;
+    }
+    let delta_db = target_db - current;
+    let gain = 10.0_f32.powf(delta_db / 20.0);
+    // Avoid hard clipping if normalizing by LUFS when peaks are already high
+    let safe_max = if !use_peak && stats.peak_linear > 1e-4 {
+        (0.98 / stats.peak_linear).max(0.2)
+    } else {
+        2.0
+    };
+    gain.min(safe_max).clamp(0.05, 2.0)
+}
+
+/// Scans `dialogue_track_id` for active speech energy and inserts smooth volume ducking keyframes
+/// onto `music_clip_id`. Returns the number of keyframes inserted.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_auto_ducking_keyframes(
+    project: &mut Project,
+    cache: &MediaCache,
+    music_clip_id: ClipId,
+    dialogue_track_id: TrackId,
+    duck_db: f32,
+    threshold_db: f32,
+    attack_s: f64,
+    release_s: f64,
+) -> usize {
+    let Some((music_start, music_dur, base_vol, base_pan)) =
+        project.find_clip(music_clip_id).and_then(|(_, c)| {
+            let (vol, pan) = match &c.content {
+                ClipContent::Audio { audio, .. } | ClipContent::Video { audio, .. } => {
+                    (audio.volume, audio.pan)
+                }
+                _ => return None,
+            };
+            Some((c.start_time, c.duration, vol, pan))
+        })
+    else {
+        return 0;
+    };
+
+    // Build a temporary single-track project view containing only the dialogue track
+    let Some(dialogue_track) = project
+        .tracks
+        .iter()
+        .find(|t| t.id == dialogue_track_id)
+        .cloned()
+    else {
+        return 0;
+    };
+    let mut probe_proj = project.clone();
+    probe_proj.tracks = vec![dialogue_track];
+
+    let window_s = 0.10_f64;
+    let sr = 8000u32;
+    let win_frames = (window_s * sr as f64) as usize;
+    let num_windows = ((music_dur / window_s).ceil() as usize).max(1);
+    let thresh_lin = 10.0_f32.powf(threshold_db.clamp(-60.0, -3.0) / 20.0);
+    let duck_mult = 10.0_f32.powf(duck_db.clamp(-30.0, -1.0) / 20.0);
+    let ducked_vol = (base_vol * duck_mult).clamp(0.02, 2.0);
+    let attack_s = attack_s.clamp(0.03, 1.5);
+    let release_s = release_s.clamp(0.05, 2.5);
+
+    // Detect active speech windows
+    let mut active = vec![false; num_windows];
+    for (wi, slot) in active.iter_mut().enumerate() {
+        let t = music_start + wi as f64 * window_s;
+        let samples = mix_audio_range(&probe_proj, cache, t, win_frames, sr);
+        let vu = compute_audio_levels(&samples);
+        *slot = vu.rms_l.max(vu.rms_r) >= thresh_lin;
+    }
+
+    // Merge tiny <0.35s gaps between speech windows so music doesn't pump frantically
+    let mut i = 0;
+    while i < active.len() {
+        if active[i] {
+            let mut j = i + 1;
+            while j < active.len() && !active[j] {
+                j += 1;
+            }
+            if j < active.len() && (j - i - 1) <= 3 {
+                for slot in &mut active[i..j] {
+                    *slot = true;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+
+    // Collect contiguous speech spans in music-clip-local seconds
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    let mut idx = 0;
+    while idx < active.len() {
+        if active[idx] {
+            let start_i = idx;
+            while idx < active.len() && active[idx] {
+                idx += 1;
+            }
+            spans.push((
+                start_i as f64 * window_s,
+                (idx as f64 * window_s).min(music_dur),
+            ));
+        } else {
+            idx += 1;
+        }
+    }
+
+    if spans.is_empty() {
+        return 0;
+    }
+
+    let Some((_, music_clip)) = project.find_clip_mut(music_clip_id) else {
+        return 0;
+    };
+    let audio = match &mut music_clip.content {
+        ClipContent::Audio { audio, .. } | ClipContent::Video { audio, .. } => audio,
+        _ => return 0,
+    };
+
+    audio.keyframes.clear();
+    audio.upsert_keyframe(0.0, base_vol, base_pan, Easing::EaseInOut);
+    for (s, e) in spans {
+        let pre = (s - attack_s).max(0.0);
+        let post = (e + release_s).min(music_dur);
+        if pre > 0.02 {
+            audio.upsert_keyframe(pre, base_vol, base_pan, Easing::EaseInOut);
+        }
+        audio.upsert_keyframe(s, ducked_vol, base_pan, Easing::Linear);
+        audio.upsert_keyframe(e, ducked_vol, base_pan, Easing::EaseInOut);
+        if post > e + 0.02 {
+            audio.upsert_keyframe(post, base_vol, base_pan, Easing::EaseInOut);
+        }
+    }
+    audio.keyframes.len()
+}
+
+/// Detects rhythmic beat / transient onsets in `[start_t, start_t + duration]` using energy-flux peak picking.
+/// Returns timestamps in seconds relative to `start_t`.
+pub fn detect_audio_beats(
+    buf: &AudioBuffer,
+    start_t: f64,
+    duration: f64,
+    sensitivity: f32,
+) -> Vec<f64> {
+    let dur = duration.max(0.0);
+    if dur < 0.1 || buf.num_frames() == 0 {
+        return Vec::new();
+    }
+    let hop_s = 0.020_f64; // 50 Hz onset envelope
+    let sr = buf.sample_rate.max(8000) as f64;
+    let hop_samples = ((hop_s * sr).round() as usize).max(64);
+    let num_hops = ((dur / hop_s).floor() as usize).max(1);
+
+    let mut energies = Vec::with_capacity(num_hops);
+    for h in 0..num_hops {
+        let t0 = start_t + h as f64 * hop_s;
+        let mut e = 0.0_f32;
+        let step = (hop_samples / 64).max(1);
+        let mut n = 0usize;
+        for k in (0..hop_samples).step_by(step) {
+            let (l, r) = buf.sample_stereo(t0 + k as f64 / sr);
+            let m = 0.5 * (l + r);
+            e += m * m;
+            n += 1;
+        }
+        energies.push(if n > 0 { (e / n as f32).sqrt() } else { 0.0 });
+    }
+
+    // Positive half-wave rectified energy flux
+    let mut flux = vec![0.0_f32; energies.len()];
+    for i in 1..energies.len() {
+        flux[i] = (energies[i] - energies[i - 1]).max(0.0);
+    }
+
+    // Adaptive local threshold (sensitivity 0.1..=1.0 -> higher sensitivity = lower multiplier)
+    let mult = 2.6 - sensitivity.clamp(0.1, 1.0) * 1.4;
+    let min_gap_hops = (0.22 / hop_s).round() as usize; // max ~270 BPM
+    let mut beats = Vec::new();
+    let mut last_beat_hop: Option<usize> = None;
+
+    for i in 2..flux.len().saturating_sub(1) {
+        let win_lo = i.saturating_sub(12);
+        let win_hi = (i + 12).min(flux.len());
+        let local_mean: f32 =
+            flux[win_lo..win_hi].iter().sum::<f32>() / (win_hi - win_lo).max(1) as f32;
+        let threshold = (local_mean * mult).max(0.025);
+        if flux[i] > threshold && flux[i] >= flux[i - 1] && flux[i] > flux[i + 1] {
+            if last_beat_hop.is_none_or(|prev| i >= prev + min_gap_hops) {
+                beats.push(i as f64 * hop_s);
+                last_beat_hop = Some(i);
+            }
+        }
+    }
+    beats
+}
+
+/// Detects silent regions `(local_start, local_end)` in `[start_t, start_t + duration]`
+/// where RMS stays below `threshold_db` for at least `min_silence_s`.
+pub fn detect_silent_regions(
+    buf: &AudioBuffer,
+    start_t: f64,
+    duration: f64,
+    threshold_db: f32,
+    min_silence_s: f64,
+) -> Vec<(f64, f64)> {
+    let dur = duration.max(0.0);
+    if dur < 0.05 || buf.num_frames() == 0 {
+        return Vec::new();
+    }
+    let win_s = 0.025_f64;
+    let sr = buf.sample_rate.max(8000) as f64;
+    let win_samples = ((win_s * sr).round() as usize).max(32);
+    let num_wins = ((dur / win_s).ceil() as usize).max(1);
+    let thresh = 10.0_f32.powf(threshold_db.clamp(-70.0, -5.0) / 20.0);
+    let min_dur = min_silence_s.max(0.1);
+
+    let mut is_silent = vec![false; num_wins];
+    for (w, slot) in is_silent.iter_mut().enumerate() {
+        let t0 = start_t + w as f64 * win_s;
+        let mut sum_sq = 0.0_f32;
+        let step = (win_samples / 32).max(1);
+        let mut n = 0usize;
+        for k in (0..win_samples).step_by(step) {
+            let (l, r) = buf.sample_stereo(t0 + k as f64 / sr);
+            sum_sq += 0.5 * (l * l + r * r);
+            n += 1;
+        }
+        let rms = if n > 0 { (sum_sq / n as f32).sqrt() } else { 0.0 };
+        *slot = rms < thresh;
+    }
+
+    let mut regions = Vec::new();
+    let mut i = 0;
+    while i < is_silent.len() {
+        if is_silent[i] {
+            let s = i;
+            while i < is_silent.len() && is_silent[i] {
+                i += 1;
+            }
+            let t_start = s as f64 * win_s;
+            let t_end = (i as f64 * win_s).min(dur);
+            if t_end - t_start >= min_dur {
+                regions.push((t_start, t_end));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    regions
+}
+
+/// Splits and ripple-removes silent gaps from an audio/video clip. Returns number of silent gaps removed.
+pub fn trim_silence_from_clip(
+    project: &mut Project,
+    cache: &MediaCache,
+    clip_id: ClipId,
+    threshold_db: f32,
+    min_silence_s: f64,
+) -> usize {
+    let Some((clip_start, clip_dur, source_in, asset_id)) =
+        project.find_clip(clip_id).and_then(|(_, c)| {
+            let aid = match &c.content {
+                ClipContent::Audio { asset_id, .. } | ClipContent::Video { asset_id, .. } => {
+                    *asset_id
+                }
+                _ => return None,
+            };
+            Some((c.start_time, c.duration, c.source_in, aid))
+        })
+    else {
+        return 0;
+    };
+    let Some(buf) = cache.audio.get(&asset_id) else {
+        return 0;
+    };
+
+    let silent = detect_silent_regions(buf, source_in, clip_dur, threshold_db, min_silence_s);
+    if silent.is_empty() {
+        return 0;
+    }
+
+    // Leave tiny 0.04s breathing margins around speech edges and work back-to-front so earlier timestamps stay valid
+    let mut removed = 0usize;
+    let margin = 0.04_f64;
+    for &(s, e) in silent.iter().rev() {
+        let cut_s = (s + margin).clamp(0.0, clip_dur);
+        let cut_e = (e - margin).clamp(0.0, clip_dur);
+        if cut_e - cut_s < 0.08 {
+            continue;
+        }
+        let abs_s = clip_start + cut_s;
+        let abs_e = clip_start + cut_e;
+        // Find whichever split piece currently covers [abs_s, abs_e]
+        let target_cid = project.tracks.iter().find_map(|t| {
+            t.clips
+                .iter()
+                .find(|c| abs_s >= c.start_time - 1e-3 && abs_e <= c.end_time() + 1e-3)
+                .map(|c| c.id)
+        });
+        let Some(cid) = target_cid else {
+            continue;
+        };
+        let mut mid_cid = cid;
+        if let Some(right_of_s) = project.split_clip(cid, abs_s) {
+            mid_cid = right_of_s;
+        }
+        let _ = project.split_clip(mid_cid, abs_e);
+        if project.ripple_delete_clip(mid_cid) {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Encodes an `AudioBuffer` into standard 16-bit PCM WAV bytes (used for voiceover import & bundling).
+pub fn encode_audio_buffer_to_wav(buf: &AudioBuffer) -> anyhow::Result<Vec<u8>> {
+    let spec = hound::WavSpec {
+        channels: buf.channels.clamp(1, 2),
+        sample_rate: buf.sample_rate.max(8000),
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut writer = hound::WavWriter::new(&mut cursor, spec)?;
+        for &s in &buf.samples {
+            let pcm = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            writer.write_sample(pcm)?;
+        }
+        writer.finalize()?;
+    }
+    Ok(cursor.into_inner())
+}
+
+/// Live microphone voiceover recorder (captures via `ffmpeg` / `arecord` on desktop).
+pub struct VoiceoverRecorder {
+    pub active: bool,
+    pub start_timeline_time: f64,
+    #[cfg(not(target_arch = "wasm32"))]
+    child: Option<std::process::Child>,
+    #[cfg(not(target_arch = "wasm32"))]
+    temp_wav: Option<std::path::PathBuf>,
+}
+
+impl Default for VoiceoverRecorder {
+    fn default() -> Self {
+        Self {
+            active: false,
+            start_timeline_time: 0.0,
+            #[cfg(not(target_arch = "wasm32"))]
+            child: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            temp_wav: None,
+        }
+    }
+}
+
+impl VoiceoverRecorder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts microphone recording into a temporary WAV file at `timeline_time`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start(&mut self, timeline_time: f64, ffmpeg_path: Option<&std::path::Path>) -> anyhow::Result<()> {
+        if self.active {
+            return Ok(());
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let wav_path = std::env::temp_dir().join(format!("rve_voiceover_{stamp}.wav"));
+        let _ = std::fs::remove_file(&wav_path);
+
+        // Try native OS audio capture tools: arecord on Linux, or ffmpeg with pulse/alsa/dshow
+        let mut spawned: Option<std::process::Child> = None;
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(arecord) = crate::media::find_executable("arecord") {
+                if let Ok(child) = std::process::Command::new(arecord)
+                    .args(["-f", "S16_LE", "-r", "48000", "-c", "2", "-t", "wav"])
+                    .arg(&wav_path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    spawned = Some(child);
+                }
+            }
+            if spawned.is_none() {
+                if let Some(ffmpeg) = ffmpeg_path {
+                    for (fmt, dev) in [("pulse", "default"), ("alsa", "default")] {
+                        if let Ok(child) = std::process::Command::new(ffmpeg)
+                            .args(["-y", "-f", fmt, "-i", dev, "-ar", "48000", "-ac", "2"])
+                            .arg(&wav_path)
+                            .stdin(std::process::Stdio::piped())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                        {
+                            spawned = Some(child);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(ffmpeg) = ffmpeg_path {
+                if let Ok(child) = std::process::Command::new(ffmpeg)
+                    .args(["-y", "-f", "dshow", "-i", "audio=default", "-ar", "48000", "-ac", "2"])
+                    .arg(&wav_path)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    spawned = Some(child);
+                }
+            }
+        }
+
+        let child = spawned.ok_or_else(|| {
+            anyhow::anyhow!(
+                "No microphone capture tool found (install `arecord` or `ffmpeg` with audio input)"
+            )
+        })?;
+        self.child = Some(child);
+        self.temp_wav = Some(wav_path);
+        self.start_timeline_time = timeline_time.max(0.0);
+        self.active = true;
+        Ok(())
+    }
+
+    /// Stops recording and returns `(start_timeline_time, wav_bytes)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop(&mut self) -> anyhow::Result<(f64, Vec<u8>)> {
+        self.active = false;
+        if let Some(mut child) = self.child.take() {
+            // Ask ffmpeg to quit gracefully if stdin is piped, otherwise terminate cleanly
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(b"q\n");
+                let _ = stdin.flush();
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let wav_path = self
+            .temp_wav
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("No voiceover recording file found"))?;
+        let bytes = std::fs::read(&wav_path)?;
+        let _ = std::fs::remove_file(&wav_path);
+        if bytes.len() <= 44 {
+            anyhow::bail!("Voiceover recording was empty (check microphone permissions/device)");
+        }
+        Ok((self.start_timeline_time, bytes))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn start(&mut self, timeline_time: f64, _ffmpeg_path: Option<&std::path::Path>) -> anyhow::Result<()> {
+        self.start_timeline_time = timeline_time.max(0.0);
+        self.active = true;
+        Ok(())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn stop(&mut self) -> anyhow::Result<(f64, Vec<u8>)> {
+        self.active = false;
+        anyhow::bail!("Browser voiceover capture delivers audio asynchronously via WebMessage")
+    }
+}

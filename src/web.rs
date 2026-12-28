@@ -313,3 +313,267 @@ pub fn trigger_browser_download(
     let _ = web_sys::Url::revoke_object_url(&url);
     Ok(())
 }
+
+/// Browser-native WebM (VP9/VP8) or MP4 (H.264) export using HTML5 `<canvas>.captureStream()`,
+/// Web Audio API `MediaStreamAudioDestinationNode`, and `MediaRecorder` / WebCodecs browser encoders.
+#[cfg(target_arch = "wasm32")]
+pub async fn export_video_via_browser_mediarecorder(
+    project: crate::model::Project,
+    cache: std::sync::Arc<crate::media::MediaCache>,
+    fonts: std::sync::Arc<crate::compositor::FontRegistry>,
+    settings: crate::model::ExportSettings,
+) -> Result<(String, String, Vec<u8>), String> {
+    let window = web_sys::window().ok_or_else(|| "No browser window available".to_string())?;
+    let document = window
+        .document()
+        .ok_or_else(|| "No browser document available".to_string())?;
+
+    let media_recorder_ctor = js_sys::Reflect::get(&window, &"MediaRecorder".into())
+        .map_err(|_| "MediaRecorder is not available in this browser".to_string())?;
+    if media_recorder_ctor.is_undefined() || media_recorder_ctor.is_null() {
+        return Err("Browser does not support MediaRecorder video export; use AVI, GIF, or PNG Sequence instead.".to_string());
+    }
+
+    let is_mp4 = settings.format == crate::model::ExportFormat::Mp4H264;
+    let candidates: &[&str] = if is_mp4 {
+        &[
+            "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+            "video/mp4;codecs=avc1",
+            "video/mp4",
+            "video/webm;codecs=vp9,opus",
+            "video/webm;codecs=vp8,opus",
+            "video/webm",
+        ]
+    } else {
+        &[
+            "video/webm;codecs=vp9,opus",
+            "video/webm;codecs=vp8,opus",
+            "video/webm",
+        ]
+    };
+
+    let is_supported_fn = js_sys::Reflect::get(&media_recorder_ctor, &"isTypeSupported".into())
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+
+    let mut chosen_mime = if is_mp4 {
+        "video/mp4".to_string()
+    } else {
+        "video/webm".to_string()
+    };
+    if let Some(check_fn) = is_supported_fn {
+        for &cand in candidates {
+            if let Ok(res) = check_fn.call1(&media_recorder_ctor, &cand.into()) {
+                if res.as_bool().unwrap_or(false) {
+                    chosen_mime = cand.to_string();
+                    break;
+                }
+            }
+        }
+    }
+
+    let (range_start, range_end) = crate::export::export_time_range(&project, &settings);
+    let duration = (range_end - range_start).max(0.1);
+    let fps = settings.fps.clamp(5.0, 60.0);
+    let total_frames = ((duration * fps).ceil() as u64).max(1);
+    let out_w = (settings.width.max(16) / 2) * 2;
+    let out_h = (settings.height.max(16) / 2) * 2;
+
+    let canvas: web_sys::HtmlCanvasElement = document
+        .create_element("canvas")
+        .map_err(|e| format!("Failed to create export canvas: {e:?}"))?
+        .dyn_into()
+        .map_err(|_| "Not HtmlCanvasElement".to_string())?;
+    canvas.set_width(out_w);
+    canvas.set_height(out_h);
+
+    let ctx: web_sys::CanvasRenderingContext2d = canvas
+        .get_context("2d")
+        .map_err(|e| format!("Failed to get 2D context: {e:?}"))?
+        .ok_or_else(|| "2D context unavailable".to_string())?
+        .dyn_into()
+        .map_err(|_| "Not CanvasRenderingContext2d".to_string())?;
+
+    // Obtain MediaStream from canvas.captureStream(fps)
+    let capture_fn: js_sys::Function = js_sys::Reflect::get(&canvas, &"captureStream".into())
+        .map_err(|_| "canvas.captureStream is unsupported in this browser".to_string())?
+        .dyn_into()
+        .map_err(|_| "captureStream is not callable".to_string())?;
+    let stream = capture_fn
+        .call1(&canvas, &wasm_bindgen::JsValue::from_f64(fps))
+        .map_err(|e| format!("captureStream failed: {e:?}"))?;
+
+    // Optionally attach mixed Web Audio track to the MediaStream
+    let mut audio_ctx_opt: Option<web_sys::AudioContext> = None;
+    if settings.include_audio {
+        let sr = project.sample_rate.max(8000);
+        let num_audio_frames = (duration * sr as f64).ceil() as usize;
+        let mixed = crate::audio::mix_audio_range(&project, &cache, range_start, num_audio_frames, sr);
+        if mixed.iter().any(|s| s.abs() > 1e-4) {
+            if let Ok(actx) = web_sys::AudioContext::new() {
+                if let Ok(dest_fn) = js_sys::Reflect::get(&actx, &"createMediaStreamDestination".into())
+                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+                {
+                    if let Ok(dest) = dest_fn.call0(&actx) {
+                        if let Ok(abuf) = actx.create_buffer(2, num_audio_frames as u32, sr as f32) {
+                            let mut left = Vec::with_capacity(num_audio_frames);
+                            let mut right = Vec::with_capacity(num_audio_frames);
+                            for c in mixed.chunks_exact(2) {
+                                left.push(c[0]);
+                                right.push(c[1]);
+                            }
+                            let _ = abuf.copy_to_channel(&left, 0);
+                            let _ = abuf.copy_to_channel(&right, 1);
+                            if let Ok(src) = actx.create_buffer_source() {
+                                src.set_buffer(Some(&abuf));
+                                if let Ok(connect_fn) = js_sys::Reflect::get(&src, &"connect".into())
+                                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+                                {
+                                    let _ = connect_fn.call1(&src, &dest);
+                                    let _ = src.start();
+                                    // Add audio tracks to canvas stream
+                                    if let Ok(astream) = js_sys::Reflect::get(&dest, &"stream".into()) {
+                                        if let Ok(get_at) = js_sys::Reflect::get(&astream, &"getAudioTracks".into())
+                                            .and_then(|v| v.dyn_into::<js_sys::Function>())
+                                        {
+                                            if let Ok(tracks_val) = get_at.call0(&astream) {
+                                                let tracks_arr = js_sys::Array::from(&tracks_val);
+                                                if let Ok(add_track) = js_sys::Reflect::get(&stream, &"addTrack".into())
+                                                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+                                                {
+                                                    for t in tracks_arr.iter() {
+                                                        let _ = add_track.call1(&stream, &t);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    audio_ctx_opt = Some(actx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Construct MediaRecorder(stream, { mimeType, videoBitsPerSecond })
+    let opts = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&opts, &"mimeType".into(), &chosen_mime.clone().into());
+    let bps = if settings.rate_control == crate::model::RateControlMode::TargetBitrate {
+        (settings.video_bitrate_kbps.clamp(300, 50_000) as f64) * 1000.0
+    } else {
+        ((settings.quality as f64 / 100.0).clamp(0.2, 1.0) * 8_000_000.0) as f64
+    };
+    let _ = js_sys::Reflect::set(&opts, &"videoBitsPerSecond".into(), &bps.into());
+
+    let args = js_sys::Array::new();
+    args.push(&stream);
+    args.push(&opts);
+    let ctor_fn: js_sys::Function = media_recorder_ctor
+        .dyn_into()
+        .map_err(|_| "MediaRecorder is not a constructor".to_string())?;
+    let recorder = js_sys::Reflect::construct(&ctor_fn, &args)
+        .map_err(|e| format!("Failed to create MediaRecorder: {e:?}"))?;
+
+    let chunks = js_sys::Array::new();
+    let chunks_cb = chunks.clone();
+    let on_data = Closure::wrap(Box::new(move |ev: web_sys::Event| {
+        if let Ok(data) = js_sys::Reflect::get(&ev, &"data".into()) {
+            let size = js_sys::Reflect::get(&data, &"size".into())
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            if size > 0.0 {
+                chunks_cb.push(&data);
+            }
+        }
+    }) as Box<dyn FnMut(web_sys::Event)>);
+    let _ = js_sys::Reflect::set(
+        &recorder,
+        &"ondataavailable".into(),
+        on_data.as_ref().unchecked_ref(),
+    );
+
+    let mut on_stop_holder: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
+    let stop_promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        let cb = Closure::once(move |_ev: web_sys::Event| {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
+        });
+        let _ = js_sys::Reflect::set(&recorder, &"onstop".into(), cb.as_ref().unchecked_ref());
+        on_stop_holder = Some(cb);
+    });
+
+    // Start MediaRecorder
+    let start_fn: js_sys::Function = js_sys::Reflect::get(&recorder, &"start".into())
+        .map_err(|_| "MediaRecorder.start missing".to_string())?
+        .dyn_into()
+        .map_err(|_| "MediaRecorder.start not callable".to_string())?;
+    start_fn
+        .call0(&recorder)
+        .map_err(|e| format!("MediaRecorder.start failed: {e:?}"))?;
+
+    // Paint composited frames paced to target FPS
+    let frame_ms = (1000.0 / fps).max(16.0);
+    for idx in 0..total_frames {
+        let t = range_start + (idx as f64) / fps;
+        let frame = crate::export::render_export_frame(
+            &project,
+            &cache,
+            &fonts,
+            &settings,
+            t,
+            out_w,
+            out_h,
+        );
+        if let Ok(img) = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+            wasm_bindgen::Clamped(frame.data.as_slice()),
+            out_w,
+            out_h,
+        ) {
+            let _ = ctx.put_image_data(&img, 0.0, 0.0);
+        }
+        // Yield for frame pacing so MediaRecorder captures each frame smoothly
+        let delay = js_sys::Promise::new(&mut |resolve, _| {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                &resolve,
+                frame_ms.round() as i32,
+            );
+        });
+        let _ = JsFuture::from(delay).await;
+    }
+
+    // Stop MediaRecorder and wait for final chunks
+    let stop_fn: js_sys::Function = js_sys::Reflect::get(&recorder, &"stop".into())
+        .map_err(|_| "MediaRecorder.stop missing".to_string())?
+        .dyn_into()
+        .map_err(|_| "MediaRecorder.stop not callable".to_string())?;
+    let _ = stop_fn.call0(&recorder);
+    let _ = JsFuture::from(stop_promise).await;
+    drop(on_stop_holder);
+    drop(on_data);
+    if let Some(actx) = audio_ctx_opt {
+        let _ = actx.close();
+    }
+
+    let props = web_sys::BlobPropertyBag::new();
+    props.set_type(&chosen_mime);
+    let blob = web_sys::Blob::new_with_blob_sequence_and_options(&chunks, &props)
+        .map_err(|e| format!("Failed to assemble video Blob: {e:?}"))?;
+    let ab_promise = blob.array_buffer();
+    let ab_val = JsFuture::from(ab_promise)
+        .await
+        .map_err(|e| format!("Failed to read exported video bytes: {e:?}"))?;
+    let bytes = js_sys::Uint8Array::new(&ab_val).to_vec();
+
+    let ext = if chosen_mime.contains("mp4") { "mp4" } else { "webm" };
+    let stem = settings
+        .output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("video_export");
+    let filename = format!("{stem}.{ext}");
+    Ok((filename, chosen_mime, bytes))
+}

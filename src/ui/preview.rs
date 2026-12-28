@@ -1,6 +1,6 @@
 use crate::compositor::sample_clip_source_color;
 use crate::model::{ClipContent, DrawingStroke, DrawingTool, Easing};
-use crate::ui::{CanvasMode, EditorApp, PreviewQuality};
+use crate::ui::{CanvasMode, EditorApp, PreviewQuality, ScopeTab};
 use eframe::egui;
 
 pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
@@ -163,12 +163,35 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
             {
                 app.start_drawing_recording(None);
             }
+
+            let vo_btn = if app.voiceover_recorder.active {
+                egui::Button::new(
+                    egui::RichText::new("STOP VO")
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(egui::Color32::from_rgb(220, 50, 50))
+            } else {
+                egui::Button::new(
+                    egui::RichText::new("Rec VO")
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(egui::Color32::from_rgb(56, 138, 96))
+            };
+            if ui
+                .add(vo_btn)
+                .on_hover_text("Record live microphone voiceover onto an audio track at the playhead")
+                .clicked()
+            {
+                app.toggle_voiceover_recording();
+            }
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             egui::ComboBox::from_id_salt("preview_quality_combo")
                 .selected_text(app.preview_quality.label())
-                .width(155.0)
+                .width(145.0)
                 .show_ui(ui, |ui| {
                     for q in [
                         PreviewQuality::Fast360p,
@@ -183,7 +206,24 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
-            ui.checkbox(&mut app.show_motion_path, "Motion Path");
+            if ui
+                .selectable_label(app.show_video_scopes, "Scopes")
+                .on_hover_text("Toggle live RGB Histogram, Luma Waveform & Vectorscope monitor")
+                .clicked()
+            {
+                app.show_video_scopes = !app.show_video_scopes;
+                if app.show_video_scopes {
+                    app.dirty_preview = true;
+                }
+            }
+            if ui
+                .checkbox(&mut app.project.use_proxies, "Proxy")
+                .on_hover_text("Use lightweight proxy media during preview (exports always use full-res)")
+                .changed()
+            {
+                app.mark_dirty();
+            }
+            ui.checkbox(&mut app.show_motion_path, "Path");
             ui.checkbox(&mut app.show_safe_zones, "Safe")
                 .on_hover_text("Show Action-Safe (90%) and Title-Safe (80%) broadcast guides");
             ui.checkbox(&mut app.show_alignment_guides, "Guides")
@@ -197,8 +237,26 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
     let transport_height = 54.0;
     let avail = ui.available_size();
     let viewport_h = (avail.y - transport_height).max(140.0);
-    let (viewport_rect, _) =
+    let scopes_w = if app.show_video_scopes && avail.x > 460.0 {
+        205.0
+    } else {
+        0.0
+    };
+    let preview_w = (avail.x - scopes_w - if scopes_w > 0.0 { 6.0 } else { 0.0 }).max(160.0);
+
+    let (full_row_rect, _) =
         ui.allocate_exact_size(egui::vec2(avail.x, viewport_h), egui::Sense::hover());
+    let viewport_rect = egui::Rect::from_min_size(
+        full_row_rect.min,
+        egui::vec2(preview_w, viewport_h),
+    );
+    if scopes_w > 0.0 {
+        let scopes_rect = egui::Rect::from_min_size(
+            egui::pos2(viewport_rect.max.x + 6.0, full_row_rect.min.y),
+            egui::vec2(scopes_w, viewport_h),
+        );
+        draw_video_scopes_panel(app, ui, scopes_rect);
+    }
 
     ui.painter()
         .rect_filled(viewport_rect, 4.0, egui::Color32::from_rgb(12, 14, 19));
@@ -993,6 +1051,16 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
             .changed()
         {
             app.seek(t);
+            app.trigger_audio_scrub(t);
+        }
+
+        if app.is_playing && (app.shuttle_rate - 1.0).abs() > 0.01 {
+            ui.label(
+                egui::RichText::new(format!("{:+.0}x", app.shuttle_rate))
+                    .small()
+                    .strong()
+                    .color(egui::Color32::from_rgb(255, 200, 90)),
+            );
         }
 
         // Live stereo L/R VU Peak Meter
@@ -1129,4 +1197,160 @@ pub fn format_timecode(sec: f64) -> String {
     let mins = (sec / 60.0).floor() as u32;
     let rem = sec - (mins as f64 * 60.0);
     format!("{:02}:{:05.2}", mins, rem)
+}
+
+/// Renders the live dockable RGB Histogram / Luma Waveform / CbCr Vectorscope monitor.
+fn draw_video_scopes_panel(app: &mut EditorApp, ui: &mut egui::Ui, rect: egui::Rect) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(16, 18, 25));
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(52, 58, 72)),
+        egui::StrokeKind::Inside,
+    );
+
+    // Tab buttons at top of scopes panel
+    let tab_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.min.x + 6.0, rect.min.y + 4.0),
+        egui::vec2(rect.width() - 12.0, 22.0),
+    );
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(tab_rect), |ui| {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut app.active_scope_tab, ScopeTab::Histogram, "Hist");
+            ui.selectable_value(&mut app.active_scope_tab, ScopeTab::Waveform, "Wave");
+            ui.selectable_value(&mut app.active_scope_tab, ScopeTab::Vectorscope, "Vector");
+        });
+    });
+
+    let plot = egui::Rect::from_min_max(
+        egui::pos2(rect.min.x + 8.0, rect.min.y + 30.0),
+        egui::pos2(rect.max.x - 8.0, rect.max.y - 8.0),
+    );
+    if plot.width() < 20.0 || plot.height() < 20.0 {
+        return;
+    }
+    let p = ui.painter();
+    p.rect_filled(plot, 3.0, egui::Color32::from_rgb(10, 12, 17));
+
+    // Subtle IRE grid lines (25%, 50%, 75%)
+    for frac in [0.25_f32, 0.5, 0.75] {
+        let y = plot.min.y + plot.height() * frac;
+        p.line_segment(
+            [egui::pos2(plot.min.x, y), egui::pos2(plot.max.x, y)],
+            egui::Stroke::new(0.7_f32, egui::Color32::from_rgba_unmultiplied(90, 100, 120, 75)),
+        );
+    }
+
+    let scopes = &app.cached_scopes;
+    match app.active_scope_tab {
+        ScopeTab::Histogram => {
+            let max_val = scopes
+                .hist_r
+                .iter()
+                .chain(scopes.hist_g.iter())
+                .chain(scopes.hist_b.iter())
+                .copied()
+                .max()
+                .unwrap_or(1)
+                .max(1) as f32;
+            let bins = 64usize;
+            let bw = plot.width() / bins as f32;
+            for (hist, col) in [
+                (&scopes.hist_luma, egui::Color32::from_rgba_unmultiplied(220, 225, 235, 90)),
+                (&scopes.hist_r, egui::Color32::from_rgba_unmultiplied(240, 80, 80, 130)),
+                (&scopes.hist_g, egui::Color32::from_rgba_unmultiplied(80, 225, 115, 130)),
+                (&scopes.hist_b, egui::Color32::from_rgba_unmultiplied(80, 150, 250, 130)),
+            ] {
+                let mut pts = Vec::with_capacity(bins);
+                for b in 0..bins {
+                    let sum: u32 = hist[b * 4..(b + 1) * 4].iter().sum();
+                    let norm = ((sum as f32 / 4.0) / max_val).sqrt().clamp(0.0, 1.0);
+                    let x = plot.min.x + (b as f32 + 0.5) * bw;
+                    let y = plot.max.y - norm * (plot.height() - 4.0);
+                    pts.push(egui::pos2(x, y));
+                }
+                if pts.len() >= 2 {
+                    p.add(egui::Shape::line(pts, egui::Stroke::new(1.3_f32, col)));
+                }
+            }
+        }
+        ScopeTab::Waveform => {
+            let ww = scopes.waveform_w.max(1);
+            let wh = scopes.waveform_h.max(1);
+            let max_d = scopes.waveform.iter().copied().max().unwrap_or(1).max(1) as f32;
+            let cell_w = plot.width() / ww as f32;
+            let cell_h = plot.height() / wh as f32;
+            for wy in 0..wh {
+                for wx in 0..ww {
+                    let cnt = scopes.waveform[wy * ww + wx];
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let intensity = (cnt as f32 / max_d).powf(0.45).clamp(0.15, 1.0);
+                    let a = (intensity * 235.0) as u8;
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(
+                            plot.min.x + wx as f32 * cell_w,
+                            plot.min.y + wy as f32 * cell_h,
+                        ),
+                        egui::vec2(cell_w.max(1.5), cell_h.max(1.5)),
+                    );
+                    p.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(90, 235, 165, a));
+                }
+            }
+        }
+        ScopeTab::Vectorscope => {
+            let center = plot.center();
+            let radius = (plot.width().min(plot.height()) * 0.46).max(10.0);
+            p.circle_stroke(
+                center,
+                radius,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(105, 115, 140, 120)),
+            );
+            p.circle_stroke(
+                center,
+                radius * 0.5,
+                egui::Stroke::new(0.7_f32, egui::Color32::from_rgba_unmultiplied(90, 100, 120, 80)),
+            );
+            // Crosshair
+            p.line_segment(
+                [egui::pos2(center.x - radius, center.y), egui::pos2(center.x + radius, center.y)],
+                egui::Stroke::new(0.7_f32, egui::Color32::from_rgba_unmultiplied(90, 100, 120, 80)),
+            );
+            p.line_segment(
+                [egui::pos2(center.x, center.y - radius), egui::pos2(center.x, center.y + radius)],
+                egui::Stroke::new(0.7_f32, egui::Color32::from_rgba_unmultiplied(90, 100, 120, 80)),
+            );
+
+            let vs = scopes.vector_size.max(1);
+            let max_d = scopes.vectorscope.iter().copied().max().unwrap_or(1).max(1) as f32;
+            let dot_sz = ((radius * 2.0) / vs as f32).max(1.8);
+            for vy in 0..vs {
+                for vx in 0..vs {
+                    let cnt = scopes.vectorscope[vy * vs + vx];
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let nx = (vx as f32 / (vs - 1) as f32) * 2.0 - 1.0;
+                    let ny = (vy as f32 / (vs - 1) as f32) * 2.0 - 1.0;
+                    let px = center.x + nx * radius;
+                    let py = center.y + ny * radius;
+                    let intensity = (cnt as f32 / max_d).powf(0.45).clamp(0.18, 1.0);
+                    // Tint dot by approximate Cb/Cr hue
+                    let cr = -ny * 0.5;
+                    let cb = nx * 0.5;
+                    let r_c = ((0.65 + 1.4 * cr).clamp(0.2, 1.0) * 255.0) as u8;
+                    let g_c = ((0.65 - 0.34 * cb - 0.71 * cr).clamp(0.2, 1.0) * 255.0) as u8;
+                    let b_c = ((0.65 + 1.77 * cb).clamp(0.2, 1.0) * 255.0) as u8;
+                    let a = (intensity * 240.0) as u8;
+                    p.rect_filled(
+                        egui::Rect::from_center_size(egui::pos2(px, py), egui::vec2(dot_sz, dot_sz)),
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(r_c, g_c, b_c, a),
+                    );
+                }
+            }
+        }
+    }
 }

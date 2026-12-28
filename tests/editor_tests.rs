@@ -10,7 +10,8 @@ use rust_video_editor::media::{
 use rust_video_editor::model::{
     AudioProperties, ChromaKeyFilter, Clip, ClipContent, ClipTransition, DrawingProperties,
     DrawingStroke, DrawingTool, Easing, ExportFormat, ExportSettings, MediaAsset, MediaKind,
-    MotionKeyframe, Project, ResolutionPreset, TextProperties, Transform, TransitionKind,
+    MotionKeyframe, Project, ResolutionPreset, TextProperties, TrackKind, Transform,
+    TransitionKind,
 };
 use rust_video_editor::ui::build_demo_project;
 use std::path::PathBuf;
@@ -1362,9 +1363,12 @@ fn test_video_filters_and_effects_engine_presets_compositor_and_persistence() {
     // 1. Every single VideoEffectKind renders cleanly, respects enabled/mix bypass, and modifies pixels
     for (idx, &kind) in VideoEffectKind::ALL.iter().enumerate() {
         let mut eff = VideoEffect::new(idx as u64 + 1, kind);
-        // RgbChannels defaults to neutral (1,1,1); tweak one channel so it visibly changes the frame
-        if let VideoEffectParams::RgbChannels { red, .. } = &mut eff.params {
-            *red = 1.6;
+        // Neutral-default grading effects: tweak one parameter so they visibly change the frame
+        match &mut eff.params {
+            VideoEffectParams::RgbChannels { red, .. } => *red = 1.6,
+            VideoEffectParams::ColorWheels { gain, .. } => gain[0] = 0.25,
+            VideoEffectParams::RgbCurves { luma, .. } => luma[2] = 0.70,
+            _ => {}
         }
 
         // Disabled effect must be a no-op
@@ -1809,6 +1813,7 @@ fn test_markers_work_area_and_range_export() {
         include_audio: true,
         export_work_area_only: true,
         output_path: PathBuf::from("work_area.avi"),
+        ..ExportSettings::default()
     };
     let prog = ExportProgress::new(1, PathBuf::from("work_area.avi"));
     let mut exp = IncrementalExporter::start(
@@ -1972,4 +1977,770 @@ fn test_project_bundle_zip_and_missing_media_relink() {
         .relink_asset_bytes(&mut project.assets[0], "green_tile.png".into(), png_bytes)
         .expect("relink bytes");
     assert!(empty_cache.find_missing_assets(&project).is_empty());
+}
+
+#[test]
+fn test_adjustment_layers_and_track_level_effects() {
+    use rust_video_editor::compositor::render_frame;
+    use rust_video_editor::model::{ClipMask, MaskShape, VideoEffect, VideoEffectKind};
+
+    let mut project = Project::default();
+    let cache = MediaCache::new();
+    let fonts = FontRegistry::new();
+    project.background_color = [30, 60, 120, 255];
+
+    // Add an adjustment layer covering t=[0.5, 2.5] with an Invert effect
+    let adj_id = project.add_adjustment_clip(0.5, 2.0);
+    let eff_id = project.alloc_id();
+    if let Some((_, adj)) = project.find_clip_mut(adj_id) {
+        adj.effects.push(VideoEffect::new(eff_id, VideoEffectKind::Invert));
+    }
+
+    let before = render_frame(&project, &cache, &fonts, 0.2, 64, 36);
+    let during = render_frame(&project, &cache, &fonts, 1.0, 64, 36);
+    assert_eq!(before.get_pixel(32, 18)[0], 30);
+    assert_eq!(during.get_pixel(32, 18)[0], 225);
+
+    // Mask the adjustment layer to a small center ellipse so corners remain un-inverted
+    if let Some((_, adj)) = project.find_clip_mut(adj_id) {
+        adj.mask = ClipMask {
+            shape: MaskShape::Ellipse,
+            center_x: 0.5,
+            center_y: 0.5,
+            width: 0.4,
+            height: 0.4,
+            feather: 0.0,
+            invert: false,
+        };
+    }
+    let masked = render_frame(&project, &cache, &fonts, 1.0, 64, 36);
+    assert_eq!(masked.get_pixel(32, 18)[0], 225);
+    assert_eq!(masked.get_pixel(2, 2)[0], 30);
+
+    // Track-level effect stack applied to a video track containing a solid color image
+    let mut p2 = Project::default();
+    let mut c2 = MediaCache::new();
+    let aid = p2.alloc_id();
+    c2.images.insert(aid, std::sync::Arc::new(RgbaFrame::new(32, 32, [20, 40, 200, 255])));
+    p2.assets.push(MediaAsset {
+        id: aid,
+        name: "blue.png".into(),
+        path: std::path::PathBuf::from("blue.png"),
+        kind: MediaKind::Image,
+        duration: 5.0,
+        width: 32,
+        height: 32,
+        fps: 0.0,
+        has_audio: false,
+        procedural_tag: None,
+    });
+    let tid = p2.first_track_of_kind(TrackKind::Video).unwrap();
+    let cid = p2.alloc_id();
+    p2.add_clip_to_track(tid, Clip::new(cid, "Img", 0.0, 4.0, ClipContent::Image { asset_id: aid }));
+    let fx_id = p2.alloc_id();
+    p2.tracks
+        .iter_mut()
+        .find(|t| t.id == tid)
+        .unwrap()
+        .effects
+        .push(VideoEffect::new(fx_id, VideoEffectKind::Grayscale));
+
+    let graded = render_frame(&p2, &c2, &fonts, 1.0, 64, 64);
+    let px = graded.get_pixel(32, 32);
+    assert!(
+        (px[0] as i32 - px[2] as i32).abs() <= 2,
+        "Track-level Grayscale effect should neutralize blue image, got {px:?}"
+    );
+}
+
+#[test]
+fn test_color_grading_wheels_curves_cube_lut_and_scopes() {
+    use rust_video_editor::effects::{apply_video_effects, compute_video_scopes};
+    use rust_video_editor::model::{
+        parse_cube_lut, LutPreset, VideoEffect, VideoEffectKind, VideoEffectParams,
+    };
+
+    // 1. Color Wheels warm highlights
+    let mut f1 = RgbaFrame::new(32, 32, [120, 120, 120, 255]);
+    let mut cw = VideoEffect::new(1, VideoEffectKind::ColorWheels);
+    if let VideoEffectParams::ColorWheels { gain, .. } = &mut cw.params {
+        gain[0] = 0.35;
+        gain[2] = -0.25;
+    }
+    apply_video_effects(&mut f1, &[cw], 0.0);
+    let px1 = f1.get_pixel(16, 16);
+    assert!(px1[0] > px1[2] + 30, "Warm gain should boost red over blue: {px1:?}");
+
+    // 2. RGB Curves boost midtones
+    let mut f2 = RgbaFrame::new(32, 32, [128, 128, 128, 255]);
+    let mut cv = VideoEffect::new(2, VideoEffectKind::RgbCurves);
+    if let VideoEffectParams::RgbCurves { luma, .. } = &mut cv.params {
+        luma[2] = 0.78;
+    }
+    apply_video_effects(&mut f2, &[cv], 0.0);
+    assert!(f2.get_pixel(16, 16)[0] > 180);
+
+    // 3. .cube 3D LUT parser & trilinear lookup (2x2x2 channel-swap LUT: R<->B)
+    let cube = "\
+TITLE \"Swap RB\"
+LUT_3D_SIZE 2
+0.0 0.0 0.0
+0.0 0.0 1.0
+0.0 1.0 0.0
+0.0 1.0 1.0
+1.0 0.0 0.0
+1.0 0.0 1.0
+1.0 1.0 0.0
+1.0 1.0 1.0
+";
+    let (name, size, table) = parse_cube_lut(cube).expect("parse .cube");
+    assert_eq!(name, "Swap RB");
+    assert_eq!(size, 2);
+    let mut f3 = RgbaFrame::new(16, 16, [220, 50, 20, 255]);
+    let lut_fx = VideoEffect::with_params(3, VideoEffectParams::Lut3D { name, size, table }, 1.0);
+    apply_video_effects(&mut f3, &[lut_fx], 0.0);
+    let px3 = f3.get_pixel(8, 8);
+    assert!(px3[2] > 200 && px3[0] < 35, "Expected R/B swap LUT, got {px3:?}");
+
+    // Built-in preset LUT generation sanity
+    let (_, psz, ptbl) = LutPreset::TealOrange.generate_lut(9);
+    assert_eq!(ptbl.len(), psz * psz * psz);
+
+    // 4. Video Scopes computation
+    let scopes = compute_video_scopes(&f3);
+    assert!(scopes.hist_b.iter().sum::<u32>() > 0);
+    assert!(scopes.waveform.iter().any(|&v| v > 0));
+    assert!(scopes.vectorscope.iter().any(|&v| v > 0));
+}
+
+#[test]
+fn test_speed_ramps_and_frame_blending() {
+    use rust_video_editor::compositor::render_frame;
+    use rust_video_editor::media::DecodedVideoFrames;
+
+    // Create a 2-frame video (frame 0 = black, frame 1 = white) at 1 fps
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+    let fonts = FontRegistry::new();
+    let aid = project.alloc_id();
+    cache.predecoded_videos.insert(
+        aid,
+        std::sync::Arc::new(DecodedVideoFrames {
+            fps: 1.0,
+            frames: vec![
+                std::sync::Arc::new(RgbaFrame::new(16, 16, [0, 0, 0, 255])),
+                std::sync::Arc::new(RgbaFrame::new(16, 16, [200, 200, 200, 255])),
+            ],
+        }),
+    );
+    project.assets.push(MediaAsset {
+        id: aid,
+        name: "two_frames.avi".into(),
+        path: std::path::PathBuf::from("two_frames.avi"),
+        kind: MediaKind::Video,
+        duration: 2.0,
+        width: 16,
+        height: 16,
+        fps: 1.0,
+        has_audio: false,
+        procedural_tag: None,
+    });
+
+    let tid = project.first_track_of_kind(TrackKind::Video).unwrap();
+    let cid = project.alloc_id();
+    let mut clip = Clip::new(
+        cid,
+        "SlowRamp",
+        0.0,
+        4.0,
+        ClipContent::Video {
+            asset_id: aid,
+            audio: AudioProperties::default(),
+        },
+    );
+    // Linear ramp from 1.0x at t=0 to 3.0x at t=2 => integral over [0, 2] = 0.5*(1+3)*2 = 4.0s
+    clip.upsert_speed_keyframe(0.0, 1.0, Easing::Linear);
+    clip.upsert_speed_keyframe(2.0, 3.0, Easing::Linear);
+    assert!((clip.integrated_source_offset(2.0) - 4.0).abs() < 1e-4);
+    assert!((clip.evaluate_speed_at(1.0) - 2.0).abs() < 1e-4);
+
+    // Test frame blending at source_time = 0.5s (0.5x constant speed at t=1.0s)
+    clip.speed_keyframes.clear();
+    clip.playback_rate = 0.5;
+    clip.frame_blending = true;
+    project.add_clip_to_track(tid, clip);
+
+    let mid = render_frame(&project, &cache, &fonts, 1.0, 16, 16);
+    let v = mid.get_pixel(8, 8)[0];
+    assert!(
+        (85..=115).contains(&v),
+        "Expected ~50% blended gray (~100) between frame 0 (0) and frame 1 (200), got {v}"
+    );
+}
+
+#[test]
+fn test_detach_audio_equal_power_crossfade_and_voiceover_wav() {
+    use rust_video_editor::audio::{encode_audio_buffer_to_wav, mix_audio_range};
+    use rust_video_editor::media::{decode_audio_bytes, AudioBuffer};
+
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+    let aid = project.alloc_id();
+    let sr = 48_000u32;
+    // Constant DC +0.5 stereo buffer (4 seconds)
+    let samples = vec![0.5_f32; sr as usize * 4 * 2];
+    cache
+        .audio
+        .insert(aid, std::sync::Arc::new(AudioBuffer::new(sr, 2, samples)));
+    project.assets.push(MediaAsset {
+        id: aid,
+        name: "clip.mp4".into(),
+        path: std::path::PathBuf::from("clip.mp4"),
+        kind: MediaKind::Video,
+        duration: 4.0,
+        width: 320,
+        height: 180,
+        fps: 30.0,
+        has_audio: true,
+        procedural_tag: None,
+    });
+
+    // 1. Detach audio from video clip
+    let vtid = project.first_track_of_kind(TrackKind::Video).unwrap();
+    let vcid = project.alloc_id();
+    project.add_clip_to_track(
+        vtid,
+        Clip::new(
+            vcid,
+            "Interview",
+            1.0,
+            3.0,
+            ClipContent::Video {
+                asset_id: aid,
+                audio: AudioProperties::default(),
+            },
+        ),
+    );
+    let detached_id = project
+        .detach_audio_from_video(vcid)
+        .expect("detach audio");
+    if let Some((_, vclip)) = project.find_clip(vcid) {
+        if let ClipContent::Video { audio, .. } = &vclip.content {
+            assert!(audio.muted, "Video clip audio should be muted after detach");
+        }
+    }
+    let (atid, aclip) = project.find_clip(detached_id).expect("detached clip exists");
+    assert!((aclip.start_time - 1.0).abs() < 1e-4);
+
+    // 2. Equal-power overlap crossfade on same track:
+    // Overlap clip 2 at [2.0, 5.0] -> overlap is [2.0, 4.0]; midpoint t=3.0 has sin(pi/4)+sin(pi/4) = sqrt(2) * 0.5 ≈ 0.707
+    let cid2 = project.alloc_id();
+    project.add_clip_to_track(
+        atid,
+        Clip::new(
+            cid2,
+            "Overlap",
+            2.0,
+            3.0,
+            ClipContent::Audio {
+                asset_id: aid,
+                audio: AudioProperties::default(),
+            },
+        ),
+    );
+    let mid_mix = mix_audio_range(&project, &cache, 3.0, 128, sr);
+    let avg = mid_mix.iter().sum::<f32>() / mid_mix.len() as f32;
+    assert!(
+        avg > 0.65 && avg < 0.76,
+        "Expected equal-power crossfade sum ~0.707 (not linear 0.5 or un-faded 1.0), got {avg:.4}"
+    );
+
+    // 3. Voiceover WAV encode & decode roundtrip
+    let vo_buf = AudioBuffer::new(48_000, 2, vec![0.25_f32; 4800 * 2]);
+    let wav_bytes = encode_audio_buffer_to_wav(&vo_buf).expect("encode wav");
+    let decoded = decode_audio_bytes(wav_bytes, Some("wav")).expect("decode wav");
+    assert!(decoded.duration() >= 0.09);
+}
+
+#[test]
+fn test_animated_text_drop_shadow_and_motion_graphics_templates() {
+    use rust_video_editor::compositor::render_frame;
+    use rust_video_editor::model::{MotionGraphicTemplate, TextAnimationKind, TextProperties};
+
+    let mut project = Project::default();
+    let cache = MediaCache::new();
+    let fonts = FontRegistry::new();
+    project.background_color = [10, 12, 18, 255];
+
+    // Typewriter animation reveals fewer pixels early than at completion
+    let tid = project.first_track_of_kind(TrackKind::Video).unwrap();
+    let cid = project.alloc_id();
+    let props = TextProperties {
+        text: "HELLO WORLD ANIMATION".into(),
+        font_size_rel: 0.12,
+        shadow_enabled: true,
+        letter_spacing_rel: 0.004,
+        line_height_mult: 1.3,
+        animation: TextAnimationKind::Typewriter,
+        animation_duration: 2.0,
+        ..TextProperties::default()
+    };
+    project.add_clip_to_track(tid, Clip::new(cid, "AnimText", 0.0, 3.0, ClipContent::Text(props)));
+
+    let early = render_frame(&project, &cache, &fonts, 0.2, 320, 180);
+    let full = render_frame(&project, &cache, &fonts, 2.2, 320, 180);
+    let bright_count = |f: &RgbaFrame| {
+        f.data
+            .chunks_exact(4)
+            .filter(|p| p[0] > 180 && p[1] > 180 && p[2] > 180)
+            .count()
+    };
+    assert!(
+        bright_count(&full) > bright_count(&early) * 2,
+        "Full typewriter frame ({}) should have far more white glyph pixels than early frame ({})",
+        bright_count(&full),
+        bright_count(&early)
+    );
+
+    // Motion graphics templates all create valid clips
+    for &tpl in MotionGraphicTemplate::ALL {
+        let id = project.add_motion_graphic_template(tpl, 0.0);
+        assert!(project.find_clip(id).is_some());
+    }
+}
+
+#[test]
+fn test_timeline_filmstrip_thumbnail_strips() {
+    let mut cache = MediaCache::new();
+    let (demo_vid, _, _) = cache.register_procedural_assets(1, 2, 3);
+    let strip = cache.get_thumbnail_strip(&demo_vid, 6, 48, 28);
+    assert_eq!(strip.len(), 6);
+    assert_eq!(strip[0].width, 48);
+    assert_eq!(strip[0].height, 28);
+    // Second call hits cache and returns identical Arc count
+    let strip2 = cache.get_thumbnail_strip(&demo_vid, 6, 48, 28);
+    assert_eq!(strip2.len(), 6);
+}
+
+#[test]
+fn test_compound_clips_and_project_templates() {
+    use rust_video_editor::audio::mix_audio_range;
+    use rust_video_editor::compositor::render_frame;
+    use rust_video_editor::model::{ProjectTemplate, ProjectTemplateKind};
+
+    let mut cache = MediaCache::new();
+    let (mut project, _) = rust_video_editor::ui::build_demo_project(&mut cache);
+    let fonts = FontRegistry::new();
+
+    let all_ids: Vec<u64> = project
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter().map(|c| c.id))
+        .collect();
+    assert!(all_ids.len() >= 3);
+
+    // Render baseline before compounding
+    let before_frame = render_frame(&project, &cache, &fonts, 2.0, 160, 90);
+    let before_audio = mix_audio_range(&project, &cache, 1.0, 1024, 48_000);
+
+    // Group into Compound Clip
+    let comp_id = project
+        .create_compound_clip(&all_ids, "Demo Scene Compound")
+        .expect("create compound");
+    let comp_frame = render_frame(&project, &cache, &fonts, 2.0, 160, 90);
+    let comp_audio = mix_audio_range(&project, &cache, 1.0, 1024, 48_000);
+    assert_eq!(comp_frame.width, before_frame.width);
+    assert!(
+        comp_audio.iter().any(|s| s.abs() > 0.01) && before_audio.iter().any(|s| s.abs() > 0.01),
+        "Compound clip should recursively mix nested audio"
+    );
+
+    // Decompose back to individual clips
+    let restored = project.decompose_compound_clip(comp_id);
+    assert_eq!(restored.len(), all_ids.len());
+
+    // Reusable project templates build & serialize cleanly
+    for &kind in ProjectTemplateKind::ALL {
+        let p = kind.build_project();
+        assert!(!p.tracks.is_empty());
+        let tpl = ProjectTemplate::from_project(kind.label(), "Test template", p);
+        let bytes = tpl.to_json_bytes().expect("serialize template");
+        let parsed = ProjectTemplate::from_json_bytes(&bytes).expect("parse template");
+        assert_eq!(parsed.name, kind.label());
+    }
+}
+
+#[test]
+fn test_loudness_auto_ducking_beat_detection_and_silence_trim() {
+    use rust_video_editor::audio::{
+        analyze_audio_loudness, compute_normalize_gain, detect_audio_beats, detect_silent_regions,
+        generate_auto_ducking_keyframes, trim_silence_from_clip,
+    };
+    use rust_video_editor::media::AudioBuffer;
+
+    let sr = 48_000u32;
+    // 1. Quiet 440Hz sine (amp 0.1) -> normalize to -14 LUFS increases gain > 1.0
+    let quiet_samples: Vec<f32> = (0..(sr as usize * 2))
+        .flat_map(|i| {
+            let v = (i as f32 * 440.0 * std::f32::consts::TAU / sr as f32).sin() * 0.1;
+            [v, v]
+        })
+        .collect();
+    let quiet_buf = AudioBuffer::new(sr, 2, quiet_samples);
+    let stats = analyze_audio_loudness(&quiet_buf, 0.0, 2.0);
+    assert!(stats.peak_db < -18.0);
+    let norm_gain = compute_normalize_gain(stats, -14.0, false);
+    assert!(norm_gain > 1.5, "Expected normalization boost, got {norm_gain}");
+
+    // 2. Beat detection: 4 sharp impulses spaced 0.5s apart
+    let mut beat_samples = vec![0.0_f32; sr as usize * 3 * 2];
+    for beat_sec in [0.5_f64, 1.0, 1.5, 2.0] {
+        let start_f = (beat_sec * sr as f64) as usize;
+        for k in 0..1600 {
+            if start_f + k < sr as usize * 3 {
+                let env = (-(k as f32) / 350.0).exp();
+                let v = (k as f32 * 0.25).sin() * env * 0.9;
+                beat_samples[(start_f + k) * 2] = v;
+                beat_samples[(start_f + k) * 2 + 1] = v;
+            }
+        }
+    }
+    let beat_buf = AudioBuffer::new(sr, 2, beat_samples);
+    let beats = detect_audio_beats(&beat_buf, 0.0, 3.0, 0.6);
+    assert!(
+        beats.len() >= 3,
+        "Expected at least 3 detected beats, got {:?}",
+        beats
+    );
+
+    // 3. Silence detection & ripple trim + Auto-ducking
+    let mut voice_samples = vec![0.0_f32; sr as usize * 4 * 2];
+    // Speech in [0.0, 1.0] and [2.5, 3.5], silence in [1.0, 2.5]
+    for &(s0, s1) in &[(0.0_f64, 1.0_f64), (2.5, 3.5)] {
+        let f0 = (s0 * sr as f64) as usize;
+        let f1 = (s1 * sr as f64) as usize;
+        for f in f0..f1 {
+            let v = (f as f32 * 300.0 * std::f32::consts::TAU / sr as f32).sin() * 0.4;
+            voice_samples[f * 2] = v;
+            voice_samples[f * 2 + 1] = v;
+        }
+    }
+    let voice_buf = AudioBuffer::new(sr, 2, voice_samples);
+    let silent = detect_silent_regions(&voice_buf, 0.0, 4.0, -35.0, 0.5);
+    assert!(!silent.is_empty(), "Expected silent gap around [1.0, 2.5]");
+
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+    let m_aid = project.alloc_id();
+    let v_aid = project.alloc_id();
+    cache.audio.insert(m_aid, std::sync::Arc::new(quiet_buf));
+    cache.audio.insert(v_aid, std::sync::Arc::new(voice_buf));
+
+    let a_tracks: Vec<u64> = project
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Audio)
+        .map(|t| t.id)
+        .collect();
+    let music_cid = project.alloc_id();
+    project.add_clip_to_track(
+        a_tracks[0],
+        Clip::new(
+            music_cid,
+            "Music",
+            0.0,
+            4.0,
+            ClipContent::Audio {
+                asset_id: m_aid,
+                audio: AudioProperties::default(),
+            },
+        ),
+    );
+    let voice_cid = project.alloc_id();
+    project.add_clip_to_track(
+        a_tracks[1],
+        Clip::new(
+            voice_cid,
+            "Voice",
+            0.0,
+            4.0,
+            ClipContent::Audio {
+                asset_id: v_aid,
+                audio: AudioProperties::default(),
+            },
+        ),
+    );
+
+    let duck_kfs = generate_auto_ducking_keyframes(
+        &mut project,
+        &cache,
+        music_cid,
+        a_tracks[1],
+        -12.0,
+        -30.0,
+        0.15,
+        0.30,
+    );
+    assert!(duck_kfs >= 4, "Expected auto-ducking keyframes, got {duck_kfs}");
+
+    let removed_gaps = trim_silence_from_clip(&mut project, &cache, voice_cid, -35.0, 0.5);
+    assert!(removed_gaps >= 1, "Expected at least 1 silent gap trimmed");
+}
+
+#[test]
+fn test_proxy_media_workflow_and_full_res_render() {
+    use rust_video_editor::compositor::{render_frame, render_frame_with_proxy};
+    use rust_video_editor::media::ProxyStatus;
+
+    let mut cache = MediaCache::new();
+    let (mut project, _) = rust_video_editor::ui::build_demo_project(&mut cache);
+    let fonts = FontRegistry::new();
+    let vid_asset = project.assets[0].clone();
+
+    let status = cache
+        .generate_proxy_sync(&vid_asset)
+        .expect("generate proxy");
+    assert!(matches!(status, ProxyStatus::Ready { frames, .. } if frames >= 5));
+    assert_eq!(cache.get_proxy_status(vid_asset.id), status);
+
+    project.use_proxies = true;
+    let proxy_frame = render_frame_with_proxy(&project, &cache, &fonts, 1.0, 320, 180, true);
+    let full_frame = render_frame(&project, &cache, &fonts, 1.0, 320, 180);
+    assert_eq!(proxy_frame.width, 320);
+    assert_eq!(full_frame.width, 320);
+}
+
+#[test]
+fn test_export_queue_and_headless_cli_project_render() {
+    use rust_video_editor::export::{render_project_file_headless, ExportJobStatus, ExportQueue};
+    use rust_video_editor::media::export_project_bundle_bytes;
+
+    // 1. Export queue lifecycle
+    let mut queue = ExportQueue::new();
+    let id1 = queue.push("1080p", ExportSettings::default());
+    let id2 = queue.push("720p", ExportSettings::default());
+    assert_eq!(queue.jobs.len(), 2);
+    assert_eq!(queue.next_pending_index(), Some(0));
+    queue.jobs[0].status = ExportJobStatus::Completed;
+    assert_eq!(queue.next_pending_index(), Some(1));
+    assert!(queue.remove(id2));
+    queue.clear_finished();
+    assert!(queue.jobs.is_empty());
+    let _ = id1;
+
+    // 2. Headless CLI renderer from a bundled .rve.zip project
+    let mut cache = MediaCache::new();
+    let (mut project, _) = rust_video_editor::ui::build_demo_project(&mut cache);
+    project.set_work_area_in(0.0);
+    project.set_work_area_out(0.5);
+
+    let tmp_dir = std::env::temp_dir().join("rve_test_headless_cli");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let bundle_path = tmp_dir.join("test_proj.rve.zip");
+    let out_avi = tmp_dir.join("cli_out.avi");
+    let bundle_bytes = export_project_bundle_bytes(&project, &cache).expect("bundle");
+    std::fs::write(&bundle_path, &bundle_bytes).expect("write bundle");
+
+    render_project_file_headless(
+        &bundle_path,
+        &out_avi,
+        Some(160),
+        Some(90),
+        Some(10.0),
+        75,
+        true,
+        true,
+    )
+    .expect("headless render");
+    assert!(out_avi.exists());
+    assert!(std::fs::metadata(&out_avi).unwrap().len() > 1000);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_extended_export_formats_presets_overlays_and_audio_mastering() {
+    use rust_video_editor::export::{
+        estimate_export_size_mb, export_project_sync, parse_export_format_str, render_export_frame,
+        ExportProgress, IncrementalExporter,
+    };
+    use rust_video_editor::media::{decode_audio_bytes, decode_y4m_bytes};
+    use rust_video_editor::model::{
+        AudioChannelLayout, ExportDeliveryPreset, ExportFormat, ExportSettings,
+    };
+
+    let mut cache = MediaCache::new();
+    let (mut project, _) = build_demo_project(&mut cache);
+    project.set_work_area_in(0.0);
+    project.set_work_area_out(0.4);
+    let fonts = FontRegistry::new();
+
+    // 1. Delivery presets & format parser sanity
+    for &preset in ExportDeliveryPreset::ALL {
+        let mut s = ExportSettings::default();
+        preset.apply_to(&mut s, true, false);
+        assert!(estimate_export_size_mb(&project, &s) > 0.0);
+    }
+    assert_eq!(parse_export_format_str("hevc"), Some(ExportFormat::Mp4Hevc));
+    assert_eq!(parse_export_format_str("prores"), Some(ExportFormat::MovProRes));
+    assert_eq!(parse_export_format_str("y4m"), Some(ExportFormat::Y4mRaw));
+    assert_eq!(parse_export_format_str("flac"), Some(ExportFormat::FlacAudio));
+    assert_eq!(parse_export_format_str("still-png"), Some(ExportFormat::StillPng));
+
+    // 2. Burn-in timecode & corner watermark alter rendered export frame
+    let plain = render_export_frame(&project, &cache, &fonts, &ExportSettings::default(), 1.0, 240, 136);
+    let overlay_settings = ExportSettings {
+        burn_timecode: true,
+        watermark_text: "DRAFT REVIEW".into(),
+        ..ExportSettings::default()
+    };
+    let stamped = render_export_frame(&project, &cache, &fonts, &overlay_settings, 1.0, 240, 136);
+    assert_ne!(plain.data, stamped.data, "Timecode + watermark should visibly stamp frame");
+
+    let tmp_dir = std::env::temp_dir().join("rve_test_extended_exports");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 3. Pure-Rust Y4M export & roundtrip decode with built-in Y4M decoder
+    let y4m_path = tmp_dir.join("out.y4m");
+    let y4m_settings = ExportSettings {
+        width: 128,
+        height: 72,
+        fps: 10.0,
+        format: ExportFormat::Y4mRaw,
+        export_work_area_only: true,
+        export_subtitles_sidecar: true,
+        output_path: y4m_path.clone(),
+        ..ExportSettings::default()
+    };
+    export_project_sync(
+        &project,
+        &cache,
+        &fonts,
+        &y4m_settings,
+        &ExportProgress::new(4, y4m_path.clone()),
+    )
+    .expect("export y4m");
+    let y4m_bytes = std::fs::read(&y4m_path).expect("read y4m");
+    let (decoded_frames, _, dw, dh) = decode_y4m_bytes(&y4m_bytes).expect("decode exported y4m");
+    assert_eq!((dw, dh), (128, 72));
+    assert!(decoded_frames.len() >= 4);
+    // Sidecar .srt should also have been written because demo project has text overlay
+    assert!(y4m_path.with_extension("srt").exists(), "Expected .srt sidecar file");
+
+    // 4. Pure-Rust WAV Audio-Only export with Mono downmix & -14 LUFS mastering
+    let wav_path = tmp_dir.join("podcast.wav");
+    let wav_settings = ExportSettings {
+        format: ExportFormat::WavAudio,
+        export_work_area_only: true,
+        audio_sample_rate: 44_100,
+        audio_channels: AudioChannelLayout::Mono,
+        audio_normalize_lufs: Some(-14.0),
+        output_path: wav_path.clone(),
+        ..ExportSettings::default()
+    };
+    export_project_sync(
+        &project,
+        &cache,
+        &fonts,
+        &wav_settings,
+        &ExportProgress::new(1, wav_path.clone()),
+    )
+    .expect("export wav");
+    let wav_bytes = std::fs::read(&wav_path).unwrap();
+    let decoded_wav = decode_audio_bytes(wav_bytes, Some("wav")).expect("decode wav");
+    assert_eq!(decoded_wav.sample_rate, 44_100);
+    assert_eq!(decoded_wav.channels, 1);
+
+    // 5. Still PNG & Still JPEG snapshot exports
+    for (fmt, fname) in [
+        (ExportFormat::StillPng, "thumb.png"),
+        (ExportFormat::StillJpeg, "thumb.jpg"),
+    ] {
+        let p = tmp_dir.join(fname);
+        let s = ExportSettings {
+            width: 320,
+            height: 180,
+            format: fmt,
+            quality: 90,
+            snapshot_time: Some(1.5),
+            burn_timecode: true,
+            output_path: p.clone(),
+            ..ExportSettings::default()
+        };
+        export_project_sync(&project, &cache, &fonts, &s, &ExportProgress::new(1, p.clone()))
+            .expect("export still snapshot");
+        let img = image::open(&p).expect("open exported snapshot");
+        assert_eq!((img.width(), img.height()), (320, 180));
+    }
+
+    // 6. JPEG Frame Sequence export
+    let jpg_seq_path = tmp_dir.join("jpg_seq");
+    let jpg_seq_settings = ExportSettings {
+        width: 120,
+        height: 68,
+        fps: 10.0,
+        format: ExportFormat::JpegSequence,
+        quality: 80,
+        include_audio: true,
+        export_work_area_only: true,
+        output_path: jpg_seq_path.clone(),
+        ..ExportSettings::default()
+    };
+    export_project_sync(
+        &project,
+        &cache,
+        &fonts,
+        &jpg_seq_settings,
+        &ExportProgress::new(4, jpg_seq_path.clone()),
+    )
+    .expect("export jpeg sequence");
+    assert!(jpg_seq_path.join("frame_000001.jpg").exists());
+    assert!(jpg_seq_path.join("audio.wav").exists());
+
+    // 7. In-memory IncrementalExporter (WASM path) for Y4M, JPEG zip, WAV, and Still PNG
+    let cache_arc = std::sync::Arc::new(cache);
+    let fonts_arc = std::sync::Arc::new(fonts);
+    for fmt in [
+        ExportFormat::Y4mRaw,
+        ExportFormat::JpegSequence,
+        ExportFormat::WavAudio,
+        ExportFormat::StillPng,
+        ExportFormat::StillJpeg,
+    ] {
+        let s = ExportSettings {
+            width: 96,
+            height: 54,
+            fps: 10.0,
+            format: fmt,
+            export_work_area_only: true,
+            export_subtitles_sidecar: true,
+            snapshot_time: Some(0.2),
+            output_path: PathBuf::from(format!("web_out.{}", fmt.web_extension())),
+            ..ExportSettings::default()
+        };
+        let prog = ExportProgress::new(4, s.output_path.clone());
+        let mut inc = IncrementalExporter::start(
+            project.clone(),
+            cache_arc.clone(),
+            fonts_arc.clone(),
+            s,
+            prog,
+        )
+        .expect("start incremental");
+        let mut finished = None;
+        for _ in 0..50 {
+            if let Some(payload) = inc.step_for_ms(500).expect("step incremental") {
+                finished = Some(payload);
+                break;
+            }
+        }
+        let payload = finished.expect("incremental finished");
+        assert!(
+            payload.bytes.len() > 100,
+            "Expected non-empty bytes for {fmt:?}, got {}",
+            payload.bytes.len()
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

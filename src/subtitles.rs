@@ -48,6 +48,7 @@ impl SubtitleStylePreset {
                 bg_color: [10, 12, 16, 175],
                 bg_padding_rel: 0.014,
                 alignment: TextAlign::Center,
+                ..TextProperties::default()
             },
             Self::YellowCinema => TextProperties {
                 text: String::new(),
@@ -61,6 +62,7 @@ impl SubtitleStylePreset {
                 bg_color: [0, 0, 0, 0],
                 bg_padding_rel: 0.012,
                 alignment: TextAlign::Center,
+                ..TextProperties::default()
             },
             Self::HighContrastBox => TextProperties {
                 text: String::new(),
@@ -74,6 +76,7 @@ impl SubtitleStylePreset {
                 bg_color: [0, 0, 0, 235],
                 bg_padding_rel: 0.018,
                 alignment: TextAlign::Center,
+                ..TextProperties::default()
             },
         }
     }

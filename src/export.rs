@@ -1,7 +1,10 @@
-use crate::audio::{f32_to_pcm16, mix_audio_range};
-use crate::compositor::{render_frame, FontRegistry};
-use crate::media::MediaCache;
-use crate::model::{ExportFormat, ExportSettings, Project};
+use crate::audio::{analyze_audio_loudness, compute_normalize_gain, f32_to_pcm16, mix_audio_range};
+use crate::compositor::{rasterize_text, render_frame, FontRegistry};
+use crate::media::{AudioBuffer, MediaCache, RgbaFrame};
+use crate::model::{
+    AudioChannelLayout, ExportFormat, ExportSettings, Project, RateControlMode, TextAlign,
+    TextProperties,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::Context;
 use anyhow::{anyhow, Result};
@@ -88,29 +91,334 @@ pub fn export_time_range(project: &Project, settings: &ExportSettings) -> (f64, 
     }
 }
 
+/// Renders a single export frame with optional burnt-in review timecode and corner watermark.
+pub fn render_export_frame(
+    project: &Project,
+    cache: &MediaCache,
+    fonts: &FontRegistry,
+    settings: &ExportSettings,
+    timeline_time: f64,
+    out_w: u32,
+    out_h: u32,
+) -> RgbaFrame {
+    let mut frame = render_frame(project, cache, fonts, timeline_time, out_w, out_h);
+    apply_export_overlays(&mut frame, fonts, settings, timeline_time, settings.fps);
+    frame
+}
+
+fn apply_export_overlays(
+    frame: &mut RgbaFrame,
+    fonts: &FontRegistry,
+    settings: &ExportSettings,
+    timeline_time: f64,
+    fps: f64,
+) {
+    let w = frame.width;
+    let h = frame.height;
+    if settings.burn_timecode {
+        let tc = format_smpte_timecode(timeline_time, fps);
+        let props = TextProperties {
+            text: tc,
+            font_size_rel: 0.036,
+            color: [255, 255, 255, 240],
+            outline_enabled: false,
+            bg_enabled: true,
+            bg_color: [0, 0, 0, 175],
+            bg_padding_rel: 0.010,
+            alignment: TextAlign::Center,
+            ..TextProperties::default()
+        };
+        if let Some(overlay) = rasterize_text(&props, fonts, w, h) {
+            let ox = (w as i32 - overlay.width as i32) / 2;
+            let oy = h as i32 - overlay.height as i32 - (h as f32 * 0.035).round() as i32;
+            blit_rgba_over(frame, &overlay, ox, oy);
+        }
+    }
+    let wm = settings.watermark_text.trim();
+    if !wm.is_empty() {
+        let props = TextProperties {
+            text: wm.to_string(),
+            font_size_rel: 0.032,
+            color: [255, 255, 255, 165],
+            outline_enabled: true,
+            outline_color: [0, 0, 0, 140],
+            outline_width_rel: 0.002,
+            bg_enabled: false,
+            alignment: TextAlign::Right,
+            ..TextProperties::default()
+        };
+        if let Some(overlay) = rasterize_text(&props, fonts, w, h) {
+            let margin_x = (w as f32 * 0.025).round() as i32;
+            let margin_y = (h as f32 * 0.025).round() as i32;
+            let ox = w as i32 - overlay.width as i32 - margin_x;
+            blit_rgba_over(frame, &overlay, ox, margin_y);
+        }
+    }
+}
+
+fn format_smpte_timecode(sec: f64, fps: f64) -> String {
+    let sec = sec.max(0.0);
+    let fps_i = fps.round().clamp(1.0, 120.0) as u64;
+    let total_frames = (sec * fps_i as f64).floor() as u64;
+    let ff = total_frames % fps_i;
+    let total_secs = total_frames / fps_i;
+    let ss = total_secs % 60;
+    let mm = (total_secs / 60) % 60;
+    let hh = total_secs / 3600;
+    format!("{hh:02}:{mm:02}:{ss:02}:{ff:02}")
+}
+
+fn blit_rgba_over(dst: &mut RgbaFrame, src: &RgbaFrame, ox: i32, oy: i32) {
+    let dw = dst.width as i32;
+    let dh = dst.height as i32;
+    let sw = src.width as i32;
+    let sh = src.height as i32;
+    for sy in 0..sh {
+        let dy = oy + sy;
+        if dy < 0 || dy >= dh {
+            continue;
+        }
+        for sx in 0..sw {
+            let dx = ox + sx;
+            if dx < 0 || dx >= dw {
+                continue;
+            }
+            let si = ((sy * sw + sx) * 4) as usize;
+            let sa = src.data[si + 3] as f32 / 255.0;
+            if sa <= 1e-4 {
+                continue;
+            }
+            let di = ((dy * dw + dx) * 4) as usize;
+            let inv = 1.0 - sa;
+            dst.data[di] = (src.data[si] as f32 * sa + dst.data[di] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst.data[di + 1] = (src.data[si + 1] as f32 * sa + dst.data[di + 1] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst.data[di + 2] = (src.data[si + 2] as f32 * sa + dst.data[di + 2] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst.data[di + 3] = 255;
+        }
+    }
+}
+
+/// Mixes master audio for export, honoring sample-rate override, optional Mono mixdown, and optional master LUFS normalization.
+pub fn mix_export_audio_f32(
+    project: &Project,
+    cache: &MediaCache,
+    settings: &ExportSettings,
+    start_time: f64,
+    duration: f64,
+) -> (Vec<f32>, u32, u16) {
+    let sr = if settings.audio_sample_rate >= 8000 {
+        settings.audio_sample_rate
+    } else {
+        project.sample_rate.max(8000)
+    };
+    let num_frames = (duration.max(0.05) * sr as f64).ceil() as usize;
+    let mut stereo = mix_audio_range(project, cache, start_time, num_frames, sr);
+
+    if let Some(target_lufs) = settings.audio_normalize_lufs {
+        let abuf = AudioBuffer::new(sr, 2, stereo.clone());
+        let stats = analyze_audio_loudness(&abuf, 0.0, duration);
+        let gain = compute_normalize_gain(stats, target_lufs, false);
+        if (gain - 1.0).abs() > 1e-3 {
+            for s in &mut stereo {
+                let v = *s * gain;
+                *s = if v > 1.0 || v < -1.0 { v.tanh() } else { v };
+            }
+        }
+    }
+
+    match settings.audio_channels {
+        AudioChannelLayout::Stereo => (stereo, sr, 2),
+        AudioChannelLayout::Mono => {
+            let mut mono = Vec::with_capacity(stereo.len() / 2);
+            for ch in stereo.chunks_exact(2) {
+                mono.push(0.5 * (ch[0] + ch[1]));
+            }
+            (mono, sr, 1)
+        }
+    }
+}
+
+/// Encodes export master audio into 16-bit PCM WAV bytes honoring `ExportSettings`.
+pub fn encode_export_wav_bytes(
+    project: &Project,
+    cache: &MediaCache,
+    settings: &ExportSettings,
+    start_time: f64,
+    duration: f64,
+) -> Result<Vec<u8>> {
+    let (samples, sr, channels) = mix_export_audio_f32(project, cache, settings, start_time, duration);
+    let pcm16 = f32_to_pcm16(&samples);
+    let spec = hound::WavSpec {
+        channels,
+        sample_rate: sr,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut wav_bytes = Vec::with_capacity(pcm16.len() * 2 + 64);
+    {
+        let mut writer = hound::WavWriter::new(Cursor::new(&mut wav_bytes), spec)?;
+        for s in pcm16 {
+            writer.write_sample(s)?;
+        }
+        writer.finalize()?;
+    }
+    Ok(wav_bytes)
+}
+
+/// Converts RGBA8 pixels to planar YUV420p (`Y` full-res, `U` and `V` half-res) for YUV4MPEG2 (`.y4m`) export.
+pub fn rgba_to_yuv420p(frame: &RgbaFrame) -> Vec<u8> {
+    let w = (frame.width as usize) & !1;
+    let h = (frame.height as usize) & !1;
+    let cw = w / 2;
+    let ch = h / 2;
+    let y_len = w * h;
+    let uv_len = cw * ch;
+    let mut out = vec![0u8; y_len + uv_len * 2];
+    let (y_plane, uv_planes) = out.split_at_mut(y_len);
+    let (u_plane, v_plane) = uv_planes.split_at_mut(uv_len);
+
+    let stride = frame.width as usize;
+    for y in 0..h {
+        let row = y * stride * 4;
+        for x in 0..w {
+            let idx = row + x * 4;
+            let r = frame.data[idx] as f32;
+            let g = frame.data[idx + 1] as f32;
+            let b = frame.data[idx + 2] as f32;
+            let yv = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+            y_plane[y * w + x] = yv;
+        }
+    }
+    for by in 0..ch {
+        for bx in 0..cw {
+            let mut r_sum = 0.0_f32;
+            let mut g_sum = 0.0_f32;
+            let mut b_sum = 0.0_f32;
+            for dy in 0..2 {
+                let row = (by * 2 + dy) * stride * 4;
+                for dx in 0..2 {
+                    let idx = row + (bx * 2 + dx) * 4;
+                    r_sum += frame.data[idx] as f32;
+                    g_sum += frame.data[idx + 1] as f32;
+                    b_sum += frame.data[idx + 2] as f32;
+                }
+            }
+            let r = r_sum * 0.25;
+            let g = g_sum * 0.25;
+            let b = b_sum * 0.25;
+            let u = (-0.168736 * r - 0.331264 * g + 0.5 * b + 128.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let v = (0.5 * r - 0.418688 * g - 0.081312 * b + 128.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            u_plane[by * cw + bx] = u;
+            v_plane[by * cw + bx] = v;
+        }
+    }
+    out
+}
+
+/// Estimates output file size in megabytes for UI display before starting export.
+pub fn estimate_export_size_mb(project: &Project, settings: &ExportSettings) -> f64 {
+    let (s, e) = export_time_range(project, settings);
+    let dur = (e - s).max(0.1);
+    let pixels = (settings.width as f64) * (settings.height as f64);
+    let audio_kbps = if settings.include_audio && settings.format.supports_audio() {
+        match settings.format {
+            ExportFormat::WavAudio | ExportFormat::AviMjpeg | ExportFormat::MovProRes => {
+                let sr = if settings.audio_sample_rate >= 8000 {
+                    settings.audio_sample_rate as f64
+                } else {
+                    project.sample_rate.max(8000) as f64
+                };
+                let ch = match settings.audio_channels {
+                    AudioChannelLayout::Stereo => 2.0,
+                    AudioChannelLayout::Mono => 1.0,
+                };
+                (sr * ch * 16.0) / 1000.0
+            }
+            ExportFormat::FlacAudio => 900.0,
+            _ => settings.audio_bitrate_kbps.clamp(64, 320) as f64,
+        }
+    } else {
+        0.0
+    };
+
+    let total_bytes: f64 = match settings.format {
+        ExportFormat::StillPng => pixels * 1.4,
+        ExportFormat::StillJpeg => pixels * (0.12 + 0.45 * (settings.quality as f64 / 100.0)),
+        ExportFormat::WavAudio | ExportFormat::Mp3Audio | ExportFormat::FlacAudio => {
+            (audio_kbps * 1000.0 / 8.0) * dur
+        }
+        ExportFormat::Y4mRaw => pixels * 1.5 * settings.fps.max(1.0) * dur,
+        ExportFormat::PngSequence => {
+            pixels * 1.1 * settings.fps.max(1.0) * dur + (audio_kbps * 1000.0 / 8.0) * dur
+        }
+        ExportFormat::JpegSequence | ExportFormat::AviMjpeg => {
+            let per_frame = pixels * (0.08 + 0.28 * (settings.quality as f64 / 100.0));
+            per_frame * settings.fps.max(1.0) * dur + (audio_kbps * 1000.0 / 8.0) * dur
+        }
+        ExportFormat::AnimatedGif => pixels * 0.22 * settings.fps.clamp(1.0, 30.0) * dur,
+        ExportFormat::MovProRes => {
+            // ProRes 422 HQ ~180 Mbps at 1080p30
+            let scale = (pixels / (1920.0 * 1080.0)) * (settings.fps / 30.0);
+            (180_000.0 * scale.max(0.1) + audio_kbps) * 1000.0 / 8.0 * dur
+        }
+        ExportFormat::Mp4H264
+        | ExportFormat::Mp4Hevc
+        | ExportFormat::WebmVp9
+        | ExportFormat::WebmVp8
+        | ExportFormat::MovH264
+        | ExportFormat::MkvH264 => {
+            let video_kbps = if settings.rate_control == RateControlMode::TargetBitrate {
+                settings.video_bitrate_kbps.max(300) as f64
+            } else {
+                let codec_eff = match settings.format {
+                    ExportFormat::Mp4Hevc | ExportFormat::WebmVp9 => 0.65,
+                    _ => 1.0,
+                };
+                let scale = (pixels / (1920.0 * 1080.0)) * (settings.fps / 30.0);
+                let q_mult = 0.25 + 1.5 * (settings.quality as f64 / 100.0).powi(2);
+                (8_000.0 * scale.max(0.1) * q_mult * codec_eff).max(400.0)
+            };
+            ((video_kbps + audio_kbps) * 1000.0 / 8.0) * dur
+        }
+    };
+
+    (total_bytes / (1024.0 * 1024.0)).max(0.01)
+}
+
 /// Renders a batch of frame timestamps in parallel on native multi-core CPUs while preserving order.
 #[cfg(not(target_arch = "wasm32"))]
 fn render_frame_batch(
     project: &Project,
     cache: &MediaCache,
     fonts: &FontRegistry,
+    settings: &ExportSettings,
     times: &[f64],
     out_w: u32,
     out_h: u32,
-) -> Vec<crate::media::RgbaFrame> {
+) -> Vec<RgbaFrame> {
     if times.len() <= 1 {
         return times
             .iter()
-            .map(|&t| render_frame(project, cache, fonts, t, out_w, out_h))
+            .map(|&t| render_export_frame(project, cache, fonts, settings, t, out_w, out_h))
             .collect();
     }
-    let slots: Vec<Mutex<Option<crate::media::RgbaFrame>>> =
+    let slots: Vec<Mutex<Option<RgbaFrame>>> =
         (0..times.len()).map(|_| Mutex::new(None)).collect();
     std::thread::scope(|s| {
         for (idx, &t) in times.iter().enumerate() {
             let slot = &slots[idx];
             s.spawn(move || {
-                let frame = render_frame(project, cache, fonts, t, out_w, out_h);
+                let frame = render_export_frame(project, cache, fonts, settings, t, out_w, out_h);
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(frame);
                 }
@@ -123,7 +431,7 @@ fn render_frame_batch(
             m.into_inner()
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| crate::media::RgbaFrame::new(out_w, out_h, [0, 0, 0, 255]))
+                .unwrap_or_else(|| RgbaFrame::new(out_w, out_h, [0, 0, 0, 255]))
         })
         .collect()
 }
@@ -166,6 +474,18 @@ pub fn export_project_sync(
             total_frames,
             progress,
         ),
+        ExportFormat::Y4mRaw => export_y4m_raw(
+            project,
+            cache,
+            fonts,
+            settings,
+            out_w,
+            out_h,
+            fps,
+            range_start,
+            total_frames,
+            progress,
+        ),
         ExportFormat::AnimatedGif => export_animated_gif(
             project,
             cache,
@@ -178,7 +498,77 @@ pub fn export_project_sync(
             total_frames,
             progress,
         ),
-        ExportFormat::PngSequence => export_png_sequence(
+        ExportFormat::PngSequence => export_image_sequence(
+            project,
+            cache,
+            fonts,
+            settings,
+            out_w,
+            out_h,
+            fps,
+            range_start,
+            total_frames,
+            progress,
+            false,
+        ),
+        ExportFormat::JpegSequence => export_image_sequence(
+            project,
+            cache,
+            fonts,
+            settings,
+            out_w,
+            out_h,
+            fps,
+            range_start,
+            total_frames,
+            progress,
+            true,
+        ),
+        ExportFormat::WavAudio => export_audio_only_wav(
+            project,
+            cache,
+            settings,
+            range_start,
+            duration,
+            progress,
+        ),
+        ExportFormat::Mp3Audio | ExportFormat::FlacAudio => export_audio_only_ffmpeg(
+            project,
+            cache,
+            settings,
+            range_start,
+            duration,
+            progress,
+        ),
+        ExportFormat::StillPng => export_still_snapshot(
+            project,
+            cache,
+            fonts,
+            settings,
+            out_w,
+            out_h,
+            settings.snapshot_time.unwrap_or(range_start),
+            progress,
+            false,
+        ),
+        ExportFormat::StillJpeg => export_still_snapshot(
+            project,
+            cache,
+            fonts,
+            settings,
+            out_w,
+            out_h,
+            settings.snapshot_time.unwrap_or(range_start),
+            progress,
+            true,
+        ),
+        ExportFormat::Mp4H264
+        | ExportFormat::Mp4Hevc
+        | ExportFormat::WebmVp9
+        | ExportFormat::WebmVp8
+        | ExportFormat::MovH264
+        | ExportFormat::MovProRes
+        | ExportFormat::MkvH264 => export_via_ffmpeg(
             project,
             cache,
             fonts,
@@ -190,21 +580,21 @@ pub fn export_project_sync(
             total_frames,
             progress,
         ),
-        ExportFormat::Mp4H264 | ExportFormat::WebmVp9 | ExportFormat::MovH264 => {
-            export_via_ffmpeg(
-                project,
-                cache,
-                fonts,
-                settings,
-                out_w,
-                out_h,
-                fps,
-                range_start,
-                total_frames,
-                progress,
-            )
-        }
     };
+
+    // Optional SRT subtitle sidecar export alongside video files
+    if res.is_ok()
+        && !progress.is_cancelled()
+        && settings.export_subtitles_sidecar
+        && !settings.format.is_still_image()
+    {
+        let cues = crate::subtitles::extract_subtitle_cues_from_project(project);
+        if !cues.is_empty() {
+            let srt_text = crate::subtitles::format_srt(&cues);
+            let srt_path = settings.output_path.with_extension("srt");
+            let _ = fs::write(&srt_path, srt_text);
+        }
+    }
 
     match &res {
         Ok(()) => {
@@ -240,16 +630,28 @@ fn export_avi_mjpeg(
     total_frames: u64,
     progress: &ExportProgress,
 ) -> Result<()> {
-    let sample_rate = project.sample_rate.max(8000);
+    let sample_rate = if settings.audio_sample_rate >= 8000 {
+        settings.audio_sample_rate
+    } else {
+        project.sample_rate.max(8000)
+    };
     let include_audio = settings.include_audio;
     let duration = total_frames as f64 / fps;
 
-    // Pre-mix full audio track if audio is enabled
+    // Pre-mix full audio track if audio is enabled (AVI PCM stream uses stereo; mono downmix duplicates L=R)
     let pcm16_audio: Vec<i16> = if include_audio {
         progress.set_status("Mixing multi-track audio...");
-        let total_audio_frames = (duration * sample_rate as f64).ceil() as usize;
-        let mixed = mix_audio_range(project, cache, range_start, total_audio_frames, sample_rate);
-        f32_to_pcm16(&mixed)
+        let (mixed, _, ch) = mix_export_audio_f32(project, cache, settings, range_start, duration);
+        if ch == 1 {
+            let mut stereo = Vec::with_capacity(mixed.len() * 2);
+            for s in mixed {
+                stereo.push(s);
+                stereo.push(s);
+            }
+            f32_to_pcm16(&stereo)
+        } else {
+            f32_to_pcm16(&mixed)
+        }
     } else {
         Vec::new()
     };
@@ -366,7 +768,7 @@ fn export_avi_mjpeg(
             out_w,
             out_h
         ));
-        let frames = render_frame_batch(project, cache, fonts, &times, out_w, out_h);
+        let frames = render_frame_batch(project, cache, fonts, settings, &times, out_w, out_h);
 
         for (offset, rgba) in frames.into_iter().enumerate() {
             if progress.is_cancelled() {
@@ -589,8 +991,13 @@ fn export_animated_gif(
     progress: &ExportProgress,
 ) -> Result<()> {
     let file = File::create(&settings.output_path)?;
-    let mut encoder = GifEncoder::new_with_speed(BufWriter::new(file), 10);
-    encoder.set_repeat(Repeat::Infinite)?;
+    let speed = settings.gif_speed.clamp(1, 30) as i32;
+    let mut encoder = GifEncoder::new_with_speed(BufWriter::new(file), speed);
+    encoder.set_repeat(if settings.gif_loop {
+        Repeat::Infinite
+    } else {
+        Repeat::Finite(0)
+    })?;
 
     let delay_ms = (1000.0 / fps.clamp(1.0, 50.0)).round() as u32;
     let delay = Delay::from_numer_denom_ms(delay_ms.max(20), 1);
@@ -613,7 +1020,7 @@ fn export_animated_gif(
             batch_end,
             total_frames
         ));
-        let frames = render_frame_batch(project, cache, fonts, &times, out_w, out_h);
+        let frames = render_frame_batch(project, cache, fonts, settings, &times, out_w, out_h);
         for (offset, rgba) in frames.into_iter().enumerate() {
             if progress.is_cancelled() {
                 break;
@@ -634,7 +1041,7 @@ fn export_animated_gif(
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
-fn export_png_sequence(
+fn export_y4m_raw(
     project: &Project,
     cache: &MediaCache,
     fonts: &FontRegistry,
@@ -646,12 +1053,11 @@ fn export_png_sequence(
     total_frames: u64,
     progress: &ExportProgress,
 ) -> Result<()> {
-    let out_dir = if settings.output_path.extension().is_some() {
-        settings.output_path.with_extension("")
-    } else {
-        settings.output_path.clone()
-    };
-    fs::create_dir_all(&out_dir)?;
+    let file = File::create(&settings.output_path)
+        .with_context(|| format!("Failed to create {}", settings.output_path.display()))?;
+    let mut w = BufWriter::new(file);
+    let fps_num = (fps * 1000.0).round() as u32;
+    writeln!(w, "YUV4MPEG2 W{out_w} H{out_h} F{fps_num}:1000 Ip C420jpeg")?;
 
     let batch_size = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 6))
@@ -666,23 +1072,102 @@ fn export_png_sequence(
             .map(|i| range_start + i as f64 / fps)
             .collect();
         progress.set_status(format!(
-            "Writing PNG frames {}-{}/{} ({}x{})...",
+            "Writing Y4M frames {}-{}/{} ({}x{})...",
             f_idx + 1,
             batch_end,
             total_frames,
             out_w,
             out_h
         ));
-        let frames = render_frame_batch(project, cache, fonts, &times, out_w, out_h);
+        let frames = render_frame_batch(project, cache, fonts, settings, &times, out_w, out_h);
+        for (offset, rgba) in frames.into_iter().enumerate() {
+            if progress.is_cancelled() {
+                break;
+            }
+            let yuv = rgba_to_yuv420p(&rgba);
+            w.write_all(b"FRAME\n")?;
+            w.write_all(&yuv)?;
+            progress
+                .current_frame
+                .store(f_idx + offset as u64 + 1, Ordering::Relaxed);
+        }
+        f_idx = batch_end;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn export_image_sequence(
+    project: &Project,
+    cache: &MediaCache,
+    fonts: &FontRegistry,
+    settings: &ExportSettings,
+    out_w: u32,
+    out_h: u32,
+    fps: f64,
+    range_start: f64,
+    total_frames: u64,
+    progress: &ExportProgress,
+    as_jpeg: bool,
+) -> Result<()> {
+    let out_dir = if settings.output_path.extension().is_some() {
+        settings.output_path.with_extension("")
+    } else {
+        settings.output_path.clone()
+    };
+    fs::create_dir_all(&out_dir)?;
+
+    let ext = if as_jpeg { "jpg" } else { "png" };
+    let label = if as_jpeg { "JPEG" } else { "PNG" };
+    let batch_size = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 6))
+        .unwrap_or(1) as u64;
+    let mut rgb_buf = if as_jpeg {
+        vec![0u8; (out_w as usize) * (out_h as usize) * 3]
+    } else {
+        Vec::new()
+    };
+    let mut f_idx = 0u64;
+    while f_idx < total_frames {
+        if progress.is_cancelled() {
+            break;
+        }
+        let batch_end = (f_idx + batch_size).min(total_frames);
+        let times: Vec<f64> = (f_idx..batch_end)
+            .map(|i| range_start + i as f64 / fps)
+            .collect();
+        progress.set_status(format!(
+            "Writing {label} frames {}-{}/{} ({}x{})...",
+            f_idx + 1,
+            batch_end,
+            total_frames,
+            out_w,
+            out_h
+        ));
+        let frames = render_frame_batch(project, cache, fonts, settings, &times, out_w, out_h);
         for (offset, rgba) in frames.into_iter().enumerate() {
             if progress.is_cancelled() {
                 break;
             }
             let cur_idx = f_idx + offset as u64;
-            let img = RgbaImage::from_raw(out_w, out_h, rgba.data)
-                .ok_or_else(|| anyhow!("Invalid RGBA buffer"))?;
-            let frame_path = out_dir.join(format!("frame_{:06}.png", cur_idx + 1));
-            img.save(&frame_path)?;
+            let frame_path = out_dir.join(format!("frame_{:06}.{ext}", cur_idx + 1));
+            if as_jpeg {
+                for (i, px) in rgba.data.chunks_exact(4).enumerate() {
+                    rgb_buf[i * 3] = px[0];
+                    rgb_buf[i * 3 + 1] = px[1];
+                    rgb_buf[i * 3 + 2] = px[2];
+                }
+                let mut f = BufWriter::new(File::create(&frame_path)?);
+                let mut enc =
+                    JpegEncoder::new_with_quality(&mut f, settings.quality.clamp(10, 100));
+                enc.encode(&rgb_buf, out_w, out_h, image::ExtendedColorType::Rgb8)?;
+            } else {
+                let img = RgbaImage::from_raw(out_w, out_h, rgba.data)
+                    .ok_or_else(|| anyhow!("Invalid RGBA buffer"))?;
+                img.save(&frame_path)?;
+            }
             progress.current_frame.store(cur_idx + 1, Ordering::Relaxed);
         }
         f_idx = batch_end;
@@ -690,15 +1175,128 @@ fn export_png_sequence(
 
     if settings.include_audio && !progress.is_cancelled() {
         let wav_path = out_dir.join("audio.wav");
-        write_mixed_wav_range(
+        let wav = encode_export_wav_bytes(
             project,
             cache,
+            settings,
             range_start,
             total_frames as f64 / fps,
-            &wav_path,
         )?;
+        fs::write(&wav_path, wav)?;
     }
 
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_audio_only_wav(
+    project: &Project,
+    cache: &MediaCache,
+    settings: &ExportSettings,
+    range_start: f64,
+    duration: f64,
+    progress: &ExportProgress,
+) -> Result<()> {
+    progress.total_frames.store(1, Ordering::Relaxed);
+    progress.set_status("Mixing & encoding WAV audio...");
+    let wav = encode_export_wav_bytes(project, cache, settings, range_start, duration)?;
+    fs::write(&settings.output_path, wav)?;
+    progress.current_frame.store(1, Ordering::Relaxed);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_audio_only_ffmpeg(
+    project: &Project,
+    cache: &MediaCache,
+    settings: &ExportSettings,
+    range_start: f64,
+    duration: f64,
+    progress: &ExportProgress,
+) -> Result<()> {
+    let ffmpeg = cache.ffmpeg_path.as_ref().ok_or_else(|| {
+        anyhow!(
+            "FFmpeg was not found in PATH. Install FFmpeg to export {}, or choose built-in WAV.",
+            settings.format.label()
+        )
+    })?;
+    progress.total_frames.store(2, Ordering::Relaxed);
+    progress.set_status("Mixing master audio track...");
+    let temp_wav = std::env::temp_dir().join(format!(
+        "rve_export_audio_only_{}.wav",
+        std::process::id()
+    ));
+    let wav = encode_export_wav_bytes(project, cache, settings, range_start, duration)?;
+    fs::write(&temp_wav, wav)?;
+    progress.current_frame.store(1, Ordering::Relaxed);
+
+    progress.set_status(format!("Encoding {} via FFmpeg...", settings.format.label()));
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-y", "-v", "error", "-i"]).arg(&temp_wav);
+    let ab = format!("{}k", settings.audio_bitrate_kbps.clamp(64, 320));
+    match settings.format {
+        ExportFormat::Mp3Audio => {
+            cmd.args(["-c:a", "libmp3lame", "-b:a", &ab]);
+        }
+        ExportFormat::FlacAudio => {
+            cmd.args(["-c:a", "flac", "-compression_level", "8"]);
+        }
+        _ => {}
+    }
+    if !settings.metadata_title.trim().is_empty() {
+        cmd.args(["-metadata", &format!("title={}", settings.metadata_title.trim())]);
+    }
+    if !settings.metadata_author.trim().is_empty() {
+        cmd.args(["-metadata", &format!("artist={}", settings.metadata_author.trim())]);
+    }
+    cmd.arg(&settings.output_path);
+    let output = cmd.output().context("Failed to launch ffmpeg for audio export")?;
+    let _ = fs::remove_file(&temp_wav);
+    if !output.status.success() {
+        return Err(anyhow!(
+            "ffmpeg audio export failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    progress.current_frame.store(2, Ordering::Relaxed);
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn export_still_snapshot(
+    project: &Project,
+    cache: &MediaCache,
+    fonts: &FontRegistry,
+    settings: &ExportSettings,
+    out_w: u32,
+    out_h: u32,
+    at_time: f64,
+    progress: &ExportProgress,
+    as_jpeg: bool,
+) -> Result<()> {
+    progress.total_frames.store(1, Ordering::Relaxed);
+    progress.set_status(format!(
+        "Rendering {}x{} still snapshot at {:.2}s...",
+        out_w, out_h, at_time
+    ));
+    let rgba = render_export_frame(project, cache, fonts, settings, at_time, out_w, out_h);
+    if as_jpeg {
+        let mut rgb = vec![0u8; (out_w as usize) * (out_h as usize) * 3];
+        for (i, px) in rgba.data.chunks_exact(4).enumerate() {
+            rgb[i * 3] = px[0];
+            rgb[i * 3 + 1] = px[1];
+            rgb[i * 3 + 2] = px[2];
+        }
+        let mut f = BufWriter::new(File::create(&settings.output_path)?);
+        let mut enc = JpegEncoder::new_with_quality(&mut f, settings.quality.clamp(10, 100));
+        enc.encode(&rgb, out_w, out_h, image::ExtendedColorType::Rgb8)?;
+    } else {
+        let img = RgbaImage::from_raw(out_w, out_h, rgba.data)
+            .ok_or_else(|| anyhow!("Invalid RGBA buffer"))?;
+        img.save(&settings.output_path)?;
+    }
+    progress.current_frame.store(1, Ordering::Relaxed);
     Ok(())
 }
 
@@ -718,7 +1316,7 @@ fn export_via_ffmpeg(
 ) -> Result<()> {
     let ffmpeg = cache.ffmpeg_path.as_ref().ok_or_else(|| {
         anyhow!(
-            "FFmpeg was not found in PATH. Install FFmpeg to export {}, or choose built-in AVI (MJPEG + PCM), Animated GIF, or PNG Sequence.",
+            "FFmpeg was not found in PATH. Install FFmpeg to export {}, or choose built-in AVI, Y4M, GIF, PNG/JPEG Sequence, WAV, or Still Snapshot.",
             settings.format.label()
         )
     })?;
@@ -729,7 +1327,14 @@ fn export_via_ffmpeg(
             std::process::id()
         ));
         progress.set_status("Mixing audio track for FFmpeg...");
-        write_mixed_wav_range(project, cache, range_start, total_frames as f64 / fps, &p)?;
+        let wav = encode_export_wav_bytes(
+            project,
+            cache,
+            settings,
+            range_start,
+            total_frames as f64 / fps,
+        )?;
+        fs::write(&p, wav)?;
         Some(p)
     } else {
         None
@@ -737,8 +1342,13 @@ fn export_via_ffmpeg(
 
     // Map quality 1..=100 -> CRF 38..=14
     let crf = (38.0 - (settings.quality.clamp(1, 100) as f32 / 100.0) * 24.0).round() as u32;
+    let crf_str = crf.to_string();
+    let v_bitrate = format!("{}k", settings.video_bitrate_kbps.clamp(300, 150_000));
+    let a_bitrate = format!("{}k", settings.audio_bitrate_kbps.clamp(64, 320));
     let size_arg = format!("{out_w}x{out_h}");
     let fps_arg = format!("{fps:.3}");
+    let x264_preset = settings.encoder_preset.ffmpeg_x264_preset();
+    let vpx_cpu = settings.encoder_preset.ffmpeg_vpx_cpu_used();
 
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
@@ -763,51 +1373,92 @@ fn export_via_ffmpeg(
 
     match settings.format {
         ExportFormat::Mp4H264 => {
-            cmd.args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                "medium",
-                "-crf",
-                &crf.to_string(),
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-            ]);
+            cmd.args(["-c:v", "libx264", "-preset", x264_preset]);
+            match settings.rate_control {
+                RateControlMode::QualityCrf => cmd.args(["-crf", &crf_str]),
+                RateControlMode::TargetBitrate => cmd.args(["-b:v", &v_bitrate]),
+            };
+            cmd.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
             if temp_wav.is_some() {
-                cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+                cmd.args(["-c:a", "aac", "-b:a", &a_bitrate, "-shortest"]);
+            }
+        }
+        ExportFormat::Mp4Hevc => {
+            cmd.args(["-c:v", "libx265", "-preset", x264_preset, "-tag:v", "hvc1"]);
+            match settings.rate_control {
+                RateControlMode::QualityCrf => cmd.args(["-crf", &crf_str]),
+                RateControlMode::TargetBitrate => cmd.args(["-b:v", &v_bitrate]),
+            };
+            cmd.args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
+            if temp_wav.is_some() {
+                cmd.args(["-c:a", "aac", "-b:a", &a_bitrate, "-shortest"]);
             }
         }
         ExportFormat::WebmVp9 => {
-            cmd.args([
-                "-c:v",
-                "libvpx-vp9",
-                "-crf",
-                &crf.to_string(),
-                "-b:v",
-                "0",
-                "-pix_fmt",
-                "yuv420p",
-            ]);
+            cmd.args(["-c:v", "libvpx-vp9", "-cpu-used", vpx_cpu]);
+            match settings.rate_control {
+                RateControlMode::QualityCrf => cmd.args(["-crf", &crf_str, "-b:v", "0"]),
+                RateControlMode::TargetBitrate => cmd.args(["-b:v", &v_bitrate]),
+            };
+            cmd.args(["-pix_fmt", "yuv420p"]);
             if temp_wav.is_some() {
-                cmd.args(["-c:a", "libopus", "-b:a", "160k", "-shortest"]);
+                cmd.args(["-c:a", "libopus", "-b:a", &a_bitrate, "-shortest"]);
+            }
+        }
+        ExportFormat::WebmVp8 => {
+            cmd.args(["-c:v", "libvpx", "-cpu-used", vpx_cpu]);
+            match settings.rate_control {
+                RateControlMode::QualityCrf => cmd.args(["-crf", &crf_str, "-b:v", &v_bitrate]),
+                RateControlMode::TargetBitrate => cmd.args(["-b:v", &v_bitrate]),
+            };
+            cmd.args(["-pix_fmt", "yuv420p"]);
+            if temp_wav.is_some() {
+                cmd.args(["-c:a", "libvorbis", "-b:a", &a_bitrate, "-shortest"]);
             }
         }
         ExportFormat::MovH264 => {
+            cmd.args(["-c:v", "libx264", "-preset", x264_preset]);
+            match settings.rate_control {
+                RateControlMode::QualityCrf => cmd.args(["-crf", &crf_str]),
+                RateControlMode::TargetBitrate => cmd.args(["-b:v", &v_bitrate]),
+            };
+            cmd.args(["-pix_fmt", "yuv420p"]);
+            if temp_wav.is_some() {
+                cmd.args(["-c:a", "aac", "-b:a", &a_bitrate, "-shortest"]);
+            }
+        }
+        ExportFormat::MovProRes => {
             cmd.args([
                 "-c:v",
-                "libx264",
-                "-crf",
-                &crf.to_string(),
+                "prores_ks",
+                "-profile:v",
+                "3",
                 "-pix_fmt",
-                "yuv420p",
+                "yuv422p10le",
             ]);
             if temp_wav.is_some() {
-                cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+                cmd.args(["-c:a", "pcm_s16le", "-shortest"]);
+            }
+        }
+        ExportFormat::MkvH264 => {
+            cmd.args(["-c:v", "libx264", "-preset", x264_preset]);
+            match settings.rate_control {
+                RateControlMode::QualityCrf => cmd.args(["-crf", &crf_str]),
+                RateControlMode::TargetBitrate => cmd.args(["-b:v", &v_bitrate]),
+            };
+            cmd.args(["-pix_fmt", "yuv420p"]);
+            if temp_wav.is_some() {
+                cmd.args(["-c:a", "flac", "-shortest"]);
             }
         }
         _ => {}
+    }
+
+    if !settings.metadata_title.trim().is_empty() {
+        cmd.args(["-metadata", &format!("title={}", settings.metadata_title.trim())]);
+    }
+    if !settings.metadata_author.trim().is_empty() {
+        cmd.args(["-metadata", &format!("artist={}", settings.metadata_author.trim())]);
     }
 
     cmd.arg(&settings.output_path)
@@ -842,7 +1493,7 @@ fn export_via_ffmpeg(
             out_w,
             out_h
         ));
-        let frames = render_frame_batch(project, cache, fonts, &times, out_w, out_h);
+        let frames = render_frame_batch(project, cache, fonts, settings, &times, out_w, out_h);
         for (offset, rgba) in frames.into_iter().enumerate() {
             if progress.is_cancelled() {
                 break;
@@ -978,9 +1629,22 @@ enum IncrementalEncoder {
         out: Arc<Mutex<Vec<u8>>>,
         delay: Delay,
     },
-    PngZip {
+    Y4m {
+        buf: Vec<u8>,
+    },
+    ImageZip {
         zip: StoreZipWriter,
         include_audio: bool,
+        as_jpeg: bool,
+        rgb_buf: Vec<u8>,
+    },
+    WavOnly {
+        wav_bytes: Option<Vec<u8>>,
+    },
+    StillImage {
+        as_jpeg: bool,
+        at_time: f64,
+        bytes: Vec<u8>,
     },
 }
 
@@ -1013,7 +1677,11 @@ impl IncrementalExporter {
         let (range_start, range_end) = export_time_range(&project, &settings);
         let duration = (range_end - range_start).max(0.1);
         let fps = settings.fps.clamp(1.0, 120.0);
-        let total_frames = ((duration * fps).ceil() as u64).max(1);
+        let total_frames = if settings.format.is_audio_only() || settings.format.is_still_image() {
+            1
+        } else {
+            ((duration * fps).ceil() as u64).max(1)
+        };
         progress.total_frames.store(total_frames, Ordering::Relaxed);
 
         let out_w = (settings.width.max(16) / 2) * 2;
@@ -1030,20 +1698,31 @@ impl IncrementalExporter {
 
         let encoder = match settings.format {
             ExportFormat::AviMjpeg => {
-                let sample_rate = project.sample_rate.max(8000);
+                let sample_rate = if settings.audio_sample_rate >= 8000 {
+                    settings.audio_sample_rate
+                } else {
+                    project.sample_rate.max(8000)
+                };
                 let include_audio = settings.include_audio;
                 let pcm16_audio = if include_audio {
                     progress.set_status("Mixing multi-track audio...");
-                    let total_audio_frames =
-                        ((total_frames as f64 / fps) * sample_rate as f64).ceil() as usize;
-                    let mixed = mix_audio_range(
+                    let (mixed, _, ch) = mix_export_audio_f32(
                         &project,
                         &cache,
+                        &settings,
                         range_start,
-                        total_audio_frames,
-                        sample_rate,
+                        total_frames as f64 / fps,
                     );
-                    f32_to_pcm16(&mixed)
+                    if ch == 1 {
+                        let mut stereo = Vec::with_capacity(mixed.len() * 2);
+                        for s in mixed {
+                            stereo.push(s);
+                            stereo.push(s);
+                        }
+                        f32_to_pcm16(&stereo)
+                    } else {
+                        f32_to_pcm16(&mixed)
+                    }
                 } else {
                     Vec::new()
                 };
@@ -1158,8 +1837,13 @@ impl IncrementalExporter {
             }
             ExportFormat::AnimatedGif => {
                 let out = Arc::new(Mutex::new(Vec::with_capacity(128 * 1024)));
-                let mut enc = GifEncoder::new_with_speed(SharedVecWriter(out.clone()), 10);
-                enc.set_repeat(Repeat::Infinite)?;
+                let speed = settings.gif_speed.clamp(1, 30) as i32;
+                let mut enc = GifEncoder::new_with_speed(SharedVecWriter(out.clone()), speed);
+                enc.set_repeat(if settings.gif_loop {
+                    Repeat::Infinite
+                } else {
+                    Repeat::Finite(0)
+                })?;
                 let delay_ms = (1000.0 / fps.clamp(1.0, 50.0)).round() as u32;
                 let delay = Delay::from_numer_denom_ms(delay_ms.max(20), 1);
                 IncrementalEncoder::Gif {
@@ -1168,13 +1852,47 @@ impl IncrementalExporter {
                     delay,
                 }
             }
-            ExportFormat::PngSequence => IncrementalEncoder::PngZip {
+            ExportFormat::Y4mRaw => {
+                let fps_num = (fps * 1000.0).round() as u32;
+                let header = format!("YUV4MPEG2 W{out_w} H{out_h} F{fps_num}:1000 Ip C420jpeg\n");
+                let mut buf = Vec::with_capacity(header.len() + 256 * 1024);
+                buf.extend_from_slice(header.as_bytes());
+                IncrementalEncoder::Y4m { buf }
+            }
+            ExportFormat::PngSequence => IncrementalEncoder::ImageZip {
                 zip: StoreZipWriter::new(),
                 include_audio: settings.include_audio,
+                as_jpeg: false,
+                rgb_buf: Vec::new(),
             },
-            ExportFormat::Mp4H264 | ExportFormat::WebmVp9 | ExportFormat::MovH264 => {
+            ExportFormat::JpegSequence => IncrementalEncoder::ImageZip {
+                zip: StoreZipWriter::new(),
+                include_audio: settings.include_audio,
+                as_jpeg: true,
+                rgb_buf: vec![0u8; (out_w as usize) * (out_h as usize) * 3],
+            },
+            ExportFormat::WavAudio => IncrementalEncoder::WavOnly { wav_bytes: None },
+            ExportFormat::StillPng => IncrementalEncoder::StillImage {
+                as_jpeg: false,
+                at_time: settings.snapshot_time.unwrap_or(range_start),
+                bytes: Vec::new(),
+            },
+            ExportFormat::StillJpeg => IncrementalEncoder::StillImage {
+                as_jpeg: true,
+                at_time: settings.snapshot_time.unwrap_or(range_start),
+                bytes: Vec::new(),
+            },
+            ExportFormat::Mp4H264
+            | ExportFormat::Mp4Hevc
+            | ExportFormat::WebmVp9
+            | ExportFormat::WebmVp8
+            | ExportFormat::MovH264
+            | ExportFormat::MovProRes
+            | ExportFormat::MkvH264
+            | ExportFormat::Mp3Audio
+            | ExportFormat::FlacAudio => {
                 let err = format!(
-                    "{} requires desktop FFmpeg and is not available in the browser. Choose AVI (MJPEG + PCM), Animated GIF, or PNG Sequence (.zip).",
+                    "{} requires desktop FFmpeg (or Browser MediaRecorder for MP4/WebM). Choose a pure-Rust format like AVI, Y4M, GIF, PNG/JPEG Sequence, WAV, or Still Snapshot.",
                     settings.format.label()
                 );
                 progress.set_error(err.clone());
@@ -1277,10 +1995,11 @@ impl IncrementalExporter {
                     self.out_w,
                     self.out_h
                 ));
-                let rgba = render_frame(
+                let rgba = render_export_frame(
                     &self.project,
                     &self.cache,
                     &self.fonts,
+                    &self.settings,
                     t,
                     self.out_w,
                     self.out_h,
@@ -1343,10 +2062,11 @@ impl IncrementalExporter {
                     f_idx + 1,
                     self.total_frames
                 ));
-                let rgba = render_frame(
+                let rgba = render_export_frame(
                     &self.project,
                     &self.cache,
                     &self.fonts,
+                    &self.settings,
                     t,
                     self.out_w,
                     self.out_h,
@@ -1358,28 +2078,130 @@ impl IncrementalExporter {
                     enc.encode_frame(gif_frame)?;
                 }
             }
-            IncrementalEncoder::PngZip { zip, .. } => {
+            IncrementalEncoder::Y4m { buf } => {
                 self.progress.set_status(format!(
-                    "Encoding PNG frame {}/{} ({}x{})...",
+                    "Writing Y4M frame {}/{} ({}x{})...",
                     f_idx + 1,
                     self.total_frames,
                     self.out_w,
                     self.out_h
                 ));
-                let rgba = render_frame(
+                let rgba = render_export_frame(
                     &self.project,
                     &self.cache,
                     &self.fonts,
+                    &self.settings,
                     t,
                     self.out_w,
                     self.out_h,
                 );
-                let img = RgbaImage::from_raw(self.out_w, self.out_h, rgba.data)
-                    .ok_or_else(|| anyhow!("Invalid RGBA buffer size"))?;
-                let mut png_bytes = Vec::new();
-                img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
-                let name = format!("frame_{:06}.png", f_idx + 1);
-                zip.add_stored_file(&name, &png_bytes);
+                buf.extend_from_slice(b"FRAME\n");
+                buf.extend_from_slice(&rgba_to_yuv420p(&rgba));
+            }
+            IncrementalEncoder::ImageZip {
+                zip,
+                as_jpeg,
+                rgb_buf,
+                ..
+            } => {
+                let lbl = if *as_jpeg { "JPEG" } else { "PNG" };
+                self.progress.set_status(format!(
+                    "Encoding {lbl} frame {}/{} ({}x{})...",
+                    f_idx + 1,
+                    self.total_frames,
+                    self.out_w,
+                    self.out_h
+                ));
+                let rgba = render_export_frame(
+                    &self.project,
+                    &self.cache,
+                    &self.fonts,
+                    &self.settings,
+                    t,
+                    self.out_w,
+                    self.out_h,
+                );
+                if *as_jpeg {
+                    for (i, px) in rgba.data.chunks_exact(4).enumerate() {
+                        rgb_buf[i * 3] = px[0];
+                        rgb_buf[i * 3 + 1] = px[1];
+                        rgb_buf[i * 3 + 2] = px[2];
+                    }
+                    let mut jpg_bytes = Vec::new();
+                    {
+                        let mut enc = JpegEncoder::new_with_quality(
+                            Cursor::new(&mut jpg_bytes),
+                            self.settings.quality.clamp(10, 100),
+                        );
+                        enc.encode(
+                            rgb_buf,
+                            self.out_w,
+                            self.out_h,
+                            image::ExtendedColorType::Rgb8,
+                        )?;
+                    }
+                    zip.add_stored_file(&format!("frame_{:06}.jpg", f_idx + 1), &jpg_bytes);
+                } else {
+                    let img = RgbaImage::from_raw(self.out_w, self.out_h, rgba.data)
+                        .ok_or_else(|| anyhow!("Invalid RGBA buffer size"))?;
+                    let mut png_bytes = Vec::new();
+                    img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)?;
+                    zip.add_stored_file(&format!("frame_{:06}.png", f_idx + 1), &png_bytes);
+                }
+            }
+            IncrementalEncoder::WavOnly { wav_bytes } => {
+                self.progress.set_status("Mixing & encoding WAV audio...");
+                let (rs, re) = export_time_range(&self.project, &self.settings);
+                let dur = (re - rs).max(0.1);
+                *wav_bytes = Some(encode_export_wav_bytes(
+                    &self.project,
+                    &self.cache,
+                    &self.settings,
+                    rs,
+                    dur,
+                )?);
+            }
+            IncrementalEncoder::StillImage {
+                as_jpeg,
+                at_time,
+                bytes,
+            } => {
+                self.progress.set_status(format!(
+                    "Rendering {}x{} still snapshot...",
+                    self.out_w, self.out_h
+                ));
+                let rgba = render_export_frame(
+                    &self.project,
+                    &self.cache,
+                    &self.fonts,
+                    &self.settings,
+                    *at_time,
+                    self.out_w,
+                    self.out_h,
+                );
+                bytes.clear();
+                if *as_jpeg {
+                    let mut rgb = vec![0u8; (self.out_w as usize) * (self.out_h as usize) * 3];
+                    for (i, px) in rgba.data.chunks_exact(4).enumerate() {
+                        rgb[i * 3] = px[0];
+                        rgb[i * 3 + 1] = px[1];
+                        rgb[i * 3 + 2] = px[2];
+                    }
+                    let mut enc = JpegEncoder::new_with_quality(
+                        Cursor::new(&mut *bytes),
+                        self.settings.quality.clamp(10, 100),
+                    );
+                    enc.encode(
+                        &rgb,
+                        self.out_w,
+                        self.out_h,
+                        image::ExtendedColorType::Rgb8,
+                    )?;
+                } else {
+                    let img = RgbaImage::from_raw(self.out_w, self.out_h, rgba.data)
+                        .ok_or_else(|| anyhow!("Invalid RGBA buffer size"))?;
+                    img.write_to(&mut Cursor::new(&mut *bytes), image::ImageFormat::Png)?;
+                }
             }
         }
         Ok(())
@@ -1450,19 +2272,32 @@ impl IncrementalExporter {
                 let mut guard = out.lock().map_err(|_| anyhow!("GIF buffer lock poisoned"))?;
                 std::mem::take(&mut *guard)
             }
-            IncrementalEncoder::PngZip { zip, include_audio } => {
+            IncrementalEncoder::Y4m { buf } => std::mem::take(buf),
+            IncrementalEncoder::ImageZip {
+                zip, include_audio, ..
+            } => {
                 if *include_audio {
                     self.progress.set_status("Mixing WAV audio for archive...");
-                    let wav = encode_mixed_wav_bytes_range(
+                    let wav = encode_export_wav_bytes(
                         &self.project,
                         &self.cache,
+                        &self.settings,
                         self.range_start,
                         self.total_frames as f64 / self.fps,
                     )?;
                     zip.add_stored_file("audio.wav", &wav);
                 }
+                if self.settings.export_subtitles_sidecar {
+                    let cues = crate::subtitles::extract_subtitle_cues_from_project(&self.project);
+                    if !cues.is_empty() {
+                        let srt = crate::subtitles::format_srt(&cues);
+                        zip.add_stored_file("subtitles.srt", srt.as_bytes());
+                    }
+                }
                 zip.finish()
             }
+            IncrementalEncoder::WavOnly { wav_bytes } => wav_bytes.take().unwrap_or_default(),
+            IncrementalEncoder::StillImage { bytes, .. } => std::mem::take(bytes),
         };
 
         Ok(ExportedBytes {
@@ -1644,4 +2479,193 @@ pub(crate) fn read_store_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
         return Err(anyhow!("ZIP archive contained no readable entries"));
     }
     Ok(entries)
+}
+
+/// Execution status of a queued batch export job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportJobStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed(String),
+    Cancelled,
+}
+
+impl ExportJobStatus {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Pending => "Queued".to_string(),
+            Self::Running => "Rendering...".to_string(),
+            Self::Completed => "Done".to_string(),
+            Self::Failed(e) => format!("Failed: {e}"),
+            Self::Cancelled => "Cancelled".to_string(),
+        }
+    }
+}
+
+/// A single configured render job inside an `ExportQueue`.
+#[derive(Debug, Clone)]
+pub struct ExportQueueJob {
+    pub id: u64,
+    pub label: String,
+    pub settings: ExportSettings,
+    pub status: ExportJobStatus,
+}
+
+/// Multi-job sequential batch export queue (e.g., render 16:9 1080p + 9:16 Vertical + GIF variants).
+#[derive(Debug, Default)]
+pub struct ExportQueue {
+    pub jobs: Vec<ExportQueueJob>,
+    pub active_job_idx: Option<usize>,
+    next_id: u64,
+}
+
+impl ExportQueue {
+    pub fn new() -> Self {
+        Self {
+            jobs: Vec::new(),
+            active_job_idx: None,
+            next_id: 1,
+        }
+    }
+
+    pub fn push(&mut self, label: impl Into<String>, settings: ExportSettings) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.jobs.push(ExportQueueJob {
+            id,
+            label: label.into(),
+            settings,
+            status: ExportJobStatus::Pending,
+        });
+        id
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.jobs.iter().position(|j| j.id == id) {
+            if self.active_job_idx == Some(pos) {
+                return false;
+            }
+            self.jobs.remove(pos);
+            if let Some(active) = self.active_job_idx {
+                if pos < active {
+                    self.active_job_idx = Some(active - 1);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn next_pending_index(&self) -> Option<usize> {
+        self.jobs
+            .iter()
+            .position(|j| j.status == ExportJobStatus::Pending)
+    }
+
+    pub fn clear_finished(&mut self) {
+        if self.active_job_idx.is_some() {
+            return;
+        }
+        self.jobs.retain(|j| {
+            matches!(j.status, ExportJobStatus::Pending | ExportJobStatus::Running)
+        });
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.next_pending_index().is_some()
+    }
+}
+
+/// Parses a CLI `--format` string or file extension into an `ExportFormat`.
+pub fn parse_export_format_str(spec: &str) -> Option<ExportFormat> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "mp4" | "h264" | "mp4-h264" => Some(ExportFormat::Mp4H264),
+        "hevc" | "h265" | "mp4-hevc" | "mp4-h265" => Some(ExportFormat::Mp4Hevc),
+        "webm" | "vp9" | "webm-vp9" => Some(ExportFormat::WebmVp9),
+        "vp8" | "webm-vp8" => Some(ExportFormat::WebmVp8),
+        "mov" | "mov-h264" => Some(ExportFormat::MovH264),
+        "prores" | "mov-prores" => Some(ExportFormat::MovProRes),
+        "mkv" | "matroska" | "mkv-h264" => Some(ExportFormat::MkvH264),
+        "avi" | "mjpeg" => Some(ExportFormat::AviMjpeg),
+        "y4m" | "yuv4mpeg2" => Some(ExportFormat::Y4mRaw),
+        "gif" => Some(ExportFormat::AnimatedGif),
+        "png" | "png-seq" | "png-sequence" => Some(ExportFormat::PngSequence),
+        "jpg" | "jpeg" | "jpg-seq" | "jpeg-sequence" => Some(ExportFormat::JpegSequence),
+        "wav" => Some(ExportFormat::WavAudio),
+        "mp3" => Some(ExportFormat::Mp3Audio),
+        "flac" => Some(ExportFormat::FlacAudio),
+        "still-png" | "snapshot-png" => Some(ExportFormat::StillPng),
+        "still-jpg" | "still-jpeg" | "snapshot-jpg" => Some(ExportFormat::StillJpeg),
+        _ => None,
+    }
+}
+
+/// Loads a saved `.rve.json` project or `.rve.zip` project bundle from disk and renders it headlessly
+/// with full `ExportSettings` customization.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_project_file_with_settings(
+    project_path: &Path,
+    mut settings: ExportSettings,
+    width_override: Option<u32>,
+    height_override: Option<u32>,
+    fps_override: Option<f64>,
+) -> Result<()> {
+    let raw = fs::read(project_path)
+        .with_context(|| format!("Failed to read project file {}", project_path.display()))?;
+    let (project, cache) = if raw.len() >= 4 && &raw[0..4] == b"PK\x03\x04" {
+        crate::media::import_project_bundle_bytes(&raw)?
+    } else {
+        let proj = Project::from_json_bytes(&raw)?;
+        let mut cache = MediaCache::new();
+        for asset in &proj.assets {
+            let _ = cache.load_asset_into_cache(asset);
+        }
+        (proj, cache)
+    };
+
+    settings.width = width_override.unwrap_or(project.width).max(16);
+    settings.height = height_override.unwrap_or(project.height).max(16);
+    settings.fps = fps_override.unwrap_or(project.fps).clamp(1.0, 120.0);
+
+    let fonts = FontRegistry::new();
+    let (start_t, end_t) = export_time_range(&project, &settings);
+    let total = (((end_t - start_t).max(0.1) * settings.fps).ceil() as u64).max(1);
+    let progress = ExportProgress::new(total, settings.output_path.clone());
+    export_project_sync(&project, &cache, &fonts, &settings, &progress)
+}
+
+/// Loads a saved `.rve.json` project or `.rve.zip` project bundle from disk and renders it headlessly.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn render_project_file_headless(
+    project_path: &Path,
+    output_path: &Path,
+    width_override: Option<u32>,
+    height_override: Option<u32>,
+    fps_override: Option<f64>,
+    quality: u8,
+    include_audio: bool,
+    work_area_only: bool,
+) -> Result<()> {
+    let ext = output_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("avi");
+    let format = parse_export_format_str(ext).unwrap_or(ExportFormat::AviMjpeg);
+    let settings = ExportSettings {
+        format,
+        quality: quality.clamp(1, 100),
+        include_audio,
+        export_work_area_only: work_area_only,
+        output_path: output_path.to_path_buf(),
+        ..ExportSettings::default()
+    };
+    render_project_file_with_settings(
+        project_path,
+        settings,
+        width_override,
+        height_override,
+        fps_override,
+    )
 }

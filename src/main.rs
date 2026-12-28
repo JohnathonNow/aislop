@@ -4,11 +4,15 @@ use rust_video_editor::ui::EditorApp;
 #[cfg(not(target_arch = "wasm32"))]
 use rust_video_editor::compositor::FontRegistry;
 #[cfg(not(target_arch = "wasm32"))]
-use rust_video_editor::export::{export_project_sync, ExportProgress};
+use rust_video_editor::export::{
+    export_project_sync, parse_export_format_str, render_project_file_with_settings, ExportProgress,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use rust_video_editor::media::MediaCache;
 #[cfg(not(target_arch = "wasm32"))]
-use rust_video_editor::model::{ExportFormat, ExportSettings, Project};
+use rust_video_editor::model::{
+    AudioChannelLayout, EncoderSpeedPreset, ExportFormat, ExportSettings, Project, RateControlMode,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use rust_video_editor::ui::build_demo_project;
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,8 +29,9 @@ fn configure_visuals(ctx: &egui::Context) {
 fn main() -> eframe::Result<()> {
     env_logger::init();
 
-    // Optional CLI headless export mode (great for scripting & automated verification):
+    // Optional CLI headless export modes (great for scripting, CI & automated batch renders):
     //   videoeditor --export-demo <output.avi> [width] [height] [fps]
+    //   videoeditor --render <project.rve.json|project.rve.zip> --out <output> [--width W] [--height H] [--fps F] [--quality Q] [--work-area] [--no-audio]
     //   videoeditor --blank
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--export-demo" {
@@ -38,6 +43,97 @@ fn main() -> eframe::Result<()> {
             eprintln!("Headless export failed: {e:#}");
             std::process::exit(1);
         }
+        return Ok(());
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--render") {
+        let Some(proj_arg) = args.get(pos + 1) else {
+            eprintln!("Usage: videoeditor --render <project.rve.json|project.rve.zip> --out <output> [--format <mp4|hevc|webm|vp8|mov|prores|mkv|avi|y4m|gif|png|jpg|wav|mp3|flac|still-png|still-jpg>] [--width W] [--height H] [--fps F] [--quality Q] [--bitrate KBPS] [--preset <ultrafast|fast|medium|slow|best>] [--audio-bitrate KBPS] [--sample-rate HZ] [--mono] [--normalize LUFS] [--timecode] [--watermark TEXT] [--sidecar-srt] [--at SEC] [--title TEXT] [--author TEXT] [--work-area] [--no-audio]");
+            std::process::exit(2);
+        };
+        let get_arg = |flag: &str| -> Option<String> {
+            args.iter()
+                .position(|a| a == flag)
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+        };
+        let out_path = get_arg("--out")
+            .or_else(|| get_arg("-o"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("render_output.avi"));
+        let width_override = get_arg("--width").and_then(|s| s.parse::<u32>().ok());
+        let height_override = get_arg("--height").and_then(|s| s.parse::<u32>().ok());
+        let fps_override = get_arg("--fps").and_then(|s| s.parse::<f64>().ok());
+        let quality = get_arg("--quality")
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(85);
+        let format = get_arg("--format")
+            .and_then(|s| parse_export_format_str(&s))
+            .or_else(|| {
+                out_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .and_then(parse_export_format_str)
+            })
+            .unwrap_or(ExportFormat::AviMjpeg);
+
+        let mut settings = ExportSettings {
+            format,
+            quality: quality.clamp(1, 100),
+            include_audio: !args.iter().any(|a| a == "--no-audio"),
+            export_work_area_only: args.iter().any(|a| a == "--work-area"),
+            burn_timecode: args.iter().any(|a| a == "--timecode"),
+            export_subtitles_sidecar: args.iter().any(|a| a == "--sidecar-srt"),
+            watermark_text: get_arg("--watermark").unwrap_or_default(),
+            metadata_title: get_arg("--title").unwrap_or_default(),
+            metadata_author: get_arg("--author").unwrap_or_default(),
+            snapshot_time: get_arg("--at").and_then(|s| s.parse::<f64>().ok()),
+            audio_channels: if args.iter().any(|a| a == "--mono") {
+                AudioChannelLayout::Mono
+            } else {
+                AudioChannelLayout::Stereo
+            },
+            audio_normalize_lufs: get_arg("--normalize").and_then(|s| s.parse::<f32>().ok()),
+            output_path: out_path.clone(),
+            ..ExportSettings::default()
+        };
+        if let Some(kbps) = get_arg("--bitrate").and_then(|s| s.parse::<u32>().ok()) {
+            settings.rate_control = RateControlMode::TargetBitrate;
+            settings.video_bitrate_kbps = kbps;
+        }
+        if let Some(ab) = get_arg("--audio-bitrate").and_then(|s| s.parse::<u32>().ok()) {
+            settings.audio_bitrate_kbps = ab;
+        }
+        if let Some(sr) = get_arg("--sample-rate").and_then(|s| s.parse::<u32>().ok()) {
+            settings.audio_sample_rate = sr;
+        }
+        if let Some(p) = get_arg("--preset") {
+            settings.encoder_preset = match p.to_ascii_lowercase().as_str() {
+                "ultrafast" | "draft" => EncoderSpeedPreset::Ultrafast,
+                "fast" => EncoderSpeedPreset::Fast,
+                "slow" => EncoderSpeedPreset::Slow,
+                "best" | "veryslow" => EncoderSpeedPreset::Best,
+                _ => EncoderSpeedPreset::Medium,
+            };
+        }
+
+        println!(
+            "Rendering project '{}' -> '{}' ({})...",
+            proj_arg,
+            out_path.display(),
+            settings.format.label()
+        );
+        if let Err(e) = render_project_file_with_settings(
+            std::path::Path::new(proj_arg),
+            settings,
+            width_override,
+            height_override,
+            fps_override,
+        ) {
+            eprintln!("Headless project render failed: {e:#}");
+            std::process::exit(1);
+        }
+        println!("Render complete: {}", out_path.display());
         return Ok(());
     }
 
@@ -128,16 +224,8 @@ fn run_headless_demo_export(
     let ext = out_path
         .extension()
         .and_then(|s| s.to_str())
-        .unwrap_or("avi")
-        .to_ascii_lowercase();
-    let format = match ext.as_str() {
-        "gif" => ExportFormat::AnimatedGif,
-        "mp4" => ExportFormat::Mp4H264,
-        "webm" => ExportFormat::WebmVp9,
-        "mov" => ExportFormat::MovH264,
-        "png" => ExportFormat::PngSequence,
-        _ => ExportFormat::AviMjpeg,
-    };
+        .unwrap_or("avi");
+    let format = parse_export_format_str(ext).unwrap_or(ExportFormat::AviMjpeg);
     let settings = ExportSettings {
         width,
         height,

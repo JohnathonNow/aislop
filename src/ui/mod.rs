@@ -3,23 +3,31 @@ pub mod media_bin;
 pub mod preview;
 pub mod timeline;
 
-use crate::audio::LiveAudioPlayer;
-use crate::compositor::{render_frame, FontRegistry};
+use crate::audio::{LiveAudioPlayer, VoiceoverRecorder};
+use crate::compositor::{render_frame_with_proxy, FontRegistry};
+use crate::effects::{compute_video_scopes, VideoScopes};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::export::export_project_sync;
 #[cfg(target_arch = "wasm32")]
 use crate::export::{ExportedBytes, IncrementalExporter};
-use crate::export::{export_time_range, ExportProgress};
+use crate::export::{
+    estimate_export_size_mb, export_time_range, ExportJobStatus, ExportProgress, ExportQueue,
+};
 use crate::media::{
     export_project_bundle_bytes, import_project_bundle_bytes, MediaCache, RgbaFrame,
 };
 use crate::model::{
-    AssetId, AudioProperties, BlendMode, ChromaKeyFilter, Clip, ClipContent, ClipId, ClipMask,
-    ClipTransition, CropRect, DrawingProperties, DrawingStroke, DrawingTool, Easing, EffectPreset,
-    ExportFormat, ExportSettings, MediaKind, MotionKeyframe, Project, ResolutionPreset,
-    SceneGroupId, TextProperties, TrackId, TrackKind, Transform, TransitionKind, UndoHistory,
-    VideoEffect, VideoEffectKind,
+    AssetId, AudioChannelLayout, AudioProperties, BlendMode, ChromaKeyFilter, Clip, ClipContent,
+    ClipId, ClipMask, ClipTransition, CropRect, DrawingProperties, DrawingStroke, DrawingTool,
+    Easing, EffectPreset, ExportDeliveryPreset, ExportFormat, ExportSettings,
+    MediaKind, MotionGraphicTemplate, MotionKeyframe, Project, ProjectTemplate,
+    ProjectTemplateKind, RateControlMode, ResolutionPreset, SceneGroupId, TextProperties, TrackId,
+    TrackKind, Transform, TransitionKind, UndoHistory, VideoEffect, VideoEffectKind,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::EncoderSpeedPreset;
+#[cfg(target_arch = "wasm32")]
+use crate::model::VideoEffectParams;
 use crate::subtitles::{
     extract_subtitle_cues_from_project, format_srt, format_vtt, import_subtitles_into_project,
     parse_subtitles, SubtitleStylePreset,
@@ -30,14 +38,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use web_time::Instant;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeTab {
+    Histogram,
+    Waveform,
+    Vectorscope,
+}
+
 #[cfg(target_arch = "wasm32")]
 pub enum WebMessage {
     ImportMedia { name: String, bytes: Vec<u8> },
     ImportDecodedVideo(crate::web::BrowserDecodedVideo),
     ImportError { name: String, error: String },
     OpenProject { name: String, bytes: Vec<u8> },
+    OpenTemplate { name: String, bytes: Vec<u8> },
     ImportSubtitles { name: String, bytes: Vec<u8> },
     RelinkAsset { asset_id: AssetId, name: String, bytes: Vec<u8> },
+    LoadCubeLut { clip_id: Option<ClipId>, track_id: Option<TrackId>, effect_idx: usize, text: String },
+    BrowserExportReady { filename: String, mime: String, bytes: Vec<u8> },
+    BrowserExportError(String),
 }
 
 /// Bounded LRU cache of composited preview frames keyed by `(project_revision, frame_idx, width, height)`.
@@ -213,6 +232,7 @@ pub struct EditorApp {
 
     pub selected_clip: Option<ClipId>,
     pub selected_clips: HashSet<ClipId>,
+    pub selected_track: Option<TrackId>,
     pub clipboard_clips: Vec<(TrackId, Clip)>,
     pub ripple_edit_mode: bool,
     pub selected_scene_group: Option<SceneGroupId>,
@@ -230,6 +250,15 @@ pub struct EditorApp {
     pub show_safe_zones: bool,
     pub canvas_snap_guides: bool,
     pub show_keyframe_lane: bool,
+    pub show_filmstrips: bool,
+    pub show_video_scopes: bool,
+    pub active_scope_tab: ScopeTab,
+    pub cached_scopes: VideoScopes,
+    pub shuttle_rate: f64,
+    pub audio_scrub_enabled: bool,
+    pub last_scrub_audio_time: f64,
+    pub voiceover_recorder: VoiceoverRecorder,
+    pub thumbnail_textures: HashMap<(AssetId, usize), Vec<egui::TextureHandle>>,
     pub subtitle_style_preset: SubtitleStylePreset,
     pub subtitle_time_offset: f64,
 
@@ -263,6 +292,8 @@ pub struct EditorApp {
     pub show_export_dialog: bool,
     pub export_settings: ExportSettings,
     pub active_export: Option<Arc<ExportProgress>>,
+    pub export_queue: ExportQueue,
+    pub export_queue_running: bool,
 
     #[cfg(target_arch = "wasm32")]
     pub web_exporter: Option<IncrementalExporter>,
@@ -340,6 +371,7 @@ impl EditorApp {
             last_frame_instant: Instant::now(),
             selected_clip: initial_selected,
             selected_clips: initial_selected_set,
+            selected_track: None,
             clipboard_clips: Vec::new(),
             ripple_edit_mode: false,
             selected_scene_group: None,
@@ -360,6 +392,15 @@ impl EditorApp {
             show_safe_zones: false,
             canvas_snap_guides: true,
             show_keyframe_lane: false,
+            show_filmstrips: true,
+            show_video_scopes: false,
+            active_scope_tab: ScopeTab::Histogram,
+            cached_scopes: VideoScopes::default(),
+            shuttle_rate: 1.0,
+            audio_scrub_enabled: true,
+            last_scrub_audio_time: -1.0,
+            voiceover_recorder: VoiceoverRecorder::new(),
+            thumbnail_textures: HashMap::new(),
             subtitle_style_preset: SubtitleStylePreset::ClassicBottomThird,
             subtitle_time_offset: 0.0,
             mouse_recorder: MouseTrackRecorder::default(),
@@ -392,6 +433,8 @@ impl EditorApp {
                 ..ExportSettings::default()
             },
             active_export: None,
+            export_queue: ExportQueue::new(),
+            export_queue_running: false,
             #[cfg(target_arch = "wasm32")]
             web_exporter: None,
             #[cfg(target_arch = "wasm32")]
@@ -426,6 +469,243 @@ impl EditorApp {
         self.selected_clips.insert(clip_id);
         self.selected_clip = Some(clip_id);
         self.selected_scene_group = None;
+        self.selected_track = None;
+    }
+
+    pub fn select_track(&mut self, track_id: TrackId) {
+        self.selected_clips.clear();
+        self.selected_clip = None;
+        self.selected_scene_group = None;
+        self.selected_track = Some(track_id);
+    }
+
+    pub fn add_adjustment_layer(&mut self) {
+        self.push_undo();
+        let cid = self.project.add_adjustment_clip(self.playhead, 4.0);
+        self.select_single_clip(cid);
+        self.mark_dirty();
+        self.status_toast = "Added Adjustment Layer at playhead — add effects in Inspector!".into();
+    }
+
+    pub fn add_motion_graphic(&mut self, template: MotionGraphicTemplate) {
+        self.push_undo();
+        let cid = self
+            .project
+            .add_motion_graphic_template(template, self.playhead);
+        self.select_single_clip(cid);
+        self.mark_dirty();
+        self.status_toast = format!("Inserted '{}' motion graphic.", template.label());
+    }
+
+    pub fn detach_audio_selected(&mut self, clip_id: ClipId) {
+        self.push_undo();
+        if let Some(audio_cid) = self.project.detach_audio_from_video(clip_id) {
+            self.select_single_clip(audio_cid);
+            self.mark_dirty();
+            self.status_toast = "Detached video audio onto dedicated Audio track.".into();
+        } else {
+            self.status_toast = "Selected clip has no detachable video audio.".into();
+        }
+    }
+
+    pub fn create_compound_from_selection(&mut self) {
+        let ids = self.active_selected_clip_ids();
+        if ids.is_empty() {
+            self.status_toast = "Select one or more clips to create a Compound Clip.".into();
+            return;
+        }
+        self.push_undo();
+        let count = ids.len();
+        if let Some(cid) = self
+            .project
+            .create_compound_clip(&ids, format!("Compound ({count} clips)"))
+        {
+            self.select_single_clip(cid);
+            self.mark_dirty();
+            self.status_toast = format!("Created Compound Clip from {count} clip(s).");
+        } else {
+            self.status_toast = "Could not create Compound Clip from selection.".into();
+        }
+    }
+
+    pub fn decompose_selected_compound(&mut self, clip_id: ClipId) {
+        self.push_undo();
+        let restored = self.project.decompose_compound_clip(clip_id);
+        if !restored.is_empty() {
+            self.selected_clips = restored.iter().copied().collect();
+            self.selected_clip = restored.first().copied();
+            self.mark_dirty();
+            self.status_toast = format!("Decomposed Compound Clip into {} clip(s).", restored.len());
+        }
+    }
+
+    pub fn load_project_template(&mut self, kind: ProjectTemplateKind) {
+        self.stop_playback();
+        self.push_undo();
+        self.project = kind.build_project();
+        self.clear_selection();
+        self.selected_scene_group = None;
+        self.selected_track = None;
+        self.playhead = 0.0;
+        self.mark_dirty();
+        self.status_toast = format!("Created project from template: {}", kind.label());
+    }
+
+    pub fn generate_all_proxies(&mut self) {
+        let assets: Vec<_> = self
+            .project
+            .assets
+            .iter()
+            .filter(|a| a.kind != MediaKind::Audio)
+            .cloned()
+            .collect();
+        if assets.is_empty() {
+            self.status_toast = "No visual media assets to generate proxies for.".into();
+            return;
+        }
+        let count = assets.len();
+        for asset in assets {
+            self.media_cache.start_proxy_generation_async(asset);
+        }
+        self.project.use_proxies = true;
+        self.mark_dirty();
+        self.status_toast = format!("Generating proxies for {count} visual asset(s)...");
+    }
+
+    /// J / K / L industry-standard shuttle scrubbing (`dir`: -1 = J reverse/slower, 0 = K stop, +1 = L forward/faster).
+    pub fn shuttle_step(&mut self, dir: i32) {
+        if dir == 0 {
+            self.shuttle_rate = 1.0;
+            self.stop_playback();
+            self.status_toast = "Shuttle: Paused (K)".into();
+            return;
+        }
+        if !self.is_playing {
+            self.shuttle_rate = if dir > 0 { 1.0 } else { -1.0 };
+            self.is_playing = true;
+            self.last_frame_instant = Instant::now();
+            if self.shuttle_rate == 1.0 {
+                self.start_audio_from_playhead();
+            } else {
+                self.audio_player.stop();
+            }
+        } else if dir > 0 {
+            self.shuttle_rate = match self.shuttle_rate {
+                r if r < -1.5 => -1.0,
+                r if r < 0.0 => 1.0,
+                r if r < 1.5 => 2.0,
+                r if r < 3.0 => 4.0,
+                _ => 4.0,
+            };
+            if (self.shuttle_rate - 1.0).abs() < 0.01 {
+                self.start_audio_from_playhead();
+            } else {
+                self.audio_player.stop();
+            }
+        } else {
+            self.shuttle_rate = match self.shuttle_rate {
+                r if r > 1.5 => 1.0,
+                r if r > 0.0 => -1.0,
+                r if r > -1.5 => -2.0,
+                r if r > -3.0 => -4.0,
+                _ => -4.0,
+            };
+            self.audio_player.stop();
+        }
+        self.status_toast = format!("Shuttle: {:+.0}x (J/K/L)", self.shuttle_rate);
+    }
+
+    /// Plays a brief (~55ms) windowed audio snippet at `time` while scrubbing the timeline playhead.
+    pub fn trigger_audio_scrub(&mut self, time: f64) {
+        if !self.audio_scrub_enabled || self.is_playing {
+            return;
+        }
+        if (time - self.last_scrub_audio_time).abs() < 0.045 {
+            return;
+        }
+        self.last_scrub_audio_time = time;
+        let sr = self.project.sample_rate.max(8000);
+        let frames = ((0.055 * sr as f64) as usize).max(256);
+        let mut snippet = crate::audio::mix_audio_range(
+            &self.project,
+            &self.media_cache,
+            time.max(0.0),
+            frames,
+            sr,
+        );
+        if snippet.iter().all(|s| s.abs() < 1e-4) {
+            return;
+        }
+        // Apply short Hanning fade at edges to avoid scrub clicks
+        let edge = (frames / 8).max(16);
+        for i in 0..edge {
+            let g = i as f32 / edge as f32;
+            snippet[i * 2] *= g;
+            snippet[i * 2 + 1] *= g;
+            let ri = frames - 1 - i;
+            snippet[ri * 2] *= g;
+            snippet[ri * 2 + 1] *= g;
+        }
+        self.audio_player.play_pcm(snippet, sr, self.master_volume);
+    }
+
+    pub fn toggle_voiceover_recording(&mut self) {
+        if self.voiceover_recorder.active {
+            self.stop_playback();
+            match self.voiceover_recorder.stop() {
+                Ok((start_t, wav_bytes)) => {
+                    let id = self.project.alloc_id();
+                    let name = format!("Voiceover_{}.wav", self.project.assets.len() + 1);
+                    match self.cache_mut().import_bytes(id, name.clone(), wav_bytes) {
+                        Ok(asset) => {
+                            let dur = asset.duration.max(0.2);
+                            self.push_undo();
+                            self.project.assets.push(asset);
+                            let tid = self
+                                .project
+                                .first_track_of_kind(TrackKind::Audio)
+                                .unwrap_or_else(|| self.project.add_track("Voiceover", TrackKind::Audio));
+                            let cid = self.project.alloc_id();
+                            let clip = Clip::new(
+                                cid,
+                                name,
+                                start_t,
+                                dur,
+                                ClipContent::Audio {
+                                    asset_id: id,
+                                    audio: AudioProperties::default(),
+                                },
+                            );
+                            self.project.add_clip_to_track(tid, clip);
+                            self.select_single_clip(cid);
+                            self.mark_dirty();
+                            self.status_toast =
+                                format!("Recorded voiceover ({dur:.2}s) at {start_t:.2}s.");
+                        }
+                        Err(e) => self.status_toast = format!("Voiceover import failed: {e}"),
+                    }
+                }
+                Err(e) => {
+                    self.status_toast = format!("Voiceover stopped: {e}");
+                }
+            }
+        } else {
+            let ffmpeg = self.media_cache.ffmpeg_path.clone();
+            match self
+                .voiceover_recorder
+                .start(self.playhead, ffmpeg.as_deref())
+            {
+                Ok(()) => {
+                    self.is_playing = true;
+                    self.shuttle_rate = 1.0;
+                    self.last_frame_instant = Instant::now();
+                    self.status_toast = "Recording voiceover from microphone... Click Stop VO when done.".into();
+                }
+                Err(e) => {
+                    self.status_toast = format!("Voiceover failed: {e}");
+                }
+            }
+        }
     }
 
     pub fn toggle_select_clip(&mut self, clip_id: ClipId) {
@@ -1356,14 +1636,22 @@ impl EditorApp {
     }
 
     fn start_export(&mut self) {
-        let (r_start, r_end) = export_time_range(&self.project, &self.export_settings);
+        let mut settings = self.export_settings.clone();
+        if settings.format.is_still_image() && settings.snapshot_time.is_none() {
+            settings.snapshot_time = Some(self.playhead);
+        }
+        self.start_export_with_settings(settings);
+    }
+
+    fn start_export_with_settings(&mut self, settings: ExportSettings) {
+        let (r_start, r_end) = export_time_range(&self.project, &settings);
         let duration = (r_end - r_start).max(0.1);
-        let total_frames = ((duration * self.export_settings.fps).ceil() as u64).max(1);
-        let progress = ExportProgress::new(total_frames, self.export_settings.output_path.clone());
+        let total_frames = ((duration * settings.fps).ceil() as u64).max(1);
+        let progress = ExportProgress::new(total_frames, settings.output_path.clone());
         let project_clone = self.project.clone();
         let cache_clone = self.media_cache.clone();
         let fonts_clone = self.fonts.clone();
-        let settings_clone = self.export_settings.clone();
+        let settings_clone = settings.clone();
         let progress_clone = progress.clone();
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1383,21 +1671,118 @@ impl EditorApp {
         #[cfg(target_arch = "wasm32")]
         {
             self.last_exported_bytes = None;
-            match IncrementalExporter::start(
-                project_clone,
-                cache_clone,
-                fonts_clone,
-                settings_clone,
-                progress_clone,
-            ) {
-                Ok(exporter) => {
-                    self.web_exporter = Some(exporter);
+            if matches!(settings.format, ExportFormat::WebmVp9 | ExportFormat::Mp4H264) {
+                progress.set_status("Rendering via browser MediaRecorder / WebCodecs...");
+                let tx = self.web_tx.clone();
+                let prog_async = progress.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    match crate::web::export_video_via_browser_mediarecorder(
+                        project_clone,
+                        cache_clone,
+                        fonts_clone,
+                        settings_clone,
+                    )
+                    .await
+                    {
+                        Ok((filename, mime, bytes)) => {
+                            prog_async.current_frame.store(
+                                prog_async.total_frames.load(std::sync::atomic::Ordering::Relaxed),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            prog_async.set_status(format!("Export complete: {filename}"));
+                            prog_async
+                                .finished
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = tx.send(WebMessage::BrowserExportReady {
+                                filename,
+                                mime,
+                                bytes,
+                            });
+                        }
+                        Err(err) => {
+                            prog_async.set_error(err.clone());
+                            prog_async.set_status("Browser export failed.");
+                            prog_async
+                                .finished
+                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                            let _ = tx.send(WebMessage::BrowserExportError(err));
+                        }
+                    }
+                });
+                self.active_export = Some(progress);
+            } else {
+                match IncrementalExporter::start(
+                    project_clone,
+                    cache_clone,
+                    fonts_clone,
+                    settings_clone,
+                    progress_clone,
+                ) {
+                    Ok(exporter) => {
+                        self.web_exporter = Some(exporter);
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("Export error: {e}");
+                    }
                 }
-                Err(e) => {
-                    self.status_toast = format!("Export error: {e}");
+                self.active_export = Some(progress);
+            }
+        }
+    }
+
+    fn poll_export_queue(&mut self, ctx: &egui::Context) {
+        if !self.export_queue_running {
+            return;
+        }
+        // Check if active job has finished
+        if let Some(active_idx) = self.export_queue.active_job_idx {
+            let finished_state = self.active_export.as_ref().map(|p| {
+                (
+                    p.is_finished(),
+                    p.is_cancelled(),
+                    p.error.lock().ok().and_then(|e| e.clone()),
+                )
+            });
+            match finished_state {
+                Some((false, _, _)) => {
+                    ctx.request_repaint();
+                    return;
+                }
+                Some((true, cancelled, err)) => {
+                    if let Some(job) = self.export_queue.jobs.get_mut(active_idx) {
+                        job.status = if cancelled {
+                            ExportJobStatus::Cancelled
+                        } else if let Some(e) = err {
+                            ExportJobStatus::Failed(e)
+                        } else {
+                            ExportJobStatus::Completed
+                        };
+                    }
+                    self.export_queue.active_job_idx = None;
+                    if cancelled {
+                        self.export_queue_running = false;
+                        self.status_toast = "Export queue cancelled.".into();
+                        return;
+                    }
+                }
+                None => {
+                    self.export_queue.active_job_idx = None;
                 }
             }
-            self.active_export = Some(progress);
+        }
+
+        // Launch next pending job if any
+        if let Some(next_idx) = self.export_queue.next_pending_index() {
+            self.export_queue.active_job_idx = Some(next_idx);
+            self.export_queue.jobs[next_idx].status = ExportJobStatus::Running;
+            let settings = self.export_queue.jobs[next_idx].settings.clone();
+            let label = self.export_queue.jobs[next_idx].label.clone();
+            self.status_toast = format!("Export Queue: rendering '{label}'...");
+            self.start_export_with_settings(settings);
+            ctx.request_repaint();
+        } else {
+            self.export_queue_running = false;
+            self.status_toast = "Batch export queue finished!".into();
         }
     }
 
@@ -1443,6 +1828,72 @@ impl EditorApp {
                 }
                 WebMessage::OpenProject { name, bytes } => {
                     self.load_project_from_bytes(&name, &bytes);
+                }
+                WebMessage::OpenTemplate { name, bytes } => {
+                    match ProjectTemplate::from_json_bytes(&bytes) {
+                        Ok(tpl) => {
+                            self.stop_playback();
+                            self.push_undo();
+                            self.project = tpl.project;
+                            self.clear_selection();
+                            self.playhead = 0.0;
+                            self.mark_dirty();
+                            self.status_toast = format!("Loaded template '{}' ({name}).", tpl.name);
+                        }
+                        Err(e) => self.status_toast = format!("Template load failed: {e}"),
+                    }
+                }
+                WebMessage::LoadCubeLut {
+                    clip_id,
+                    track_id,
+                    effect_idx,
+                    text,
+                } => {
+                    match crate::model::parse_cube_lut(&text) {
+                        Ok((name, size, table)) => {
+                            self.push_undo();
+                            let params = VideoEffectParams::Lut3D {
+                                name: name.clone(),
+                                size,
+                                table,
+                            };
+                            if let Some(cid) = clip_id {
+                                if let Some((_, c)) = self.project.find_clip_mut(cid) {
+                                    if let Some(eff) = c.effects.get_mut(effect_idx) {
+                                        eff.params = params;
+                                    }
+                                }
+                            } else if let Some(tid) = track_id {
+                                if let Some(t) = self.project.tracks.iter_mut().find(|t| t.id == tid) {
+                                    if let Some(eff) = t.effects.get_mut(effect_idx) {
+                                        eff.params = params;
+                                    }
+                                }
+                            }
+                            self.mark_dirty();
+                            self.status_toast = format!("Loaded 3D LUT '{name}' ({size}^3).");
+                        }
+                        Err(e) => self.status_toast = format!("LUT parse failed: {e}"),
+                    }
+                }
+                WebMessage::BrowserExportReady {
+                    filename,
+                    mime,
+                    bytes,
+                } => {
+                    match crate::web::trigger_browser_download(&filename, &mime, &bytes) {
+                        Ok(()) => {
+                            self.status_toast = format!("Downloaded {filename}!");
+                        }
+                        Err(e) => {
+                            self.status_toast = format!("Download failed: {e}");
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WebMessage::BrowserExportError(err) => {
+                    self.status_toast = format!("Browser export error: {err}");
+                    ctx.request_repaint();
                 }
                 WebMessage::ImportSubtitles { name, bytes } => {
                     let text = String::from_utf8_lossy(&bytes);
@@ -1674,6 +2125,18 @@ impl EditorApp {
             if i.modifiers.command && i.key_pressed(egui::Key::E) {
                 self.show_export_dialog = true;
             }
+            if i.modifiers.command && i.key_pressed(egui::Key::G) {
+                self.create_compound_from_selection();
+            }
+            if i.key_pressed(egui::Key::J) && !i.modifiers.command && !i.modifiers.alt {
+                self.shuttle_step(-1);
+            }
+            if i.key_pressed(egui::Key::K) && !i.modifiers.command && !i.modifiers.alt {
+                self.shuttle_step(0);
+            }
+            if i.key_pressed(egui::Key::L) && !i.modifiers.command && !i.modifiers.alt {
+                self.shuttle_step(1);
+            }
         });
     }
 
@@ -1714,7 +2177,7 @@ impl EditorApp {
             } else if self.drawing_recorder.active {
                 self.drawing_recorder.record_speed.clamp(0.05, 16.0)
             } else {
-                1.0
+                self.shuttle_rate
             };
             self.playhead += dt * speed;
             self.dirty_preview = true;
@@ -1754,12 +2217,23 @@ impl EditorApp {
                 } else {
                     (0.0, self.project.total_duration().max(0.1))
                 };
-                if self.playhead >= end_bound {
+                if self.playhead >= end_bound && speed > 0.0 {
                     if self.loop_playback {
                         self.playhead = start_bound;
-                        self.start_audio_from_playhead();
+                        if (speed - 1.0).abs() < 0.01 {
+                            self.start_audio_from_playhead();
+                        }
                     } else {
                         self.playhead = end_bound;
+                        self.shuttle_rate = 1.0;
+                        self.stop_playback();
+                    }
+                } else if self.playhead <= start_bound && speed < 0.0 {
+                    if self.loop_playback {
+                        self.playhead = end_bound;
+                    } else {
+                        self.playhead = start_bound;
+                        self.shuttle_rate = 1.0;
                         self.stop_playback();
                     }
                 }
@@ -1785,19 +2259,21 @@ impl EditorApp {
             return;
         }
 
+        let use_proxy = self.project.use_proxies;
         let frame_idx = (self.playhead * self.project.fps.max(1.0)).round() as i64;
         let cache_key = (self.project_revision, frame_idx, out_w, out_h);
         let frame = if !self.dirty_preview {
             if let Some(cached) = self.preview_cache.get(cache_key) {
                 cached
             } else {
-                let rendered = Arc::new(render_frame(
+                let rendered = Arc::new(render_frame_with_proxy(
                     &self.project,
                     &self.media_cache,
                     &self.fonts,
                     self.playhead,
                     out_w,
                     out_h,
+                    use_proxy,
                 ));
                 self.preview_cache.insert(cache_key, rendered.clone());
                 rendered
@@ -1806,17 +2282,21 @@ impl EditorApp {
             // Project was modified since last render: bump revision so stale cached frames are bypassed
             self.project_revision = self.project_revision.wrapping_add(1);
             let new_key = (self.project_revision, frame_idx, out_w, out_h);
-            let rendered = Arc::new(render_frame(
+            let rendered = Arc::new(render_frame_with_proxy(
                 &self.project,
                 &self.media_cache,
                 &self.fonts,
                 self.playhead,
                 out_w,
                 out_h,
+                use_proxy,
             ));
             self.preview_cache.insert(new_key, rendered.clone());
             rendered
         };
+        if self.show_video_scopes {
+            self.cached_scopes = compute_video_scopes(&frame);
+        }
         let color_image = egui::ColorImage::from_rgba_unmultiplied(
             [frame.width as usize, frame.height as usize],
             &frame.data,
@@ -1869,11 +2349,94 @@ impl EditorApp {
                         self.media_cache = Arc::new(cache);
                         self.selected_clip = sel;
                         self.selected_scene_group = None;
+                        self.selected_track = None;
                         self.chroma_picker_clip = None;
                         self.playhead = 0.0;
                         self.dirty_preview = true;
                         self.status_toast = "Loaded interactive demo project.".into();
                     }
+
+                    ui.menu_button("Templates", |ui| {
+                        ui.label(egui::RichText::new("Built-in Workflows").small().weak());
+                        for &kind in ProjectTemplateKind::ALL {
+                            if ui.button(kind.label()).clicked() {
+                                self.load_project_template(kind);
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Save Current as Template (.rvet.json)...").clicked() {
+                            let tpl = ProjectTemplate::from_project(
+                                self.project.name.clone(),
+                                "Custom reusable editor template",
+                                self.project.clone(),
+                            );
+                            if let Ok(bytes) = tpl.to_json_bytes() {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("template.rvet.json")
+                                    .add_filter("Project Template", &["json"])
+                                    .save_file()
+                                {
+                                    if std::fs::write(&path, &bytes).is_ok() {
+                                        self.status_toast =
+                                            format!("Saved template {}", path.display());
+                                    }
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    let _ = crate::web::trigger_browser_download(
+                                        "template.rvet.json",
+                                        "application/json",
+                                        &bytes,
+                                    );
+                                    self.status_toast = "Downloaded template.rvet.json".into();
+                                }
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Load Template (.rvet.json)...").clicked() {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Project Template", &["json"])
+                                .pick_file()
+                            {
+                                if let Ok(bytes) = std::fs::read(&path) {
+                                    match ProjectTemplate::from_json_bytes(&bytes) {
+                                        Ok(tpl) => {
+                                            self.stop_playback();
+                                            self.push_undo();
+                                            self.project = tpl.project;
+                                            self.clear_selection();
+                                            self.playhead = 0.0;
+                                            self.mark_dirty();
+                                            self.status_toast =
+                                                format!("Loaded template '{}'.", tpl.name);
+                                        }
+                                        Err(e) => {
+                                            self.status_toast = format!("Template load failed: {e}")
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                let tx = self.web_tx.clone();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    if let Some(file) = rfd::AsyncFileDialog::new()
+                                        .add_filter("Project Template", &["json"])
+                                        .pick_file()
+                                        .await
+                                    {
+                                        let name = file.file_name();
+                                        let bytes = file.read().await;
+                                        let _ = tx.send(WebMessage::OpenTemplate { name, bytes });
+                                    }
+                                });
+                            }
+                            ui.close_menu();
+                        }
+                    });
 
                     if ui.button("Open").on_hover_text("Open .rve.json or .rve.zip bundle").clicked() {
                         #[cfg(not(target_arch = "wasm32"))]
@@ -2113,11 +2676,12 @@ impl EditorApp {
             return;
         }
         let mut open = self.show_export_dialog;
-        egui::Window::new("Export Video")
+        egui::Window::new("Export Video & Audio")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
             .collapsible(false)
-            .min_width(470.0)
+            .default_width(560.0)
+            .min_width(490.0)
             .show(ctx, |ui| {
                 let is_running = self
                     .active_export
@@ -2125,85 +2689,48 @@ impl EditorApp {
                     .map(|p| !p.is_finished())
                     .unwrap_or(false);
 
+                egui::ScrollArea::vertical()
+                    .id_salt("export_dialog_scroll")
+                    .max_height(470.0)
+                    .show(ui, |ui| {
                 ui.add_enabled_ui(!is_running, |ui| {
-                    ui.heading("Output Resolution & Format");
+                    // 1. One-click platform / delivery presets
+                    ui.label(
+                        egui::RichText::new("Quick Delivery Presets")
+                            .strong()
+                            .color(egui::Color32::from_rgb(130, 210, 255)),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        let has_ff = self.media_cache.has_ffmpeg();
+                        let is_wasm = cfg!(target_arch = "wasm32");
+                        for &preset in ExportDeliveryPreset::ALL {
+                            if ui.small_button(preset.label()).clicked() {
+                                preset.apply_to(&mut self.export_settings, has_ff, is_wasm);
+                                if self.export_settings.format.is_still_image() {
+                                    self.export_settings.snapshot_time = Some(self.playhead);
+                                }
+                            }
+                        }
+                    });
+
                     ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(egui::RichText::new("Format & Video Settings").strong());
+                    ui.add_space(4.0);
+
+                    let is_audio_only = self.export_settings.format.is_audio_only();
+                    let is_still = self.export_settings.format.is_still_image();
+                    let is_gif = self.export_settings.format == ExportFormat::AnimatedGif;
 
                     egui::Grid::new("export_grid")
                         .num_columns(2)
-                        .spacing([12.0, 8.0])
+                        .spacing([12.0, 7.0])
                         .show(ui, |ui| {
-                            ui.label("Resolution Preset:");
-                            egui::ComboBox::from_id_salt("export_res_preset")
-                                .selected_text(self.export_settings.preset.label())
-                                .width(270.0)
-                                .show_ui(ui, |ui| {
-                                    for &preset in ResolutionPreset::ALL {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.export_settings.preset,
-                                                preset,
-                                                preset.label(),
-                                            )
-                                            .clicked()
-                                        {
-                                            if let Some((w, h)) = preset.dimensions() {
-                                                self.export_settings.width = w;
-                                                self.export_settings.height = h;
-                                            }
-                                        }
-                                    }
-                                });
-                            ui.end_row();
-
-                            ui.label("Dimensions (W x H):");
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut self.export_settings.width)
-                                            .range(160..=7680)
-                                            .speed(2),
-                                    )
-                                    .changed()
-                                {
-                                    self.export_settings.preset = ResolutionPreset::Custom;
-                                }
-                                ui.label("x");
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut self.export_settings.height)
-                                            .range(120..=4320)
-                                            .speed(2),
-                                    )
-                                    .changed()
-                                {
-                                    self.export_settings.preset = ResolutionPreset::Custom;
-                                }
-                                ui.label(
-                                    egui::RichText::new("(scales all overlays cleanly)")
-                                        .small()
-                                        .weak(),
-                                );
-                            });
-                            ui.end_row();
-
-                            ui.label("Frame Rate (FPS):");
-                            ui.horizontal(|ui| {
-                                for fps in [24.0, 25.0, 30.0, 50.0, 60.0] {
-                                    ui.selectable_value(
-                                        &mut self.export_settings.fps,
-                                        fps,
-                                        format!("{fps:.0}"),
-                                    );
-                                }
-                            });
-                            ui.end_row();
-
                             ui.label("Container / Codec:");
                             #[cfg(not(target_arch = "wasm32"))]
                             egui::ComboBox::from_id_salt("export_format_combo")
                                 .selected_text(self.export_settings.format.label())
-                                .width(270.0)
+                                .width(310.0)
                                 .show_ui(ui, |ui| {
                                     for &fmt in ExportFormat::ALL {
                                         if ui
@@ -2218,13 +2745,17 @@ impl EditorApp {
                                                 .export_settings
                                                 .output_path
                                                 .with_extension(fmt.extension());
+                                            if fmt.is_still_image() {
+                                                self.export_settings.snapshot_time =
+                                                    Some(self.playhead);
+                                            }
                                         }
                                     }
                                 });
                             #[cfg(target_arch = "wasm32")]
                             egui::ComboBox::from_id_salt("export_format_combo")
                                 .selected_text(self.export_settings.format.web_label())
-                                .width(270.0)
+                                .width(310.0)
                                 .show_ui(ui, |ui| {
                                     for &fmt in ExportFormat::WEB_SUPPORTED {
                                         if ui
@@ -2239,48 +2770,229 @@ impl EditorApp {
                                                 .export_settings
                                                 .output_path
                                                 .with_extension(fmt.web_extension());
+                                            if fmt.is_still_image() {
+                                                self.export_settings.snapshot_time =
+                                                    Some(self.playhead);
+                                            }
                                         }
                                     }
                                 });
                             ui.end_row();
 
-                            ui.label("Quality:");
-                            ui.add(
-                                egui::Slider::new(&mut self.export_settings.quality, 20..=100)
-                                    .suffix("%"),
-                            );
-                            ui.end_row();
+                            if !is_audio_only {
+                                ui.label("Resolution Preset:");
+                                egui::ComboBox::from_id_salt("export_res_preset")
+                                    .selected_text(self.export_settings.preset.label())
+                                    .width(310.0)
+                                    .show_ui(ui, |ui| {
+                                        for &preset in ResolutionPreset::ALL {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.export_settings.preset,
+                                                    preset,
+                                                    preset.label(),
+                                                )
+                                                .clicked()
+                                            {
+                                                if let Some((w, h)) = preset.dimensions() {
+                                                    self.export_settings.width = w;
+                                                    self.export_settings.height = h;
+                                                }
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
 
-                            ui.label("Include Audio:");
-                            ui.checkbox(&mut self.export_settings.include_audio, "Mix audio tracks");
-                            ui.end_row();
-
-                            ui.label("Export Range:");
-                            ui.horizontal(|ui| {
-                                let has_wa = self.project.has_work_area();
-                                ui.add_enabled(
-                                    has_wa,
-                                    egui::Checkbox::new(
-                                        &mut self.export_settings.export_work_area_only,
-                                        "Export Work Area Only (I/O)",
-                                    ),
-                                );
-                                if has_wa {
-                                    let (ws, we) = self.project.effective_work_area();
+                                ui.label("Dimensions (W x H):");
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.export_settings.width)
+                                                .range(160..=7680)
+                                                .speed(2),
+                                        )
+                                        .changed()
+                                    {
+                                        self.export_settings.preset = ResolutionPreset::Custom;
+                                    }
+                                    ui.label("x");
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut self.export_settings.height)
+                                                .range(120..=4320)
+                                                .speed(2),
+                                        )
+                                        .changed()
+                                    {
+                                        self.export_settings.preset = ResolutionPreset::Custom;
+                                    }
                                     ui.label(
-                                        egui::RichText::new(format!("{ws:.2}s – {we:.2}s"))
-                                            .small()
-                                            .color(egui::Color32::from_rgb(130, 215, 255)),
-                                    );
-                                } else {
-                                    ui.label(
-                                        egui::RichText::new("(press I / O on timeline)")
+                                        egui::RichText::new("(scales overlays cleanly)")
                                             .small()
                                             .weak(),
                                     );
+                                });
+                                ui.end_row();
+                            }
+
+                            if is_still {
+                                ui.label("Snapshot Time:");
+                                ui.horizontal(|ui| {
+                                    let mut snap_t =
+                                        self.export_settings.snapshot_time.unwrap_or(self.playhead);
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut snap_t)
+                                                .speed(0.05)
+                                                .range(0.0..=self.project.total_duration().max(1.0))
+                                                .suffix("s"),
+                                        )
+                                        .changed()
+                                    {
+                                        self.export_settings.snapshot_time = Some(snap_t);
+                                    }
+                                    if ui.small_button("Use Playhead").clicked() {
+                                        self.export_settings.snapshot_time = Some(self.playhead);
+                                    }
+                                });
+                                ui.end_row();
+                            } else if !is_audio_only {
+                                ui.label("Frame Rate (FPS):");
+                                ui.horizontal_wrapped(|ui| {
+                                    for fps in [12.0, 15.0, 24.0, 25.0, 30.0, 50.0, 60.0] {
+                                        ui.selectable_value(
+                                            &mut self.export_settings.fps,
+                                            fps,
+                                            format!("{fps:.0}"),
+                                        );
+                                    }
+                                });
+                                ui.end_row();
+                            }
+
+                            if !is_audio_only
+                                && !matches!(
+                                    self.export_settings.format,
+                                    ExportFormat::PngSequence
+                                        | ExportFormat::StillPng
+                                        | ExportFormat::Y4mRaw
+                                        | ExportFormat::MovProRes
+                                        | ExportFormat::AnimatedGif
+                                )
+                            {
+                                if self.export_settings.format.requires_ffmpeg()
+                                    || (cfg!(target_arch = "wasm32")
+                                        && matches!(
+                                            self.export_settings.format,
+                                            ExportFormat::Mp4H264 | ExportFormat::WebmVp9
+                                        ))
+                                {
+                                    ui.label("Rate Control:");
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(
+                                            &mut self.export_settings.rate_control,
+                                            RateControlMode::QualityCrf,
+                                            "Constant Quality",
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.export_settings.rate_control,
+                                            RateControlMode::TargetBitrate,
+                                            "Target Bitrate",
+                                        );
+                                    });
+                                    ui.end_row();
                                 }
-                            });
-                            ui.end_row();
+
+                                if self.export_settings.rate_control
+                                    == RateControlMode::TargetBitrate
+                                    && (self.export_settings.format.requires_ffmpeg()
+                                        || cfg!(target_arch = "wasm32"))
+                                {
+                                    ui.label("Video Bitrate:");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut self.export_settings.video_bitrate_kbps,
+                                                500..=60_000,
+                                            )
+                                            .logarithmic(true)
+                                            .suffix(" kbps"),
+                                        );
+                                    });
+                                    ui.end_row();
+                                } else {
+                                    ui.label("Quality:");
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.export_settings.quality,
+                                            20..=100,
+                                        )
+                                        .suffix("%"),
+                                    );
+                                    ui.end_row();
+                                }
+
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if self.export_settings.format.requires_ffmpeg() {
+                                    ui.label("Encoder Speed:");
+                                    egui::ComboBox::from_id_salt("export_enc_preset")
+                                        .selected_text(self.export_settings.encoder_preset.label())
+                                        .width(210.0)
+                                        .show_ui(ui, |ui| {
+                                            for &p in EncoderSpeedPreset::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.export_settings.encoder_preset,
+                                                    p,
+                                                    p.label(),
+                                                );
+                                            }
+                                        });
+                                    ui.end_row();
+                                }
+                            }
+
+                            if is_gif {
+                                ui.label("GIF Options:");
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut self.export_settings.gif_loop, "Loop Infinitely");
+                                    ui.label("Speed:");
+                                    ui.add(
+                                        egui::Slider::new(&mut self.export_settings.gif_speed, 1..=30)
+                                            .show_value(true),
+                                    )
+                                    .on_hover_text("1 = highest color quality (slowest), 30 = fastest");
+                                });
+                                ui.end_row();
+                            }
+
+                            if !is_still {
+                                ui.label("Export Range:");
+                                ui.horizontal(|ui| {
+                                    let has_wa = self.project.has_work_area();
+                                    ui.add_enabled(
+                                        has_wa,
+                                        egui::Checkbox::new(
+                                            &mut self.export_settings.export_work_area_only,
+                                            "Export Work Area Only (I/O)",
+                                        ),
+                                    );
+                                    if has_wa {
+                                        let (ws, we) = self.project.effective_work_area();
+                                        ui.label(
+                                            egui::RichText::new(format!("{ws:.2}s – {we:.2}s"))
+                                                .small()
+                                                .color(egui::Color32::from_rgb(130, 215, 255)),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new("(press I / O on timeline)")
+                                                .small()
+                                                .weak(),
+                                        );
+                                    }
+                                });
+                                ui.end_row();
+                            }
 
                             #[cfg(not(target_arch = "wasm32"))]
                             ui.label("Output Path:");
@@ -2293,7 +3005,10 @@ impl EditorApp {
                                     .to_string_lossy()
                                     .to_string();
                                 if ui
-                                    .add(egui::TextEdit::singleline(&mut path_str).desired_width(210.0))
+                                    .add(
+                                        egui::TextEdit::singleline(&mut path_str)
+                                            .desired_width(235.0),
+                                    )
                                     .changed()
                                 {
                                     self.export_settings.output_path = PathBuf::from(path_str);
@@ -2312,6 +3027,178 @@ impl EditorApp {
                             ui.end_row();
                         });
 
+                    // 2. Audio Encoding & Mastering Options
+                    if self.export_settings.format.supports_audio() {
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new("Audio Settings (Sample Rate, Channels, Bitrate & Loudness)")
+                                .strong(),
+                        )
+                        .default_open(is_audio_only)
+                        .show(ui, |ui| {
+                            egui::Grid::new("export_audio_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 6.0])
+                                .show(ui, |ui| {
+                                    if !is_audio_only {
+                                        ui.label("Include Audio:");
+                                        ui.checkbox(
+                                            &mut self.export_settings.include_audio,
+                                            "Mix audio tracks",
+                                        );
+                                        ui.end_row();
+                                    }
+                                    if is_audio_only || self.export_settings.include_audio {
+                                        ui.label("Sample Rate:");
+                                        ui.horizontal(|ui| {
+                                            ui.selectable_value(
+                                                &mut self.export_settings.audio_sample_rate,
+                                                0,
+                                                format!("Project ({} Hz)", self.project.sample_rate),
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.export_settings.audio_sample_rate,
+                                                44_100,
+                                                "44.1 kHz",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.export_settings.audio_sample_rate,
+                                                48_000,
+                                                "48 kHz",
+                                            );
+                                        });
+                                        ui.end_row();
+
+                                        ui.label("Channels:");
+                                        ui.horizontal(|ui| {
+                                            ui.selectable_value(
+                                                &mut self.export_settings.audio_channels,
+                                                AudioChannelLayout::Stereo,
+                                                AudioChannelLayout::Stereo.label(),
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.export_settings.audio_channels,
+                                                AudioChannelLayout::Mono,
+                                                AudioChannelLayout::Mono.label(),
+                                            );
+                                        });
+                                        ui.end_row();
+
+                                        if self.export_settings.format.requires_ffmpeg()
+                                            && !matches!(
+                                                self.export_settings.format,
+                                                ExportFormat::MovProRes
+                                                    | ExportFormat::MkvH264
+                                                    | ExportFormat::FlacAudio
+                                            )
+                                        {
+                                            ui.label("Audio Bitrate:");
+                                            ui.horizontal(|ui| {
+                                                for kbps in [96u32, 128, 192, 256, 320] {
+                                                    ui.selectable_value(
+                                                        &mut self.export_settings.audio_bitrate_kbps,
+                                                        kbps,
+                                                        format!("{kbps}k"),
+                                                    );
+                                                }
+                                            });
+                                            ui.end_row();
+                                        }
+
+                                        ui.label("Master Loudness:");
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.selectable_value(
+                                                &mut self.export_settings.audio_normalize_lufs,
+                                                None,
+                                                "Off",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.export_settings.audio_normalize_lufs,
+                                                Some(-14.0),
+                                                "-14 LUFS (Streaming)",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.export_settings.audio_normalize_lufs,
+                                                Some(-16.0),
+                                                "-16 LUFS (Podcast)",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.export_settings.audio_normalize_lufs,
+                                                Some(-23.0),
+                                                "-23 LUFS (Broadcast)",
+                                            );
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    }
+
+                    // 3. Burn-in Overlays, Subtitle Sidecar & Container Metadata
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new("Overlays, Subtitles Sidecar & Metadata").strong(),
+                    )
+                    .default_open(
+                        self.export_settings.burn_timecode
+                            || !self.export_settings.watermark_text.is_empty()
+                            || self.export_settings.export_subtitles_sidecar,
+                    )
+                    .show(ui, |ui| {
+                        egui::Grid::new("export_extra_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                if !is_audio_only {
+                                    ui.label("Timecode Burn-In:");
+                                    ui.checkbox(
+                                        &mut self.export_settings.burn_timecode,
+                                        "Burn HH:MM:SS:FF review timecode stamp",
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Corner Watermark:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.export_settings.watermark_text,
+                                        )
+                                        .hint_text("e.g. DRAFT — INTERNAL REVIEW")
+                                        .desired_width(250.0),
+                                    );
+                                    ui.end_row();
+                                }
+
+                                if !is_still {
+                                    ui.label("Subtitles Sidecar:");
+                                    ui.checkbox(
+                                        &mut self.export_settings.export_subtitles_sidecar,
+                                        "Also export matching .srt sidecar file",
+                                    );
+                                    ui.end_row();
+                                }
+
+                                ui.label("Metadata Title:");
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.export_settings.metadata_title,
+                                    )
+                                    .hint_text("Optional container title tag")
+                                    .desired_width(250.0),
+                                );
+                                ui.end_row();
+
+                                ui.label("Metadata Author:");
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.export_settings.metadata_author,
+                                    )
+                                    .hint_text("Optional creator / artist tag")
+                                    .desired_width(250.0),
+                                );
+                                ui.end_row();
+                            });
+                    });
+
                     #[cfg(not(target_arch = "wasm32"))]
                     if self.export_settings.format.requires_ffmpeg()
                         && !self.media_cache.has_ffmpeg()
@@ -2319,7 +3206,7 @@ impl EditorApp {
                         ui.add_space(6.0);
                         ui.colored_label(
                             egui::Color32::from_rgb(255, 190, 80),
-                            "Note: ffmpeg was not found in PATH. Install ffmpeg for MP4/WebM/MOV, or pick built-in AVI (MJPEG + PCM), Animated GIF, or PNG Sequence.",
+                            "Note: ffmpeg was not found in PATH. Install ffmpeg for MP4/HEVC/WebM/MOV/ProRes/MKV/MP3/FLAC, or pick built-in AVI, Y4M, GIF, PNG/JPEG Sequence, WAV, or Still Snapshot.",
                         );
                     }
                     #[cfg(target_arch = "wasm32")]
@@ -2334,6 +3221,7 @@ impl EditorApp {
                         );
                     }
                 });
+                    });
 
                 ui.add_space(10.0);
                 ui.separator();
@@ -2374,7 +3262,47 @@ impl EditorApp {
                         .fill(egui::Color32::from_rgb(40, 150, 85));
                         if ui.add(start_btn).clicked() {
                             self.stop_playback();
+                            self.export_queue_running = false;
                             self.start_export();
+                        }
+                        if ui
+                            .button("+ Add to Queue")
+                            .on_hover_text("Add current export configuration to the batch queue")
+                            .clicked()
+                        {
+                            let s = self.export_settings.clone();
+                            let label = format!(
+                                "{}x{} {}fps ({})",
+                                s.width,
+                                s.height,
+                                s.fps.round(),
+                                s.format.extension().to_uppercase()
+                            );
+                            self.export_queue.push(label, s);
+                        }
+                        if ui
+                            .small_button("+ 16:9 & 9:16")
+                            .on_hover_text("Quickly queue both 1080p Landscape and Vertical 9:16 exports")
+                            .clicked()
+                        {
+                            let base_ext = if cfg!(target_arch = "wasm32") {
+                                self.export_settings.format.web_extension()
+                            } else {
+                                self.export_settings.format.extension()
+                            };
+                            let mut s1 = self.export_settings.clone();
+                            s1.preset = ResolutionPreset::FullHd1080p;
+                            s1.width = 1920;
+                            s1.height = 1080;
+                            s1.output_path = PathBuf::from(format!("export_16x9_1080p.{base_ext}"));
+                            self.export_queue.push("1080p 16:9", s1);
+
+                            let mut s2 = self.export_settings.clone();
+                            s2.preset = ResolutionPreset::Vertical1080x1920;
+                            s2.width = 1080;
+                            s2.height = 1920;
+                            s2.output_path = PathBuf::from(format!("export_9x16_vertical.{base_ext}"));
+                            self.export_queue.push("1080x1920 Vertical 9:16", s2);
                         }
                         #[cfg(target_arch = "wasm32")]
                         if let Some(exported) = &self.last_exported_bytes {
@@ -2389,14 +3317,82 @@ impl EditorApp {
                     }
                     let (r_start, r_end) = export_time_range(&self.project, &self.export_settings);
                     let r_dur = (r_end - r_start).max(0.1);
-                    ui.label(format!(
-                        "Range: {:.2}s–{:.2}s ({:.2}s, {} frames)",
-                        r_start,
-                        r_end,
-                        r_dur,
-                        ((r_dur * self.export_settings.fps).ceil() as u64)
-                    ));
+                    let est_mb = estimate_export_size_mb(&self.project, &self.export_settings);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{:.2}s ({} f) • Est ~{:.1} MB",
+                            r_dur,
+                            if self.export_settings.format.is_still_image() {
+                                1
+                            } else {
+                                (r_dur * self.export_settings.fps).ceil() as u64
+                            },
+                            est_mb
+                        ))
+                        .small(),
+                    );
                 });
+
+                // Batch Export Queue section
+                if !self.export_queue.jobs.is_empty() {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Batch Export Queue ({} job(s))",
+                                self.export_queue.jobs.len()
+                            ))
+                            .strong(),
+                        );
+                        if !self.export_queue_running && !is_running && self.export_queue.has_pending() {
+                            if ui.small_button("Run Queue").clicked() {
+                                self.stop_playback();
+                                self.export_queue_running = true;
+                            }
+                        }
+                        if !self.export_queue_running && ui.small_button("Clear Done").clicked() {
+                            self.export_queue.clear_finished();
+                        }
+                    });
+                    let mut remove_job_id = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("export_queue_list")
+                        .max_height(110.0)
+                        .show(ui, |ui| {
+                            for job in &self.export_queue.jobs {
+                                ui.horizontal(|ui| {
+                                    ui.label(&job.label);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            job.settings.output_path.display().to_string(),
+                                        )
+                                        .small()
+                                        .weak(),
+                                    );
+                                    let status_col = match &job.status {
+                                        ExportJobStatus::Completed => egui::Color32::from_rgb(95, 220, 130),
+                                        ExportJobStatus::Running => egui::Color32::from_rgb(120, 195, 255),
+                                        ExportJobStatus::Failed(_) => egui::Color32::from_rgb(255, 100, 100),
+                                        _ => egui::Color32::from_gray(175),
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(job.status.label())
+                                            .small()
+                                            .color(status_col),
+                                    );
+                                    if job.status != ExportJobStatus::Running
+                                        && ui.small_button("X").clicked()
+                                    {
+                                        remove_job_id = Some(job.id);
+                                    }
+                                });
+                            }
+                        });
+                    if let Some(jid) = remove_job_id {
+                        self.export_queue.remove(jid);
+                    }
+                }
             });
         self.show_export_dialog = open;
     }
@@ -2545,6 +3541,7 @@ impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(target_arch = "wasm32")]
         self.poll_web_tasks(ctx);
+        self.poll_export_queue(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.maybe_autosave();
         self.handle_dropped_files(ctx);
@@ -2752,6 +3749,7 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             bg_color: [12, 18, 36, 145],
             bg_padding_rel: 0.018,
             alignment: crate::model::TextAlign::Center,
+            ..TextProperties::default()
         }),
     );
     title_clip.transform = Transform {

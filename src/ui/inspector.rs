@@ -1,7 +1,15 @@
+use crate::audio::{
+    analyze_audio_loudness, compute_normalize_gain, detect_audio_beats,
+    generate_auto_ducking_keyframes, trim_silence_from_clip,
+};
+use crate::effects::eval_five_point_curve;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::model::parse_cube_lut;
 use crate::model::{
     BlendMode, ChromaKeyFilter, ClipContent, ClipTransition, DrawingTool, Easing, EffectPreset,
-    MaskShape, MirrorMode, SceneGroupId, TextAlign, TrackKind, TransitionKind, VideoEffect,
-    VideoEffectKind, VideoEffectParams, SCENE_GROUP_PALETTE,
+    LutPreset, MaskShape, MirrorMode, SceneGroupId, TextAlign, TextAnimationKind, TrackId,
+    TrackKind, TransitionKind, VideoEffect, VideoEffectKind, VideoEffectParams,
+    SCENE_GROUP_PALETTE,
 };
 use crate::ui::{CanvasMode, EditorApp};
 use eframe::egui;
@@ -18,6 +26,10 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     ui.separator();
 
     let Some(clip_id) = app.selected_clip else {
+        if let Some(track_id) = app.selected_track {
+            show_track_inspector(app, ui, track_id);
+            return;
+        }
         if let Some(group_id) = app.selected_scene_group {
             show_scene_group_inspector(app, ui, group_id);
             return;
@@ -61,6 +73,11 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut delete_requested = false;
     let mut split_requested = false;
     let mut freeze_frame_requested = false;
+    let mut detach_audio_requested = false;
+    let mut decompose_compound_requested = false;
+    let mut auto_duck_track_req: Option<TrackId> = None;
+    let mut detect_beats_requested = false;
+    let mut trim_silence_requested = false;
     let mut start_mouse_track_requested = false;
     let mut stop_mouse_track_requested = false;
     let mut start_draw_record_requested = false;
@@ -146,6 +163,22 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                 {
                     freeze_frame_requested = true;
                 }
+                if matches!(clip.content, ClipContent::Video { .. })
+                    && ui
+                        .button("Detach Audio")
+                        .on_hover_text("Extract embedded audio onto a separate Audio track")
+                        .clicked()
+                {
+                    detach_audio_requested = true;
+                }
+                if matches!(clip.content, ClipContent::Compound(_))
+                    && ui
+                        .button("Decompose")
+                        .on_hover_text("Unpack this Compound Clip back into individual clips")
+                        .clicked()
+                {
+                    decompose_compound_requested = true;
+                }
                 if ui
                     .button(egui::RichText::new("Delete").color(egui::Color32::from_rgb(255, 110, 110)))
                     .clicked()
@@ -210,6 +243,99 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                         });
                         if ui.checkbox(&mut clip.reverse, "Reverse Playback").changed() {
                             changed = true;
+                        }
+                        if matches!(clip.content, ClipContent::Video { .. })
+                            && ui
+                                .checkbox(&mut clip.frame_blending, "Frame Blending (Slow-Mo)")
+                                .on_hover_text("Linearly blends adjacent video frames for smoother slow-motion and speed ramps")
+                                .changed()
+                        {
+                            changed = true;
+                        }
+
+                        // Speed Ramp Keyframes (Time Remapping)
+                        ui.add_space(4.0);
+                        let local_t = (playhead - clip.start_time).clamp(0.0, clip.duration);
+                        let cur_spd = clip.evaluate_speed_at(local_t);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button("+ Speed Ramp KF")
+                                .on_hover_text("Keyframe playback speed at the current playhead")
+                                .clicked()
+                            {
+                                clip.upsert_speed_keyframe(local_t, cur_spd, app.default_easing);
+                                changed = true;
+                            }
+                            if ui
+                                .small_button("Slow-Mo Dip")
+                                .on_hover_text("Preset: 1.0x -> 0.35x -> 1.0x smooth speed ramp")
+                                .clicked()
+                            {
+                                let d = clip.duration.max(0.5);
+                                clip.speed_keyframes.clear();
+                                clip.upsert_speed_keyframe(0.0, 1.0, Easing::EaseInOut);
+                                clip.upsert_speed_keyframe(d * 0.25, 1.0, Easing::EaseInOut);
+                                clip.upsert_speed_keyframe(d * 0.50, 0.35, Easing::EaseInOut);
+                                clip.upsert_speed_keyframe(d * 0.75, 1.0, Easing::EaseInOut);
+                                clip.frame_blending = true;
+                                changed = true;
+                            }
+                            if ui
+                                .small_button("Fast -> Slow")
+                                .on_hover_text("Preset: 2.5x -> 0.5x smooth deceleration")
+                                .clicked()
+                            {
+                                let d = clip.duration.max(0.5);
+                                clip.speed_keyframes.clear();
+                                clip.upsert_speed_keyframe(0.0, 2.5, Easing::EaseOut);
+                                clip.upsert_speed_keyframe(d * 0.65, 0.5, Easing::EaseInOut);
+                                clip.frame_blending = true;
+                                changed = true;
+                            }
+                            if !clip.speed_keyframes.is_empty() && ui.small_button("Clear Ramp").clicked() {
+                                clip.speed_keyframes.clear();
+                                changed = true;
+                            }
+                        });
+                        if !clip.speed_keyframes.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Speed Ramp active ({} KF, now {:.2}x)",
+                                    clip.speed_keyframes.len(),
+                                    cur_spd
+                                ))
+                                .small()
+                                .color(egui::Color32::from_rgb(130, 230, 255)),
+                            );
+                            let mut rm_skf = None;
+                            for (si, skf) in clip.speed_keyframes.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button(format!("{:.2}s", skf.time_offset))
+                                        .clicked()
+                                    {
+                                        seek_to_time = Some(clip.start_time + skf.time_offset);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut skf.speed)
+                                                .speed(0.05)
+                                                .range(0.1..=8.0)
+                                                .suffix("x"),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    if ui.small_button("x").clicked() {
+                                        rm_skf = Some(si);
+                                    }
+                                });
+                            }
+                            if let Some(si) = rm_skf {
+                                clip.speed_keyframes.remove(si);
+                                changed = true;
+                            }
                         }
                     }
                 });
@@ -1196,6 +1322,88 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                             }
                         });
                     }
+
+                    // Drop Shadow
+                    if ui.checkbox(&mut props.shadow_enabled, "Drop Shadow").changed() {
+                        changed = true;
+                    }
+                    if props.shadow_enabled {
+                        ui.horizontal(|ui| {
+                            ui.label("Shadow:");
+                            if ui
+                                .color_edit_button_srgba_unmultiplied(&mut props.shadow_color)
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            let mut ox = props.shadow_offset_x_rel * 1000.0;
+                            let mut oy = props.shadow_offset_y_rel * 1000.0;
+                            if ui
+                                .add(egui::DragValue::new(&mut ox).speed(0.5).range(-30.0..=30.0).prefix("X:"))
+                                .changed()
+                            {
+                                props.shadow_offset_x_rel = ox / 1000.0;
+                                changed = true;
+                            }
+                            if ui
+                                .add(egui::DragValue::new(&mut oy).speed(0.5).range(-30.0..=30.0).prefix("Y:"))
+                                .changed()
+                            {
+                                props.shadow_offset_y_rel = oy / 1000.0;
+                                changed = true;
+                            }
+                        });
+                    }
+
+                    // Letter spacing & line height
+                    let mut ls = props.letter_spacing_rel * 1000.0;
+                    if ui
+                        .add(egui::Slider::new(&mut ls, -10.0..=40.0).text("Letter Spacing"))
+                        .changed()
+                    {
+                        props.letter_spacing_rel = ls / 1000.0;
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut props.line_height_mult, 0.8..=2.2)
+                                .text("Line Height")
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+
+                    // Entrance Text Animation Preset
+                    ui.horizontal(|ui| {
+                        ui.label("Animation:");
+                        egui::ComboBox::from_id_salt("text_anim_combo")
+                            .selected_text(props.animation.label())
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                for &anim in TextAnimationKind::ALL {
+                                    if ui
+                                        .selectable_value(&mut props.animation, anim, anim.label())
+                                        .clicked()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    if props.animation != TextAnimationKind::None {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut props.animation_duration, 0.1..=5.0)
+                                    .text("Anim Dur (s)")
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
                 }
                 ClipContent::Drawing(props) => {
                     ui.separator();
@@ -1511,7 +1719,8 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                     });
                 }
-                ClipContent::Audio { audio, .. } | ClipContent::Video { audio, .. } => {
+                ClipContent::Audio { asset_id, audio } | ClipContent::Video { asset_id, audio } => {
+                    let clip_asset_id = *asset_id;
                     ui.separator();
                     ui.label(egui::RichText::new("Audio Mix Properties").strong());
                     let local_t = (playhead - clip.start_time).clamp(0.0, clip.duration);
@@ -1567,6 +1776,13 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                     }
                     if ui
                         .add(egui::Slider::new(&mut audio.fade_out, 0.0..=5.0).text("Fade Out (s)"))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(&mut audio.auto_crossfade, "Equal-Power Auto-Crossfade")
+                        .on_hover_text("Automatically blends overlapping audio clips on the same track with an equal-power sin/cos curve")
                         .changed()
                     {
                         changed = true;
@@ -1672,6 +1888,108 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                             changed = true;
                         }
                     });
+
+                    // Smart Audio Tools: Loudness Normalization, Auto-Ducking, Beat Detection & Silence Trim
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new("Loudness, Auto-Duck, Beats & Silence")
+                            .small()
+                            .strong()
+                            .color(egui::Color32::from_rgb(130, 235, 175)),
+                    )
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        if let Some(abuf) = app.media_cache.audio.get(&clip_asset_id) {
+                            let stats = analyze_audio_loudness(
+                                abuf,
+                                clip.source_in,
+                                clip.source_in + clip.duration,
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Peak: {:.1} dBFS  |  Est: {:.1} LUFS",
+                                    stats.peak_db, stats.approx_lufs
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .small_button("Normalize -14 LUFS")
+                                    .on_hover_text("Set clip volume to streaming loudness standard (-14 LUFS)")
+                                    .clicked()
+                                {
+                                    audio.volume = compute_normalize_gain(stats, -14.0, false);
+                                    changed = true;
+                                }
+                                if ui
+                                    .small_button("Peak -1 dB")
+                                    .on_hover_text("Normalize peak level to -1.0 dBFS")
+                                    .clicked()
+                                {
+                                    audio.volume = compute_normalize_gain(stats, -1.0, true);
+                                    changed = true;
+                                }
+                            });
+                        }
+
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("Auto-Duck Under Track:").small());
+                        ui.horizontal_wrapped(|ui| {
+                            for tr in &app.project.tracks {
+                                let has_audio_clips = tr.clips.iter().any(|c| c.has_audio() && c.id != clip_id);
+                                if has_audio_clips
+                                    && ui
+                                        .small_button(format!("Duck: {}", tr.name))
+                                        .on_hover_text("Automatically generate smooth ducking keyframes (-12 dB) whenever this track speaks")
+                                        .clicked()
+                                {
+                                    auto_duck_track_req = Some(tr.id);
+                                }
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button("Detect Beats -> Markers")
+                                .on_hover_text("Detect rhythmic transients and drop timeline markers on every beat")
+                                .clicked()
+                            {
+                                detect_beats_requested = true;
+                            }
+                            if ui
+                                .small_button("Remove Silence")
+                                .on_hover_text("Split and ripple-delete silent pauses (< -38 dB for >= 0.45s)")
+                                .clicked()
+                            {
+                                trim_silence_requested = true;
+                            }
+                        });
+                    });
+                }
+                ClipContent::Adjustment => {
+                    ui.separator();
+                    ui.colored_label(
+                        egui::Color32::from_rgb(245, 200, 110),
+                        "Adjustment Layer — applies all Color Grading, Filters, Blend Mode & Masks above to every composited layer underneath it.",
+                    );
+                }
+                ClipContent::Compound(data) => {
+                    ui.separator();
+                    let nested_clips: usize = data.tracks.iter().map(|t| t.clips.len()).sum();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Compound Clip (Nested Sequence): {} track(s), {} clip(s), {:.2}s internal",
+                            data.tracks.len(),
+                            nested_clips,
+                            data.internal_duration
+                        ))
+                        .strong()
+                        .color(egui::Color32::from_rgb(135, 220, 255)),
+                    );
+                    if ui.button("Decompose Back Into Timeline Clips").clicked() {
+                        decompose_compound_requested = true;
+                    }
                 }
                 ClipContent::Image { .. } => {}
             }
@@ -1695,6 +2013,71 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if freeze_frame_requested {
         app.insert_freeze_frame_for_clip(clip_id, 2.0);
+    }
+    if detach_audio_requested {
+        app.detach_audio_selected(clip_id);
+    }
+    if decompose_compound_requested {
+        app.decompose_selected_compound(clip_id);
+    }
+    if let Some(dialogue_tid) = auto_duck_track_req {
+        app.push_undo();
+        let n = generate_auto_ducking_keyframes(
+            &mut app.project,
+            &app.media_cache,
+            clip_id,
+            dialogue_tid,
+            -12.0,
+            -32.0,
+            0.18,
+            0.40,
+        );
+        app.mark_dirty();
+        app.status_toast = if n > 0 {
+            format!("Auto-ducked music clip with {n} volume envelope keyframe(s).")
+        } else {
+            "No active dialogue above threshold found on selected track.".into()
+        };
+    }
+    if detect_beats_requested {
+        if let Some((c_start, c_src_in, c_dur, aid)) =
+            app.project.find_clip(clip_id).and_then(|(_, c)| {
+                let aid = match &c.content {
+                    ClipContent::Audio { asset_id, .. } | ClipContent::Video { asset_id, .. } => {
+                        *asset_id
+                    }
+                    _ => return None,
+                };
+                Some((c.start_time, c.source_in, c.duration, aid))
+            })
+        {
+            if let Some(abuf) = app.media_cache.audio.get(&aid) {
+                let beats = detect_audio_beats(abuf, c_src_in, c_dur, 0.55);
+                if !beats.is_empty() {
+                    app.push_undo();
+                    for (idx, b) in beats.iter().enumerate() {
+                        app.project.add_marker(
+                            c_start + *b,
+                            format!("Beat {}", idx + 1),
+                            Some([96, 178, 255]),
+                        );
+                    }
+                    app.status_toast = format!("Detected {} beat(s) and added timeline markers.", beats.len());
+                } else {
+                    app.status_toast = "No strong rhythmic beats detected in clip.".into();
+                }
+            }
+        }
+    }
+    if trim_silence_requested {
+        app.push_undo();
+        let removed = trim_silence_from_clip(&mut app.project, &app.media_cache, clip_id, -38.0, 0.45);
+        app.mark_dirty();
+        app.status_toast = if removed > 0 {
+            format!("Removed {removed} silent gap(s) via ripple split.")
+        } else {
+            "No silent gaps (< -38 dB for >= 0.45s) found.".into()
+        };
     }
     if delete_requested {
         app.push_undo();
@@ -1923,6 +2306,132 @@ fn show_video_effect_params(ui: &mut egui::Ui, effect: &mut VideoEffect) -> bool
                     }
                     ui.end_row();
                 });
+        }
+        VideoEffectParams::ColorWheels {
+            lift,
+            gamma,
+            gain,
+            master_lift,
+            master_gamma,
+            master_gain,
+            saturation,
+        } => {
+            ui.columns(3, |cols| {
+                if draw_color_wheel(&mut cols[0], ("wheel_lift", id_base), "Lift", lift) {
+                    changed = true;
+                }
+                if draw_color_wheel(&mut cols[1], ("wheel_gamma", id_base), "Gamma", gamma) {
+                    changed = true;
+                }
+                if draw_color_wheel(&mut cols[2], ("wheel_gain", id_base), "Gain", gain) {
+                    changed = true;
+                }
+            });
+            egui::Grid::new(("fx_cw_masters", id_base))
+                .num_columns(2)
+                .spacing([6.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new("Lift Y:").small());
+                    if ui.add(egui::Slider::new(master_lift, -0.5..=0.5).fixed_decimals(2)).changed() {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Gamma Y:").small());
+                    if ui.add(egui::Slider::new(master_gamma, -0.5..=0.5).fixed_decimals(2)).changed() {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Gain Y:").small());
+                    if ui.add(egui::Slider::new(master_gain, -0.5..=0.8).fixed_decimals(2)).changed() {
+                        changed = true;
+                    }
+                    ui.end_row();
+                    ui.label(egui::RichText::new("Saturation:").small());
+                    if ui.add(egui::Slider::new(saturation, 0.0..=2.0).fixed_decimals(2)).changed() {
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+        }
+        VideoEffectParams::RgbCurves {
+            luma,
+            red,
+            green,
+            blue,
+        } => {
+            let chan_id = ui.id().with(("curve_chan", id_base));
+            let mut active_chan: usize = ui.data_mut(|d| *d.get_temp_mut_or_default(chan_id));
+            ui.horizontal(|ui| {
+                for (i, lbl) in [(0, "Luma"), (1, "R"), (2, "G"), (3, "B")] {
+                    if ui.selectable_label(active_chan == i, lbl).clicked() {
+                        active_chan = i;
+                    }
+                }
+                if ui.small_button("S-Curve").clicked() {
+                    let s = [0.0, 0.18, 0.5, 0.82, 1.0];
+                    match active_chan {
+                        0 => *luma = s,
+                        1 => *red = s,
+                        2 => *green = s,
+                        _ => *blue = s,
+                    }
+                    changed = true;
+                }
+                if ui.small_button("Flat").clicked() {
+                    let flat = [0.0, 0.25, 0.5, 0.75, 1.0];
+                    match active_chan {
+                        0 => *luma = flat,
+                        1 => *red = flat,
+                        2 => *green = flat,
+                        _ => *blue = flat,
+                    }
+                    changed = true;
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(chan_id, active_chan));
+            let (pts, col) = match active_chan {
+                1 => (red, egui::Color32::from_rgb(245, 95, 95)),
+                2 => (green, egui::Color32::from_rgb(90, 235, 130)),
+                3 => (blue, egui::Color32::from_rgb(95, 165, 255)),
+                _ => (luma, egui::Color32::from_rgb(235, 238, 245)),
+            };
+            if draw_curve_editor(ui, ("curve_plot", id_base, active_chan), pts, col) {
+                changed = true;
+            }
+        }
+        VideoEffectParams::Lut3D { name, size, table } => {
+            ui.label(
+                egui::RichText::new(format!("Active LUT: {name} ({size}³)"))
+                    .small()
+                    .color(egui::Color32::from_rgb(155, 225, 255)),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for &preset in LutPreset::ALL {
+                    if ui.small_button(preset.label()).clicked() {
+                        let (n, sz, tbl) = preset.generate_lut(9);
+                        *name = n;
+                        *size = sz;
+                        *table = tbl;
+                        changed = true;
+                    }
+                }
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            if ui.small_button("Load .cube 3D LUT File...").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("3D LUT (.cube)", &["cube"])
+                    .pick_file()
+                {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        if let Ok((n, sz, tbl)) = parse_cube_lut(&text) {
+                            *name = n;
+                            *size = sz;
+                            *table = tbl;
+                            changed = true;
+                        }
+                    }
+                }
+            }
         }
         VideoEffectParams::Grayscale | VideoEffectParams::Sepia | VideoEffectParams::Invert => {}
         VideoEffectParams::ColorTint { color } => {
@@ -2731,4 +3240,311 @@ fn show_scene_group_inspector(app: &mut EditorApp, ui: &mut egui::Ui, group_id: 
         app.selected_scene_group = None;
         app.dirty_preview = true;
     }
+}
+
+/// Track Inspector for editing Track-Level Effect Stacks (applies to every clip on a Video track).
+fn show_track_inspector(app: &mut EditorApp, ui: &mut egui::Ui, track_id: TrackId) {
+    let Some(track_snapshot) = app
+        .project
+        .tracks
+        .iter()
+        .find(|t| t.id == track_id)
+        .cloned()
+    else {
+        app.selected_track = None;
+        return;
+    };
+    let mut track = track_snapshot;
+    let mut changed = false;
+    let mut add_fx: Option<VideoEffectKind> = None;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Track Inspector")
+                .strong()
+                .color(egui::Color32::from_rgb(135, 210, 255)),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Close").clicked() {
+                app.selected_track = None;
+            }
+        });
+    });
+    ui.separator();
+
+    ui.horizontal(|ui| {
+        ui.label("Name:");
+        if ui.text_edit_singleline(&mut track.name).changed() {
+            changed = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui.checkbox(&mut track.hidden, "Hidden").changed() {
+            changed = true;
+        }
+        if ui.checkbox(&mut track.muted, "Muted").changed() {
+            changed = true;
+        }
+        if ui.checkbox(&mut track.locked, "Locked").changed() {
+            changed = true;
+        }
+    });
+
+    if track.kind == TrackKind::Video {
+        ui.separator();
+        ui.label(
+            egui::RichText::new("Track-Level Video Effect Stack")
+                .strong()
+                .color(egui::Color32::from_rgb(255, 200, 105)),
+        );
+        ui.label(
+            egui::RichText::new("Effects here apply to the composited output of this entire track.")
+                .small()
+                .weak(),
+        );
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("add_track_fx_combo")
+                .selected_text("+ Add Track Effect...")
+                .width(175.0)
+                .show_ui(ui, |ui| {
+                    for &kind in VideoEffectKind::ALL {
+                        if ui.selectable_label(false, kind.label()).clicked() {
+                            add_fx = Some(kind);
+                        }
+                    }
+                });
+            if !track.effects.is_empty() && ui.small_button("Clear All").clicked() {
+                track.effects.clear();
+                changed = true;
+            }
+        });
+
+        ui.add_space(4.0);
+        let mut remove_idx = None;
+        let mut swap_req: Option<(usize, usize)> = None;
+        let fx_len = track.effects.len();
+
+        egui::ScrollArea::vertical()
+            .id_salt("track_fx_scroll")
+            .show(ui, |ui| {
+                for (idx, eff) in track.effects.iter_mut().enumerate() {
+                    egui::Frame::group(ui.style())
+                        .fill(egui::Color32::from_rgb(30, 34, 44))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut eff.enabled, "").changed() {
+                                    changed = true;
+                                }
+                                ui.label(egui::RichText::new(eff.label()).small().strong());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("X").clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                        if idx + 1 < fx_len && ui.small_button("v").clicked() {
+                                            swap_req = Some((idx, idx + 1));
+                                        }
+                                        if idx > 0 && ui.small_button("^").clicked() {
+                                            swap_req = Some((idx, idx - 1));
+                                        }
+                                    },
+                                );
+                            });
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut eff.mix, 0.0..=1.0)
+                                        .text("Mix")
+                                        .fixed_decimals(2),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if show_video_effect_params(ui, eff) {
+                                changed = true;
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+
+        if let Some((a, b)) = swap_req {
+            track.effects.swap(a, b);
+            changed = true;
+        }
+        if let Some(rm) = remove_idx {
+            track.effects.remove(rm);
+            changed = true;
+        }
+    }
+
+    if let Some(kind) = add_fx {
+        app.push_undo();
+        let eid = app.project.alloc_id();
+        track.effects.push(VideoEffect::new(eid, kind));
+        changed = true;
+    }
+
+    if changed {
+        if let Some(slot) = app.project.tracks.iter_mut().find(|t| t.id == track_id) {
+            *slot = track;
+        }
+        app.mark_dirty();
+    }
+}
+
+/// Interactive 2D circular color wheel widget for Lift / Gamma / Gain grading.
+fn draw_color_wheel(
+    ui: &mut egui::Ui,
+    id_salt: (&str, u64),
+    label: &str,
+    rgb: &mut [f32; 3],
+) -> bool {
+    let mut changed = false;
+    ui.vertical_centered(|ui| {
+        ui.label(egui::RichText::new(label).small().strong());
+        let diameter = 68.0_f32;
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(diameter, diameter),
+            egui::Sense::click_and_drag(),
+        );
+        let center = rect.center();
+        let radius = diameter * 0.45;
+        let p = ui.painter();
+
+        // Draw subtle chromatic wheel ring + dark center
+        p.circle_filled(center, radius, egui::Color32::from_rgb(24, 27, 36));
+        let ring_steps = 24usize;
+        for i in 0..ring_steps {
+            let a0 = (i as f32 / ring_steps as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / ring_steps as f32) * std::f32::consts::TAU;
+            let hue_r = (0.5 + 0.5 * a0.cos()) * 210.0 + 40.0;
+            let hue_g = (0.5 + 0.5 * (a0 - std::f32::consts::TAU / 3.0).cos()) * 210.0 + 40.0;
+            let hue_b = (0.5 + 0.5 * (a0 + std::f32::consts::TAU / 3.0).cos()) * 210.0 + 40.0;
+            let p0 = egui::pos2(center.x + radius * a0.cos(), center.y + radius * a0.sin());
+            let p1 = egui::pos2(center.x + radius * a1.cos(), center.y + radius * a1.sin());
+            p.line_segment(
+                [p0, p1],
+                egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(hue_r as u8, hue_g as u8, hue_b as u8)),
+            );
+        }
+        p.line_segment(
+            [egui::pos2(center.x - radius + 4.0, center.y), egui::pos2(center.x + radius - 4.0, center.y)],
+            egui::Stroke::new(0.7_f32, egui::Color32::from_rgba_unmultiplied(120, 130, 150, 80)),
+        );
+        p.line_segment(
+            [egui::pos2(center.x, center.y - radius + 4.0), egui::pos2(center.x, center.y + radius - 4.0)],
+            egui::Stroke::new(0.7_f32, egui::Color32::from_rgba_unmultiplied(120, 130, 150, 80)),
+        );
+
+        // Convert RGB offset -> 2D wheel vector (R at 0°, G at 120°, B at 240°)
+        let max_offset = 0.45_f32;
+        let wx = (rgb[0] - 0.5 * rgb[1] - 0.5 * rgb[2]) / max_offset;
+        let wy = (0.866 * (rgb[1] - rgb[2])) / max_offset;
+        let dot_pos = egui::pos2(
+            center.x + wx.clamp(-1.0, 1.0) * radius * 0.85,
+            center.y + wy.clamp(-1.0, 1.0) * radius * 0.85,
+        );
+        p.circle_filled(dot_pos, 4.5, egui::Color32::WHITE);
+        p.circle_stroke(dot_pos, 4.5, egui::Stroke::new(1.2_f32, egui::Color32::BLACK));
+
+        if resp.double_clicked() {
+            *rgb = [0.0, 0.0, 0.0];
+            changed = true;
+        } else if (resp.dragged() || resp.clicked()) && resp.interact_pointer_pos().is_some() {
+            let pos = resp.interact_pointer_pos().unwrap();
+            let mut dx = (pos.x - center.x) / (radius * 0.85);
+            let mut dy = (pos.y - center.y) / (radius * 0.85);
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 1.0 {
+                dx /= len;
+                dy /= len;
+            }
+            rgb[0] = (dx * max_offset).clamp(-0.5, 0.5);
+            rgb[1] = ((-0.5 * dx + 0.866 * dy) * max_offset).clamp(-0.5, 0.5);
+            rgb[2] = ((-0.5 * dx - 0.866 * dy) * max_offset).clamp(-0.5, 0.5);
+            changed = true;
+        }
+        let _ = id_salt;
+        if ui.small_button("Reset").clicked() {
+            *rgb = [0.0, 0.0, 0.0];
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// Interactive 5-point spline curve editor widget for Luma / R / G / B tone curves.
+fn draw_curve_editor(
+    ui: &mut egui::Ui,
+    id_salt: (&str, u64, usize),
+    pts: &mut [f32; 5],
+    stroke_col: egui::Color32,
+) -> bool {
+    let mut changed = false;
+    let size = egui::vec2(ui.available_width().min(220.0), 110.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0, egui::Color32::from_rgb(15, 17, 23));
+    p.rect_stroke(
+        rect,
+        3.0,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(55, 62, 78)),
+        egui::StrokeKind::Inside,
+    );
+    // Diagonal reference & quadrant grid
+    p.line_segment(
+        [egui::pos2(rect.min.x, rect.max.y), egui::pos2(rect.max.x, rect.min.y)],
+        egui::Stroke::new(0.8_f32, egui::Color32::from_rgba_unmultiplied(110, 120, 140, 80)),
+    );
+    for q in [0.25_f32, 0.5, 0.75] {
+        let x = rect.min.x + rect.width() * q;
+        let y = rect.min.y + rect.height() * q;
+        p.line_segment(
+            [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
+            egui::Stroke::new(0.6_f32, egui::Color32::from_rgba_unmultiplied(80, 90, 110, 55)),
+        );
+        p.line_segment(
+            [egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, y)],
+            egui::Stroke::new(0.6_f32, egui::Color32::from_rgba_unmultiplied(80, 90, 110, 55)),
+        );
+    }
+
+    // Drag nearest knot vertically
+    if (resp.dragged() || resp.clicked()) && resp.interact_pointer_pos().is_some() {
+        let pos = resp.interact_pointer_pos().unwrap();
+        let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+        let ny = (1.0 - (pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+        let nearest = (nx * 4.0).round().clamp(0.0, 4.0) as usize;
+        pts[nearest] = ny;
+        changed = true;
+    }
+    let _ = id_salt;
+
+    // Draw smooth evaluated spline
+    let samples = 48usize;
+    let curve_pts: Vec<egui::Pos2> = (0..=samples)
+        .map(|i| {
+            let x = i as f32 / samples as f32;
+            let y = eval_five_point_curve(pts, x);
+            egui::pos2(
+                rect.min.x + x * rect.width(),
+                rect.max.y - y * rect.height(),
+            )
+        })
+        .collect();
+    p.add(egui::Shape::line(curve_pts, egui::Stroke::new(1.8_f32, stroke_col)));
+
+    // Draw 5 draggable knot handles
+    for (i, &vy) in pts.iter().enumerate() {
+        let kx = rect.min.x + (i as f32 * 0.25) * rect.width();
+        let ky = rect.max.y - vy.clamp(0.0, 1.0) * rect.height();
+        p.circle_filled(egui::pos2(kx, ky), 4.0, stroke_col);
+        p.circle_stroke(egui::pos2(kx, ky), 4.0, egui::Stroke::new(1.0_f32, egui::Color32::BLACK));
+    }
+
+    changed
 }

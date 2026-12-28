@@ -73,9 +73,7 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
-use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -172,10 +170,13 @@ impl AudioBuffer {
         }
     }
 
-    pub fn duration(&self) -> f64 {
+    pub fn num_frames(&self) -> usize {
         let ch = self.channels.max(1) as usize;
-        let frames = self.samples.len() / ch;
-        frames as f64 / self.sample_rate.max(1) as f64
+        self.samples.len() / ch
+    }
+
+    pub fn duration(&self) -> f64 {
+        self.num_frames() as f64 / self.sample_rate.max(1) as f64
     }
 
     /// Samples stereo (left, right) at `time_sec` using linear interpolation.
@@ -247,12 +248,29 @@ impl FrameLru {
     }
 }
 
+/// Status of lightweight proxy generation for an asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyStatus {
+    None,
+    Generating,
+    Ready { width: u32, height: u32, frames: usize },
+    Failed(String),
+}
+
 pub struct MediaCache {
     pub images: HashMap<AssetId, Arc<RgbaFrame>>,
     pub audio: HashMap<AssetId, Arc<AudioBuffer>>,
     pub predecoded_videos: HashMap<AssetId, Arc<DecodedVideoFrames>>,
     /// Raw file bytes retained for in-memory/WASM assets so `.rve.zip` project bundling works everywhere.
     pub raw_asset_bytes: HashMap<AssetId, Vec<u8>>,
+    /// Lightweight downscaled proxy video frames for responsive scrubbing on heavy footage.
+    pub proxy_videos: Arc<Mutex<HashMap<AssetId, Arc<DecodedVideoFrames>>>>,
+    /// Lightweight downscaled proxy images.
+    pub proxy_images: Arc<Mutex<HashMap<AssetId, Arc<RgbaFrame>>>>,
+    /// Per-asset background proxy generation status.
+    pub proxy_status: Arc<Mutex<HashMap<AssetId, ProxyStatus>>>,
+    /// Cached miniature thumbnail strips for timeline filmstrips `(asset_id, count) -> frames`.
+    thumbnail_strips: Mutex<HashMap<(AssetId, usize), Vec<Arc<RgbaFrame>>>>,
     #[cfg(not(target_arch = "wasm32"))]
     ffmpeg_frame_cache: Mutex<FrameLru>,
     pub ffmpeg_path: Option<PathBuf>,
@@ -272,6 +290,10 @@ impl Clone for MediaCache {
             audio: self.audio.clone(),
             predecoded_videos: self.predecoded_videos.clone(),
             raw_asset_bytes: self.raw_asset_bytes.clone(),
+            proxy_videos: self.proxy_videos.clone(),
+            proxy_images: self.proxy_images.clone(),
+            proxy_status: self.proxy_status.clone(),
+            thumbnail_strips: Mutex::new(HashMap::new()),
             #[cfg(not(target_arch = "wasm32"))]
             ffmpeg_frame_cache: Mutex::new(FrameLru::new(120)),
             ffmpeg_path: self.ffmpeg_path.clone(),
@@ -287,6 +309,10 @@ impl MediaCache {
             audio: HashMap::new(),
             predecoded_videos: HashMap::new(),
             raw_asset_bytes: HashMap::new(),
+            proxy_videos: Arc::new(Mutex::new(HashMap::new())),
+            proxy_images: Arc::new(Mutex::new(HashMap::new())),
+            proxy_status: Arc::new(Mutex::new(HashMap::new())),
+            thumbnail_strips: Mutex::new(HashMap::new()),
             #[cfg(not(target_arch = "wasm32"))]
             ffmpeg_frame_cache: Mutex::new(FrameLru::new(120)),
             ffmpeg_path: find_executable("ffmpeg"),
@@ -1337,7 +1363,7 @@ impl MediaCache {
         (video, sticker, audio)
     }
 
-    /// Fetches a frame for an image or video asset at `source_time` seconds.
+    /// Fetches a full-resolution frame for an image or video asset at `source_time` seconds.
     pub fn get_visual_frame(
         &self,
         asset: &MediaAsset,
@@ -1345,17 +1371,61 @@ impl MediaCache {
         max_w: u32,
         max_h: u32,
     ) -> Option<Arc<RgbaFrame>> {
+        self.get_visual_frame_with_proxy(asset, source_time, max_w, max_h, false)
+    }
+
+    /// Fetches a frame for an image or video asset, optionally preferring lightweight proxy media for fast preview.
+    pub fn get_visual_frame_with_proxy(
+        &self,
+        asset: &MediaAsset,
+        source_time: f64,
+        max_w: u32,
+        max_h: u32,
+        use_proxy: bool,
+    ) -> Option<Arc<RgbaFrame>> {
+        if use_proxy {
+            if let Ok(pv) = self.proxy_videos.lock() {
+                if let Some(pre) = pv.get(&asset.id) {
+                    if !pre.frames.is_empty() {
+                        let idx = ((source_time.max(0.0) * pre.fps).floor() as usize)
+                            .min(pre.frames.len() - 1);
+                        return Some(pre.frames[idx].clone());
+                    }
+                }
+            }
+            if let Ok(pi) = self.proxy_images.lock() {
+                if let Some(img) = pi.get(&asset.id) {
+                    return Some(img.clone());
+                }
+            }
+        }
         match asset.kind {
             MediaKind::Image => self.images.get(&asset.id).cloned(),
             MediaKind::ProceduralDemo => match asset.procedural_tag.as_deref() {
                 Some("demo_bg") => {
-                    let w = max_w.clamp(160, 1280);
-                    let h = max_h.clamp(90, 720);
+                    let w = if use_proxy {
+                        max_w.clamp(160, 480)
+                    } else {
+                        max_w.clamp(160, 1280)
+                    };
+                    let h = if use_proxy {
+                        max_h.clamp(90, 270)
+                    } else {
+                        max_h.clamp(90, 720)
+                    };
                     Some(Arc::new(generate_demo_bg_frame(w, h, source_time)))
                 }
                 Some("demo_greenscreen") => {
-                    let w = max_w.clamp(160, 1280);
-                    let h = max_h.clamp(90, 720);
+                    let w = if use_proxy {
+                        max_w.clamp(160, 480)
+                    } else {
+                        max_w.clamp(160, 1280)
+                    };
+                    let h = if use_proxy {
+                        max_h.clamp(90, 270)
+                    } else {
+                        max_h.clamp(90, 720)
+                    };
                     Some(Arc::new(generate_greenscreen_demo_frame(w, h, source_time)))
                 }
                 Some("sticker_star") => self.images.get(&asset.id).cloned(),
@@ -1399,6 +1469,302 @@ impl MediaCache {
         }
     }
 
+    /// Fetches a linearly frame-blended video frame when `source_time` lies between adjacent source frames
+    /// (for smooth slow-motion and speed ramps).
+    pub fn get_visual_frame_blended(
+        &self,
+        asset: &MediaAsset,
+        source_time: f64,
+        max_w: u32,
+        max_h: u32,
+        use_proxy: bool,
+    ) -> Option<Arc<RgbaFrame>> {
+        if asset.kind != MediaKind::Video {
+            return self.get_visual_frame_with_proxy(asset, source_time, max_w, max_h, use_proxy);
+        }
+        let fps = if use_proxy {
+            self.proxy_videos
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&asset.id).map(|p| p.fps))
+                .unwrap_or_else(|| {
+                    self.predecoded_videos
+                        .get(&asset.id)
+                        .map(|p| p.fps)
+                        .unwrap_or(asset.fps)
+                })
+        } else {
+            self.predecoded_videos
+                .get(&asset.id)
+                .map(|p| p.fps)
+                .unwrap_or(asset.fps)
+        }
+        .max(1.0);
+
+        let exact = source_time.max(0.0) * fps;
+        let f0 = exact.floor();
+        let frac = (exact - f0) as f32;
+        let t0 = f0 / fps;
+        let frame0 = self.get_visual_frame_with_proxy(asset, t0, max_w, max_h, use_proxy)?;
+        if frac < 0.02 || frac > 0.98 {
+            return Some(frame0);
+        }
+        let t1 = (f0 + 1.0) / fps;
+        let Some(frame1) = self.get_visual_frame_with_proxy(asset, t1, max_w, max_h, use_proxy)
+        else {
+            return Some(frame0);
+        };
+        if frame0.width != frame1.width || frame0.height != frame1.height {
+            return Some(frame0);
+        }
+        Some(Arc::new(blend_rgba_frames(&frame0, &frame1, frac)))
+    }
+
+    /// Returns the current proxy generation status for `asset_id`.
+    pub fn get_proxy_status(&self, asset_id: AssetId) -> ProxyStatus {
+        self.proxy_status
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&asset_id).cloned())
+            .unwrap_or(ProxyStatus::None)
+    }
+
+    /// Generates a lightweight low-resolution proxy (max 480x270) synchronously for an asset.
+    pub fn generate_proxy_sync(&self, asset: &MediaAsset) -> Result<ProxyStatus> {
+        if asset.kind == MediaKind::Audio {
+            return Ok(ProxyStatus::None);
+        }
+        if let Ok(mut st) = self.proxy_status.lock() {
+            st.insert(asset.id, ProxyStatus::Generating);
+        }
+        let max_pw = 480u32;
+        let max_ph = 270u32;
+
+        // Pre-decoded videos: downscale existing frames cleanly
+        if let Some(pre) = self.predecoded_videos.get(&asset.id) {
+            if !pre.frames.is_empty() {
+                let (pw, ph) = fit_dimensions(pre.frames[0].width, pre.frames[0].height, max_pw, max_ph);
+                let step = if pre.frames.len() > 240 { 2 } else { 1 };
+                let proxy_fps = (pre.fps / step as f64).max(1.0);
+                let mut frames = Vec::with_capacity(pre.frames.len() / step + 1);
+                for f in pre.frames.iter().step_by(step) {
+                    frames.push(Arc::new(downscale_rgba_frame(f, pw, ph)));
+                }
+                let count = frames.len();
+                if let Ok(mut pv) = self.proxy_videos.lock() {
+                    pv.insert(
+                        asset.id,
+                        Arc::new(DecodedVideoFrames {
+                            fps: proxy_fps,
+                            frames,
+                        }),
+                    );
+                }
+                let status = ProxyStatus::Ready {
+                    width: pw,
+                    height: ph,
+                    frames: count,
+                };
+                if let Ok(mut st) = self.proxy_status.lock() {
+                    st.insert(asset.id, status.clone());
+                }
+                return Ok(status);
+            }
+        }
+
+        // Static images: downscale once
+        if let Some(img) = self.images.get(&asset.id) {
+            let (pw, ph) = fit_dimensions(img.width, img.height, max_pw, max_ph);
+            let small = Arc::new(downscale_rgba_frame(img, pw, ph));
+            if let Ok(mut pi) = self.proxy_images.lock() {
+                pi.insert(asset.id, small);
+            }
+            let status = ProxyStatus::Ready {
+                width: pw,
+                height: ph,
+                frames: 1,
+            };
+            if let Ok(mut st) = self.proxy_status.lock() {
+                st.insert(asset.id, status.clone());
+            }
+            return Ok(status);
+        }
+
+        // Procedural demo videos: pre-render lightweight proxy strip
+        if asset.kind == MediaKind::ProceduralDemo {
+            let (pw, ph) = fit_dimensions(asset.width.max(320), asset.height.max(180), max_pw, max_ph);
+            let proxy_fps = 12.0_f64;
+            let num_frames = ((asset.duration.max(0.5) * proxy_fps).ceil() as usize).clamp(1, 180);
+            let mut frames = Vec::with_capacity(num_frames);
+            for i in 0..num_frames {
+                let t = i as f64 / proxy_fps;
+                if let Some(f) = self.get_visual_frame_with_proxy(asset, t, pw, ph, false) {
+                    frames.push(Arc::new(downscale_rgba_frame(&f, pw, ph)));
+                }
+            }
+            let count = frames.len();
+            if let Ok(mut pv) = self.proxy_videos.lock() {
+                pv.insert(
+                    asset.id,
+                    Arc::new(DecodedVideoFrames {
+                        fps: proxy_fps,
+                        frames,
+                    }),
+                );
+            }
+            let status = ProxyStatus::Ready {
+                width: pw,
+                height: ph,
+                frames: count,
+            };
+            if let Ok(mut st) = self.proxy_status.lock() {
+                st.insert(asset.id, status.clone());
+            }
+            return Ok(status);
+        }
+
+        // Native FFmpeg-backed video: extract lightweight proxy stream in a single ffmpeg pass
+        #[cfg(not(target_arch = "wasm32"))]
+        if asset.kind == MediaKind::Video && asset.path.exists() {
+            if let Some(ffmpeg) = &self.ffmpeg_path {
+                let (pw, ph) = fit_dimensions(asset.width.max(320), asset.height.max(180), max_pw, max_ph);
+                let proxy_fps = asset.fps.clamp(6.0, 15.0);
+                let max_frames = 300usize;
+                let max_secs = (max_frames as f64 / proxy_fps).min(asset.duration.max(1.0));
+                let out = Command::new(ffmpeg)
+                    .args(["-v", "error", "-i"])
+                    .arg(&asset.path)
+                    .args([
+                        "-t",
+                        &format!("{max_secs:.3}"),
+                        "-vf",
+                        &format!("fps={proxy_fps:.2},scale={pw}:{ph}"),
+                        "-pix_fmt",
+                        "rgba",
+                        "-f",
+                        "rawvideo",
+                        "pipe:1",
+                    ])
+                    .output();
+                if let Ok(output) = out {
+                    if output.status.success() {
+                        let frame_bytes = (pw as usize) * (ph as usize) * 4;
+                        let mut frames = Vec::new();
+                        if frame_bytes > 0 {
+                            for chunk in output.stdout.chunks_exact(frame_bytes).take(max_frames) {
+                                frames.push(Arc::new(RgbaFrame {
+                                    width: pw,
+                                    height: ph,
+                                    data: chunk.to_vec(),
+                                }));
+                            }
+                        }
+                        if !frames.is_empty() {
+                            let count = frames.len();
+                            if let Ok(mut pv) = self.proxy_videos.lock() {
+                                pv.insert(
+                                    asset.id,
+                                    Arc::new(DecodedVideoFrames {
+                                        fps: proxy_fps,
+                                        frames,
+                                    }),
+                                );
+                            }
+                            let status = ProxyStatus::Ready {
+                                width: pw,
+                                height: ph,
+                                frames: count,
+                            };
+                            if let Ok(mut st) = self.proxy_status.lock() {
+                                st.insert(asset.id, status.clone());
+                            }
+                            return Ok(status);
+                        }
+                    }
+                }
+            }
+        }
+
+        let err_msg = format!("Proxy generation unavailable for '{}'", asset.name);
+        if let Ok(mut st) = self.proxy_status.lock() {
+            st.insert(asset.id, ProxyStatus::Failed(err_msg.clone()));
+        }
+        Err(anyhow!(err_msg))
+    }
+
+    /// Launches proxy generation asynchronously on a background thread (native) or inline (WASM).
+    pub fn start_proxy_generation_async(&self, asset: MediaAsset) {
+        if matches!(
+            self.get_proxy_status(asset.id),
+            ProxyStatus::Generating | ProxyStatus::Ready { .. }
+        ) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let cache_clone = self.clone();
+            std::thread::spawn(move || {
+                let _ = cache_clone.generate_proxy_sync(&asset);
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = self.generate_proxy_sync(&asset);
+        }
+    }
+
+    /// Clears generated proxies to reclaim memory.
+    pub fn clear_proxies(&self) {
+        if let Ok(mut pv) = self.proxy_videos.lock() {
+            pv.clear();
+        }
+        if let Ok(mut pi) = self.proxy_images.lock() {
+            pi.clear();
+        }
+        if let Ok(mut st) = self.proxy_status.lock() {
+            st.clear();
+        }
+    }
+
+    /// Returns a cached filmstrip of `count` miniature thumbnails (`thumb_w x thumb_h`) evenly sampled across `asset`.
+    pub fn get_thumbnail_strip(
+        &self,
+        asset: &MediaAsset,
+        count: usize,
+        thumb_w: u32,
+        thumb_h: u32,
+    ) -> Vec<Arc<RgbaFrame>> {
+        let count = count.clamp(1, 24);
+        if asset.kind == MediaKind::Audio {
+            return Vec::new();
+        }
+        if let Ok(guard) = self.thumbnail_strips.lock() {
+            if let Some(hit) = guard.get(&(asset.id, count)) {
+                return hit.clone();
+            }
+        }
+        let tw = thumb_w.clamp(16, 128);
+        let th = thumb_h.clamp(12, 96);
+        let mut strip = Vec::with_capacity(count);
+        let dur = asset.duration.max(0.1);
+        for i in 0..count {
+            let t = if count == 1 {
+                0.0
+            } else {
+                (i as f64 / count as f64) * dur
+            };
+            if let Some(frame) = self.get_visual_frame_with_proxy(asset, t, tw * 2, th * 2, true) {
+                strip.push(Arc::new(downscale_rgba_frame(&frame, tw, th)));
+            }
+        }
+        if !strip.is_empty() {
+            if let Ok(mut guard) = self.thumbnail_strips.lock() {
+                guard.insert((asset.id, count), strip.clone());
+            }
+        }
+        strip
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn decode_ffmpeg_frame(
         &self,
@@ -1440,7 +1806,6 @@ impl MediaCache {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if src_w == 0 || src_h == 0 {
         return (max_w.max(2), max_h.max(2));
@@ -2768,4 +3133,78 @@ pub fn import_project_bundle_bytes(bytes: &[u8]) -> Result<(crate::model::Projec
     }
 
     Ok((project, cache))
+}
+
+/// Fast bilinear downscale helper for proxy media and timeline filmstrip thumbnails.
+pub fn downscale_rgba_frame(src: &RgbaFrame, dst_w: u32, dst_h: u32) -> RgbaFrame {
+    let dst_w = dst_w.max(2);
+    let dst_h = dst_h.max(2);
+    if src.width == dst_w && src.height == dst_h {
+        return src.clone();
+    }
+    let sw = src.width.max(1) as usize;
+    let sh = src.height.max(1) as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut data = vec![0u8; dw * dh * 4];
+    let sx_step = sw as f32 / dw as f32;
+    let sy_step = sh as f32 / dh as f32;
+
+    for y in 0..dh {
+        let sy = ((y as f32 + 0.5) * sy_step - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - y0 as f32;
+        let row0 = y0 * sw * 4;
+        let row1 = y1 * sw * 4;
+        let drow = y * dw * 4;
+        for x in 0..dw {
+            let sx = ((x as f32 + 0.5) * sx_step - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx - x0 as f32;
+            let i00 = row0 + x0 * 4;
+            let i10 = row0 + x1 * 4;
+            let i01 = row1 + x0 * 4;
+            let i11 = row1 + x1 * 4;
+            let di = drow + x * 4;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            for c in 0..4 {
+                let v = src.data[i00 + c] as f32 * w00
+                    + src.data[i10 + c] as f32 * w10
+                    + src.data[i01 + c] as f32 * w01
+                    + src.data[i11 + c] as f32 * w11;
+                data[di + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    RgbaFrame {
+        width: dst_w,
+        height: dst_h,
+        data,
+    }
+}
+
+/// Linearly blends two same-sized RGBA frames (`t = 0.0` => `a`, `t = 1.0` => `b`).
+pub fn blend_rgba_frames(a: &RgbaFrame, b: &RgbaFrame, t: f32) -> RgbaFrame {
+    let t = t.clamp(0.0, 1.0);
+    if a.width != b.width || a.height != b.height || t <= 1e-4 {
+        return a.clone();
+    }
+    if t >= 0.999 {
+        return b.clone();
+    }
+    let inv = 1.0 - t;
+    let mut data = vec![0u8; a.data.len()];
+    for ((out, &pa), &pb) in data.iter_mut().zip(a.data.iter()).zip(b.data.iter()) {
+        *out = (pa as f32 * inv + pb as f32 * t).round().clamp(0.0, 255.0) as u8;
+    }
+    RgbaFrame {
+        width: a.width,
+        height: a.height,
+        data,
+    }
 }

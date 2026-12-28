@@ -1,8 +1,8 @@
 use crate::media::{MediaCache, RgbaFrame};
 use crate::model::{
     BlendMode, ChromaKeyFilter, Clip, ClipContent, ClipId, ClipMask, CropRect, DrawingProperties,
-    DrawingStroke, DrawingTool, MaskShape, Project, TextAlign, TextProperties, TrackKind,
-    Transform, TransitionKind,
+    DrawingStroke, DrawingTool, MaskShape, Project, TextAlign, TextAnimationKind, TextProperties,
+    Track, TrackKind, Transform, TransitionKind,
 };
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use std::collections::HashMap;
@@ -127,8 +127,7 @@ impl FontRegistry {
 }
 
 /// Renders a single composited RGBA8 frame at `timeline_time` in resolution `(out_w, out_h)`.
-/// Because all transforms, text sizes, and drawing coordinates are normalized, this scales cleanly
-/// to any export resolution (360p, 720p, 1080p, 4K, Vertical 9:16, Square, or Custom).
+/// Always uses full-resolution sources (for exports & crisp captures).
 pub fn render_frame(
     project: &Project,
     cache: &MediaCache,
@@ -137,21 +136,75 @@ pub fn render_frame(
     out_w: u32,
     out_h: u32,
 ) -> RgbaFrame {
+    render_frame_with_proxy(project, cache, fonts, timeline_time, out_w, out_h, false)
+}
+
+/// Renders a composited RGBA8 frame at `timeline_time`, optionally using lightweight proxy media for preview.
+pub fn render_frame_with_proxy(
+    project: &Project,
+    cache: &MediaCache,
+    fonts: &FontRegistry,
+    timeline_time: f64,
+    out_w: u32,
+    out_h: u32,
+    use_proxy: bool,
+) -> RgbaFrame {
     let out_w = out_w.max(2);
     let out_h = out_h.max(2);
     let mut canvas = RgbaFrame::new(out_w, out_h, project.background_color);
+    render_tracks_onto(
+        &mut canvas,
+        &project.tracks,
+        project,
+        cache,
+        fonts,
+        timeline_time,
+        out_w,
+        out_h,
+        use_proxy,
+        0,
+    );
+    canvas
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tracks_onto(
+    canvas: &mut RgbaFrame,
+    tracks: &[Track],
+    project: &Project,
+    cache: &MediaCache,
+    fonts: &FontRegistry,
+    timeline_time: f64,
+    out_w: u32,
+    out_h: u32,
+    use_proxy: bool,
+    depth: usize,
+) {
+    if depth > 6 {
+        return;
+    }
 
     // Composite Video tracks from lowest index (background) to highest index (foreground).
-    for track in &project.tracks {
+    for track in tracks {
         if track.kind != TrackKind::Video || project.is_track_effectively_hidden(track) {
             continue;
         }
+
+        let has_track_fx = track.has_active_effects();
+        let mut track_layer = if has_track_fx {
+            Some(RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]))
+        } else {
+            None
+        };
 
         // First identify any clips consumed as the outgoing "from" frame by a following
         // adjacent/overlapping clip's active transition_in so they aren't drawn twice.
         let mut consumed_as_from: Vec<ClipId> = Vec::new();
         for clip in &track.clips {
             if !clip.is_active_at(timeline_time) || !clip.is_visual() {
+                continue;
+            }
+            if matches!(clip.content, ClipContent::Adjustment) {
                 continue;
             }
             let (in_d, _) = clip.effective_transition_durations();
@@ -171,6 +224,19 @@ pub fn render_frame(
                 continue;
             }
 
+            // Adjustment layers grade/filter the current composited canvas directly
+            if matches!(clip.content, ClipContent::Adjustment) {
+                if let Some(tl) = track_layer.as_mut() {
+                    crate::effects::apply_video_effects(tl, &track.effects, timeline_time);
+                    composite_over_layer_mode(canvas, tl, BlendMode::Normal);
+                    *tl = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
+                }
+                apply_adjustment_clip(canvas, clip, timeline_time);
+                continue;
+            }
+
+            let target_canvas = track_layer.as_mut().unwrap_or(canvas);
+
             let local_time = (timeline_time - clip.start_time).max(0.0);
             let (in_d, out_d) = clip.effective_transition_durations();
 
@@ -187,6 +253,8 @@ pub fn render_frame(
                     timeline_time,
                     out_w,
                     out_h,
+                    use_proxy,
+                    depth,
                 );
                 if let Some(prev) = find_transition_predecessor(&track.clips, clip) {
                     let mut from_layer = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
@@ -199,9 +267,11 @@ pub fn render_frame(
                         timeline_time,
                         out_w,
                         out_h,
+                        use_proxy,
+                        depth,
                     );
                     composite_transition(
-                        &mut canvas,
+                        target_canvas,
                         Some(&from_layer),
                         Some(&to_layer),
                         clip.transition_in.kind,
@@ -209,7 +279,7 @@ pub fn render_frame(
                     );
                 } else {
                     composite_transition(
-                        &mut canvas,
+                        target_canvas,
                         None,
                         Some(&to_layer),
                         clip.transition_in.kind,
@@ -217,7 +287,8 @@ pub fn render_frame(
                     );
                 }
             } else if out_d > 1e-4 && local_time > clip.duration - out_d {
-                let raw_p = ((local_time - (clip.duration - out_d)) / out_d).clamp(0.0, 1.0) as f32;
+                let raw_p =
+                    ((local_time - (clip.duration - out_d)) / out_d).clamp(0.0, 1.0) as f32;
                 let p = clip.transition_out.easing.apply(raw_p);
                 let mut from_layer = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
                 render_clip_onto(
@@ -229,9 +300,11 @@ pub fn render_frame(
                     timeline_time,
                     out_w,
                     out_h,
+                    use_proxy,
+                    depth,
                 );
                 composite_transition(
-                    &mut canvas,
+                    target_canvas,
                     Some(&from_layer),
                     None,
                     clip.transition_out.kind,
@@ -239,7 +312,7 @@ pub fn render_frame(
                 );
             } else {
                 render_clip_onto(
-                    &mut canvas,
+                    target_canvas,
                     project,
                     cache,
                     fonts,
@@ -247,12 +320,60 @@ pub fn render_frame(
                     timeline_time,
                     out_w,
                     out_h,
+                    use_proxy,
+                    depth,
                 );
             }
         }
+
+        if let Some(mut tl) = track_layer {
+            crate::effects::apply_video_effects(&mut tl, &track.effects, timeline_time);
+            composite_over_layer_mode(canvas, &tl, BlendMode::Normal);
+        }
+    }
+}
+
+/// Applies an Adjustment Layer clip to all pixels already composited on `canvas`.
+fn apply_adjustment_clip(canvas: &mut RgbaFrame, clip: &Clip, timeline_time: f64) {
+    let local_time = (timeline_time - clip.start_time).clamp(0.0, clip.duration.max(0.0));
+    let transform = clip.evaluate_transform(clip.start_time + local_time);
+    let mut opacity = transform.opacity.clamp(0.0, 1.0);
+    // Respect fade-in/out transitions as opacity ramps on adjustment layers
+    let (in_d, out_d) = clip.effective_transition_durations();
+    if in_d > 1e-4 && local_time < in_d {
+        let p = clip
+            .transition_in
+            .easing
+            .apply((local_time / in_d).clamp(0.0, 1.0) as f32);
+        opacity *= p;
+    } else if out_d > 1e-4 && local_time > clip.duration - out_d {
+        let p = clip
+            .transition_out
+            .easing
+            .apply(((local_time - (clip.duration - out_d)) / out_d).clamp(0.0, 1.0) as f32);
+        opacity *= 1.0 - p;
+    }
+    if opacity <= 0.001 || (!clip.has_active_effects() && clip.blend_mode == BlendMode::Normal) {
+        return;
     }
 
-    canvas
+    let mut graded = canvas.clone();
+    if clip.has_active_effects() {
+        crate::effects::apply_video_effects(&mut graded, &clip.effects, local_time);
+    }
+    if clip.crop.is_active() || clip.mask.is_active() {
+        graded = apply_crop_and_mask(&graded, &clip.crop, &clip.mask);
+    }
+    if opacity < 0.999 {
+        for px in graded.data.chunks_exact_mut(4) {
+            px[3] = (px[3] as f32 * opacity).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    if clip.blend_mode == BlendMode::Normal && !clip.crop.is_active() && !clip.mask.is_active() && opacity >= 0.999 {
+        *canvas = graded;
+    } else {
+        composite_over_layer_mode(canvas, &graded, clip.blend_mode);
+    }
 }
 
 fn find_transition_predecessor<'a>(clips: &'a [Clip], incoming: &Clip) -> Option<&'a Clip> {
@@ -261,6 +382,7 @@ fn find_transition_predecessor<'a>(clips: &'a [Clip], incoming: &Clip) -> Option
         .filter(|c| {
             c.id != incoming.id
                 && c.is_visual()
+                && !matches!(c.content, ClipContent::Adjustment)
                 && c.start_time < incoming.start_time
                 && ((incoming.start_time - c.end_time()).abs() <= 0.06
                     || c.end_time() > incoming.start_time)
@@ -272,6 +394,7 @@ fn find_transition_predecessor<'a>(clips: &'a [Clip], incoming: &Clip) -> Option
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_clip_onto(
     dst: &mut RgbaFrame,
     project: &Project,
@@ -281,6 +404,8 @@ fn render_clip_onto(
     timeline_time: f64,
     out_w: u32,
     out_h: u32,
+    use_proxy: bool,
+    depth: usize,
 ) {
     let local_time = (timeline_time - clip.start_time).clamp(0.0, clip.duration.max(0.0));
     let transform = clip.evaluate_transform(clip.start_time + local_time);
@@ -292,7 +417,12 @@ fn render_clip_onto(
         ClipContent::Video { asset_id, .. } | ClipContent::Image { asset_id } => {
             if let Some(asset) = project.get_asset(*asset_id) {
                 let source_time = clip.source_time_at(timeline_time, asset.duration);
-                if let Some(src) = cache.get_visual_frame(asset, source_time, out_w, out_h) {
+                let frame_opt = if clip.frame_blending && matches!(clip.content, ClipContent::Video { .. }) {
+                    cache.get_visual_frame_blended(asset, source_time, out_w, out_h, use_proxy)
+                } else {
+                    cache.get_visual_frame_with_proxy(asset, source_time, out_w, out_h, use_proxy)
+                };
+                if let Some(src) = frame_opt {
                     let has_chroma = clip.chroma_key.enabled;
                     let has_effects = clip.has_active_effects();
                     let has_crop_mask = clip.crop.is_active() || clip.mask.is_active();
@@ -320,14 +450,25 @@ fn render_clip_onto(
             }
         }
         ClipContent::Text(props) => {
-            if let Some(mut text_frame) = rasterize_text(props, fonts, out_w, out_h) {
+            if let Some((mut text_frame, anim_t)) =
+                rasterize_text_animated(props, fonts, out_w, out_h, local_time, clip.duration)
+            {
+                let mut eff_transform = transform;
+                eff_transform.x += anim_t.dx;
+                eff_transform.y += anim_t.dy;
+                eff_transform.scale_x *= anim_t.scale;
+                eff_transform.scale_y *= anim_t.scale;
+                eff_transform.opacity *= anim_t.opacity;
+                if eff_transform.opacity <= 0.001 {
+                    return;
+                }
                 if clip.has_active_effects() {
                     crate::effects::apply_video_effects(&mut text_frame, &clip.effects, local_time);
                 }
                 if clip.crop.is_active() || clip.mask.is_active() {
                     text_frame = apply_crop_and_mask(&text_frame, &clip.crop, &clip.mask);
                 }
-                composite_text_or_overlay(dst, &text_frame, &transform, clip.blend_mode);
+                composite_text_or_overlay(dst, &text_frame, &eff_transform, clip.blend_mode);
             }
         }
         ClipContent::Drawing(props) => {
@@ -355,7 +496,33 @@ fn render_clip_onto(
                 rasterize_drawing(dst, props, local_time, clip.duration, transform.opacity);
             }
         }
-        ClipContent::Audio { .. } => {}
+        ClipContent::Compound(data) => {
+            let nested_t = clip.source_time_at(timeline_time, data.internal_duration);
+            let mut nested_canvas = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
+            render_tracks_onto(
+                &mut nested_canvas,
+                &data.tracks,
+                project,
+                cache,
+                fonts,
+                nested_t,
+                out_w,
+                out_h,
+                use_proxy,
+                depth + 1,
+            );
+            if clip.chroma_key.enabled {
+                nested_canvas = apply_chroma_key(&nested_canvas, &clip.chroma_key);
+            }
+            if clip.has_active_effects() {
+                crate::effects::apply_video_effects(&mut nested_canvas, &clip.effects, local_time);
+            }
+            if clip.crop.is_active() || clip.mask.is_active() {
+                nested_canvas = apply_crop_and_mask(&nested_canvas, &clip.crop, &clip.mask);
+            }
+            composite_transformed_frame(dst, &nested_canvas, &transform, clip.blend_mode);
+        }
+        ClipContent::Adjustment | ClipContent::Audio { .. } => {}
     }
 }
 
@@ -1368,60 +1535,167 @@ fn blend_pixel_mode(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: f32, mode: Blend
     dst[3] = (out_a * 255.0).clamp(0.0, 255.0) as u8;
 }
 
-/// Rasterizes multiline text with optional outline & background box using `ab_glyph`.
+struct TextAnimOffset {
+    dx: f32,
+    dy: f32,
+    scale: f32,
+    opacity: f32,
+}
+
+impl Default for TextAnimOffset {
+    fn default() -> Self {
+        Self {
+            dx: 0.0,
+            dy: 0.0,
+            scale: 1.0,
+            opacity: 1.0,
+        }
+    }
+}
+
+/// Rasterizes multiline text with optional drop shadow, outline, background box, letter spacing,
+/// line height, and static full reveal using `ab_glyph`.
 pub fn rasterize_text(
     props: &TextProperties,
     fonts: &FontRegistry,
     canvas_w: u32,
     canvas_h: u32,
 ) -> Option<RgbaFrame> {
+    rasterize_text_animated(props, fonts, canvas_w, canvas_h, 9999.0, 9999.0).map(|(f, _)| f)
+}
+
+/// Rasterizes multiline text with entrance animation at `local_time` inside `clip_duration`.
+fn rasterize_text_animated(
+    props: &TextProperties,
+    fonts: &FontRegistry,
+    canvas_w: u32,
+    canvas_h: u32,
+    local_time: f64,
+    clip_duration: f64,
+) -> Option<(RgbaFrame, TextAnimOffset)> {
     if props.text.trim().is_empty() {
         return None;
     }
+
+    let anim_dur = props
+        .animation_duration
+        .clamp(0.05, clip_duration.max(0.05));
+    let raw_p = (local_time / anim_dur).clamp(0.0, 1.0) as f32;
+    let ease_out = 1.0 - (1.0 - raw_p) * (1.0 - raw_p);
+
+    let mut anim = TextAnimOffset::default();
+    let display_text: String = match props.animation {
+        TextAnimationKind::None => props.text.clone(),
+        TextAnimationKind::Typewriter => {
+            let total_chars = props.text.chars().count();
+            let show_n = ((total_chars as f32) * raw_p).ceil() as usize;
+            if show_n == 0 {
+                return None;
+            }
+            props.text.chars().take(show_n).collect()
+        }
+        TextAnimationKind::WordByWord => {
+            let words: Vec<&str> = props.text.split_inclusive(|c: char| c.is_whitespace()).collect();
+            let total_w = words.len().max(1);
+            let show_w = ((total_w as f32) * raw_p).ceil() as usize;
+            if show_w == 0 {
+                return None;
+            }
+            words.into_iter().take(show_w).collect()
+        }
+        TextAnimationKind::FadeIn => {
+            anim.opacity = ease_out;
+            props.text.clone()
+        }
+        TextAnimationKind::SlideUp => {
+            anim.dy = (1.0 - ease_out) * 0.06;
+            anim.opacity = ease_out;
+            props.text.clone()
+        }
+        TextAnimationKind::PopScale => {
+            // Smooth elastic overshoot: 0.35 -> 1.08 -> 1.0
+            let s = if raw_p < 0.7 {
+                let u = raw_p / 0.7;
+                0.35 + (1.08 - 0.35) * (1.0 - (1.0 - u) * (1.0 - u))
+            } else {
+                let u = (raw_p - 0.7) / 0.3;
+                1.08 - 0.08 * u
+            };
+            anim.scale = s.max(0.05);
+            anim.opacity = (raw_p * 3.0).clamp(0.0, 1.0);
+            props.text.clone()
+        }
+    };
+
+    if display_text.trim().is_empty() {
+        return None;
+    }
+
     let font = fonts.get(&props.font_name)?;
     let font_px = (props.font_size_rel * canvas_h as f32).clamp(8.0, canvas_h as f32 * 0.8);
     let scale = PxScale::from(font_px);
     let scaled = font.as_scaled(scale);
 
-    let line_height = (scaled.ascent() - scaled.descent() + scaled.line_gap()).max(font_px);
-    let lines: Vec<&str> = props.text.lines().collect();
+    let base_lh = (scaled.ascent() - scaled.descent() + scaled.line_gap()).max(font_px);
+    let line_height = (base_lh * props.line_height_mult.clamp(0.7, 2.5)).max(font_px * 0.7);
+    let letter_spacing_px = props.letter_spacing_rel.clamp(-0.02, 0.08) * canvas_h as f32;
+
+    // Measure full text lines for stable layout during Typewriter/WordByWord
+    let layout_lines: Vec<&str> = props.text.lines().collect();
+    let lines: Vec<&str> = display_text.lines().collect();
     if lines.is_empty() {
         return None;
     }
 
-    // Measure each line width
-    let mut line_widths = Vec::with_capacity(lines.len());
-    let mut max_line_w = 1.0_f32;
-    for line in &lines {
+    let measure_line = |line: &str| -> f32 {
         let mut x = 0.0_f32;
         let mut prev = None;
         for ch in line.chars() {
             let gid = font.glyph_id(ch);
             if let Some(p) = prev {
-                x += scaled.kern(p, gid);
+                x += scaled.kern(p, gid) + letter_spacing_px;
             }
             x += scaled.h_advance(gid);
             prev = Some(gid);
         }
-        max_line_w = max_line_w.max(x);
-        line_widths.push(x);
+        x.max(0.0)
+    };
+
+    let mut max_line_w = 1.0_f32;
+    for l in &layout_lines {
+        max_line_w = max_line_w.max(measure_line(l));
     }
+    let line_widths: Vec<f32> = lines.iter().map(|l| measure_line(l)).collect();
+    let layout_line_count = layout_lines.len().max(lines.len());
 
     let outline_px = if props.outline_enabled {
-        (props.outline_width_rel * canvas_h as f32).clamp(1.0, 14.0).round() as i32
+        (props.outline_width_rel * canvas_h as f32)
+            .clamp(1.0, 14.0)
+            .round() as i32
     } else {
         0
     };
-    let pad = if props.bg_enabled {
-        (props.bg_padding_rel * canvas_h as f32).max(4.0)
+    let shadow_dx = if props.shadow_enabled {
+        (props.shadow_offset_x_rel * canvas_h as f32).round() as i32
     } else {
-        (outline_px as f32) + 4.0
+        0
+    };
+    let shadow_dy = if props.shadow_enabled {
+        (props.shadow_offset_y_rel * canvas_h as f32).round() as i32
+    } else {
+        0
+    };
+    let extra_pad = shadow_dx.abs().max(shadow_dy.abs()) as f32;
+    let pad = if props.bg_enabled {
+        (props.bg_padding_rel * canvas_h as f32).max(4.0) + extra_pad * 0.5
+    } else {
+        (outline_px as f32) + 4.0 + extra_pad
     };
 
     let total_w = (max_line_w + pad * 2.0)
         .ceil()
         .clamp(4.0, (canvas_w as f32 * 2.0).max(64.0)) as u32;
-    let total_h = (line_height * lines.len() as f32 + pad * 2.0)
+    let total_h = (line_height * layout_line_count as f32 + pad * 2.0)
         .ceil()
         .clamp(4.0, (canvas_h as f32 * 2.0).max(64.0)) as u32;
 
@@ -1432,7 +1706,7 @@ pub fn rasterize_text(
     };
     let mut frame = RgbaFrame::new(total_w, total_h, bg);
 
-    // Build alpha coverage mask first so outline & fill composite crisply
+    // Build alpha coverage mask first so shadow, outline & fill composite crisply
     let mut mask = vec![0.0_f32; (total_w as usize) * (total_h as usize)];
 
     for (line_idx, line) in lines.iter().enumerate() {
@@ -1449,7 +1723,7 @@ pub fn rasterize_text(
         for ch in line.chars() {
             let gid = font.glyph_id(ch);
             if let Some(p) = prev {
-                cursor_x += scaled.kern(p, gid);
+                cursor_x += scaled.kern(p, gid) + letter_spacing_px;
             }
             let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, baseline_y));
             if let Some(outlined) = font.outline_glyph(glyph) {
@@ -1467,6 +1741,34 @@ pub fn rasterize_text(
             }
             cursor_x += scaled.h_advance(gid);
             prev = Some(gid);
+        }
+    }
+
+    // Draw soft drop shadow behind glyphs if enabled
+    if props.shadow_enabled {
+        let sa = props.shadow_color[3] as f32 / 255.0;
+        for y in 0..total_h as i32 {
+            let sy = y - shadow_dy;
+            if sy < 0 || sy >= total_h as i32 {
+                continue;
+            }
+            for x in 0..total_w as i32 {
+                let sx = x - shadow_dx;
+                if sx < 0 || sx >= total_w as i32 {
+                    continue;
+                }
+                let cov = mask[(sy as usize) * (total_w as usize) + (sx as usize)];
+                if cov > 0.01 {
+                    let idx = ((y as usize) * (total_w as usize) + (x as usize)) * 4;
+                    blend_pixel(
+                        &mut frame.data[idx..idx + 4],
+                        props.shadow_color[0],
+                        props.shadow_color[1],
+                        props.shadow_color[2],
+                        cov * sa,
+                    );
+                }
+            }
         }
     }
 
@@ -1530,7 +1832,7 @@ pub fn rasterize_text(
         }
     }
 
-    Some(frame)
+    Some((frame, anim))
 }
 
 /// Rasterizes all drawing strokes in a DrawingProperties overlay onto `canvas`.

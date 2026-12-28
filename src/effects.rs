@@ -46,6 +46,34 @@ pub fn apply_single_effect(frame: &mut RgbaFrame, effect: &VideoEffect, local_ti
         VideoEffectParams::RgbChannels { red, green, blue } => {
             apply_rgb_channels(frame, *red, *green, *blue, mix)
         }
+        VideoEffectParams::ColorWheels {
+            lift,
+            gamma,
+            gain,
+            master_lift,
+            master_gamma,
+            master_gain,
+            saturation,
+        } => apply_color_wheels(
+            frame,
+            *lift,
+            *gamma,
+            *gain,
+            *master_lift,
+            *master_gamma,
+            *master_gain,
+            *saturation,
+            mix,
+        ),
+        VideoEffectParams::RgbCurves {
+            luma,
+            red,
+            green,
+            blue,
+        } => apply_rgb_curves(frame, *luma, *red, *green, *blue, mix),
+        VideoEffectParams::Lut3D { size, table, .. } => {
+            apply_lut_3d(frame, *size, table, mix)
+        }
         VideoEffectParams::Grayscale => apply_grayscale(frame, mix),
         VideoEffectParams::Sepia => apply_sepia(frame, mix),
         VideoEffectParams::Invert => apply_invert(frame, mix),
@@ -1417,4 +1445,246 @@ fn apply_fisheye(frame: &mut RgbaFrame, strength: f32, mix: f32) {
     }
 
     blend_buffers(&mut frame.data, &out, mix);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_color_wheels(
+    frame: &mut RgbaFrame,
+    lift: [f32; 3],
+    gamma: [f32; 3],
+    gain: [f32; 3],
+    master_lift: f32,
+    master_gamma: f32,
+    master_gain: f32,
+    saturation: f32,
+    mix: f32,
+) {
+    let lift_c = [
+        (lift[0] + master_lift).clamp(-0.8, 0.8),
+        (lift[1] + master_lift).clamp(-0.8, 0.8),
+        (lift[2] + master_lift).clamp(-0.8, 0.8),
+    ];
+    let gain_c = [
+        (1.0 + gain[0] + master_gain).clamp(0.1, 3.0),
+        (1.0 + gain[1] + master_gain).clamp(0.1, 3.0),
+        (1.0 + gain[2] + master_gain).clamp(0.1, 3.0),
+    ];
+    let gamma_pow = [
+        (1.0 / (1.0 + (gamma[0] + master_gamma).clamp(-0.75, 1.5))).clamp(0.25, 4.0),
+        (1.0 / (1.0 + (gamma[1] + master_gamma).clamp(-0.75, 1.5))).clamp(0.25, 4.0),
+        (1.0 / (1.0 + (gamma[2] + master_gamma).clamp(-0.75, 1.5))).clamp(0.25, 4.0),
+    ];
+    let sat = saturation.clamp(0.0, 2.5);
+
+    for px in frame.data.chunks_exact_mut(4) {
+        if px[3] == 0 {
+            continue;
+        }
+        let mut c = [
+            px[0] as f32 / 255.0,
+            px[1] as f32 / 255.0,
+            px[2] as f32 / 255.0,
+        ];
+        for i in 0..3 {
+            let v = (c[i] * gain_c[i] + lift_c[i] * (1.0 - c[i])).clamp(0.0, 1.0);
+            c[i] = v.powf(gamma_pow[i]).clamp(0.0, 1.0);
+        }
+        if (sat - 1.0).abs() > 1e-3 {
+            let y = luma(c[0], c[1], c[2]);
+            c[0] = (y + (c[0] - y) * sat).clamp(0.0, 1.0);
+            c[1] = (y + (c[1] - y) * sat).clamp(0.0, 1.0);
+            c[2] = (y + (c[2] - y) * sat).clamp(0.0, 1.0);
+        }
+        mix_rgb(px, c[0], c[1], c[2], mix);
+    }
+}
+
+/// Evaluates a 5-point Catmull-Rom tone curve at `x` in `0.0..=1.0` where knots are at `0, 0.25, 0.5, 0.75, 1.0`.
+pub fn eval_five_point_curve(pts: &[f32; 5], x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    let scaled = x * 4.0;
+    let idx = (scaled.floor() as usize).min(3);
+    let t = (scaled - idx as f32).clamp(0.0, 1.0);
+    let p0 = pts[idx.saturating_sub(1)];
+    let p1 = pts[idx];
+    let p2 = pts[idx + 1];
+    let p3 = pts[(idx + 2).min(4)];
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let v = 0.5
+        * ((2.0 * p1)
+            + (-p0 + p2) * t
+            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+    v.clamp(0.0, 1.0)
+}
+
+fn build_curve_lut(pts: &[f32; 5]) -> [f32; 256] {
+    let mut lut = [0.0_f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = eval_five_point_curve(pts, i as f32 / 255.0);
+    }
+    lut
+}
+
+fn apply_rgb_curves(
+    frame: &mut RgbaFrame,
+    luma_pts: [f32; 5],
+    red_pts: [f32; 5],
+    green_pts: [f32; 5],
+    blue_pts: [f32; 5],
+    mix: f32,
+) {
+    let luma_lut = build_curve_lut(&luma_pts);
+    let r_lut = build_curve_lut(&red_pts);
+    let g_lut = build_curve_lut(&green_pts);
+    let b_lut = build_curve_lut(&blue_pts);
+
+    for px in frame.data.chunks_exact_mut(4) {
+        if px[3] == 0 {
+            continue;
+        }
+        let r1 = (luma_lut[px[0] as usize] * 255.0).round().clamp(0.0, 255.0) as usize;
+        let g1 = (luma_lut[px[1] as usize] * 255.0).round().clamp(0.0, 255.0) as usize;
+        let b1 = (luma_lut[px[2] as usize] * 255.0).round().clamp(0.0, 255.0) as usize;
+        let nr = r_lut[r1];
+        let ng = g_lut[g1];
+        let nb = b_lut[b1];
+        mix_rgb(px, nr, ng, nb, mix);
+    }
+}
+
+/// Applies a 3D LUT with trilinear interpolation (standard `.cube` order: R fastest, G middle, B slowest).
+fn apply_lut_3d(frame: &mut RgbaFrame, size: usize, table: &[[f32; 3]], mix: f32) {
+    if size < 2 || table.len() != size * size * size {
+        return;
+    }
+    let max_idx = (size - 1) as f32;
+    let s = size;
+    let s2 = size * size;
+
+    let sample = |ri: usize, gi: usize, bi: usize| -> [f32; 3] {
+        table[bi * s2 + gi * s + ri]
+    };
+
+    for px in frame.data.chunks_exact_mut(4) {
+        if px[3] == 0 {
+            continue;
+        }
+        let rf = (px[0] as f32 / 255.0) * max_idx;
+        let gf = (px[1] as f32 / 255.0) * max_idx;
+        let bf = (px[2] as f32 / 255.0) * max_idx;
+
+        let r0 = (rf.floor() as usize).min(size - 1);
+        let g0 = (gf.floor() as usize).min(size - 1);
+        let b0 = (bf.floor() as usize).min(size - 1);
+        let r1 = (r0 + 1).min(size - 1);
+        let g1 = (g0 + 1).min(size - 1);
+        let b1 = (b0 + 1).min(size - 1);
+
+        let dr = rf - r0 as f32;
+        let dg = gf - g0 as f32;
+        let db = bf - b0 as f32;
+
+        let c000 = sample(r0, g0, b0);
+        let c100 = sample(r1, g0, b0);
+        let c010 = sample(r0, g1, b0);
+        let c110 = sample(r1, g1, b0);
+        let c001 = sample(r0, g0, b1);
+        let c101 = sample(r1, g0, b1);
+        let c011 = sample(r0, g1, b1);
+        let c111 = sample(r1, g1, b1);
+
+        let mut out = [0.0_f32; 3];
+        for ch in 0..3 {
+            let c00 = c000[ch] + (c100[ch] - c000[ch]) * dr;
+            let c10 = c010[ch] + (c110[ch] - c010[ch]) * dr;
+            let c01 = c001[ch] + (c101[ch] - c001[ch]) * dr;
+            let c11 = c011[ch] + (c111[ch] - c011[ch]) * dr;
+            let c0 = c00 + (c10 - c00) * dg;
+            let c1 = c01 + (c11 - c01) * dg;
+            out[ch] = (c0 + (c1 - c0) * db).clamp(0.0, 1.0);
+        }
+        mix_rgb(px, out[0], out[1], out[2], mix);
+    }
+}
+
+/// Real-time color analysis scopes computed from a composited preview frame.
+#[derive(Debug, Clone)]
+pub struct VideoScopes {
+    pub hist_r: [u32; 256],
+    pub hist_g: [u32; 256],
+    pub hist_b: [u32; 256],
+    pub hist_luma: [u32; 256],
+    /// Luma waveform monitor (`waveform_w x waveform_h`, row 0 = top/brightest).
+    pub waveform: Vec<u16>,
+    pub waveform_w: usize,
+    pub waveform_h: usize,
+    /// Cb/Cr vectorscope (`vector_size x vector_size`, x = Cb, y = -Cr).
+    pub vectorscope: Vec<u16>,
+    pub vector_size: usize,
+}
+
+impl Default for VideoScopes {
+    fn default() -> Self {
+        Self {
+            hist_r: [0; 256],
+            hist_g: [0; 256],
+            hist_b: [0; 256],
+            hist_luma: [0; 256],
+            waveform: vec![0; 64 * 48],
+            waveform_w: 64,
+            waveform_h: 48,
+            vectorscope: vec![0; 64 * 64],
+            vector_size: 64,
+        }
+    }
+}
+
+/// Computes Histogram, Luma Waveform, and Cb/Cr Vectorscope from `frame` (subsampled for 60fps UI).
+pub fn compute_video_scopes(frame: &RgbaFrame) -> VideoScopes {
+    let mut scopes = VideoScopes::default();
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w == 0 || h == 0 {
+        return scopes;
+    }
+    let step_x = (w / 160).max(1);
+    let step_y = (h / 120).max(1);
+    let wf_w = scopes.waveform_w;
+    let wf_h = scopes.waveform_h;
+    let vs = scopes.vector_size;
+
+    for y in (0..h).step_by(step_y) {
+        let row = y * w * 4;
+        for x in (0..w).step_by(step_x) {
+            let idx = row + x * 4;
+            let r = frame.data[idx];
+            let g = frame.data[idx + 1];
+            let b = frame.data[idx + 2];
+            let rf = r as f32 / 255.0;
+            let gf = g as f32 / 255.0;
+            let bf = b as f32 / 255.0;
+            let y_val = (0.2126 * rf + 0.7152 * gf + 0.0722 * bf).clamp(0.0, 1.0);
+            let y_bin = (y_val * 255.0).round() as usize;
+
+            scopes.hist_r[r as usize] += 1;
+            scopes.hist_g[g as usize] += 1;
+            scopes.hist_b[b as usize] += 1;
+            scopes.hist_luma[y_bin.min(255)] += 1;
+
+            let wx = ((x * wf_w) / w).min(wf_w - 1);
+            let wy = ((1.0 - y_val) * (wf_h - 1) as f32).round() as usize;
+            let w_idx = wy.min(wf_h - 1) * wf_w + wx;
+            scopes.waveform[w_idx] = scopes.waveform[w_idx].saturating_add(1);
+
+            let cb = (-0.1146 * rf - 0.3854 * gf + 0.5 * bf).clamp(-0.5, 0.5);
+            let cr = (0.5 * rf - 0.4542 * gf - 0.0458 * bf).clamp(-0.5, 0.5);
+            let vx = ((cb + 0.5) * (vs - 1) as f32).round() as usize;
+            let vy = ((0.5 - cr) * (vs - 1) as f32).round() as usize;
+            let v_idx = vy.min(vs - 1) * vs + vx.min(vs - 1);
+            scopes.vectorscope[v_idx] = scopes.vectorscope[v_idx].saturating_add(1);
+        }
+    }
+    scopes
 }
