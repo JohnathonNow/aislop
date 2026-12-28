@@ -1,7 +1,7 @@
 use crate::media::{MediaCache, RgbaFrame};
 use crate::model::{
-    ClipContent, DrawingProperties, DrawingStroke, DrawingTool, Project, TextAlign, TextProperties,
-    TrackKind, Transform,
+    Clip, ClipContent, ClipId, DrawingProperties, DrawingStroke, DrawingTool, Project, TextAlign,
+    TextProperties, TrackKind, Transform, TransitionKind,
 };
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use std::collections::HashMap;
@@ -142,48 +142,530 @@ pub fn render_frame(
 
     // Composite Video tracks from lowest index (background) to highest index (foreground).
     for track in &project.tracks {
-        if track.kind != TrackKind::Video || track.hidden {
+        if track.kind != TrackKind::Video || project.is_track_effectively_hidden(track) {
             continue;
         }
+
+        // First identify any clips consumed as the outgoing "from" frame by a following
+        // adjacent/overlapping clip's active transition_in so they aren't drawn twice.
+        let mut consumed_as_from: Vec<ClipId> = Vec::new();
         for clip in &track.clips {
-            if !clip.is_active_at(timeline_time) {
+            if !clip.is_active_at(timeline_time) || !clip.is_visual() {
                 continue;
             }
+            let (in_d, _) = clip.effective_transition_durations();
             let local_time = (timeline_time - clip.start_time).max(0.0);
-            let transform = clip.evaluate_transform(timeline_time);
-            if transform.opacity <= 0.001 {
+            if in_d > 1e-4 && local_time < in_d {
+                if let Some(prev) = find_transition_predecessor(&track.clips, clip) {
+                    consumed_as_from.push(prev.id);
+                }
+            }
+        }
+
+        for clip in &track.clips {
+            if !clip.is_active_at(timeline_time) || !clip.is_visual() {
+                continue;
+            }
+            if consumed_as_from.contains(&clip.id) {
                 continue;
             }
 
-            match &clip.content {
-                ClipContent::Video { asset_id, .. } | ClipContent::Image { asset_id } => {
-                    if let Some(asset) = project.get_asset(*asset_id) {
-                        let source_time = clip.source_in + local_time;
-                        if let Some(src) = cache.get_visual_frame(asset, source_time, out_w, out_h) {
-                            composite_transformed_frame(&mut canvas, &src, &transform);
-                        }
-                    }
-                }
-                ClipContent::Text(props) => {
-                    if let Some(text_frame) = rasterize_text(props, fonts, out_w, out_h) {
-                        composite_text_or_overlay(&mut canvas, &text_frame, &transform);
-                    }
-                }
-                ClipContent::Drawing(props) => {
-                    rasterize_drawing(
+            let local_time = (timeline_time - clip.start_time).max(0.0);
+            let (in_d, out_d) = clip.effective_transition_durations();
+
+            if in_d > 1e-4 && local_time < in_d {
+                let raw_p = (local_time / in_d).clamp(0.0, 1.0) as f32;
+                let p = clip.transition_in.easing.apply(raw_p);
+                let mut to_layer = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
+                render_clip_onto(
+                    &mut to_layer,
+                    project,
+                    cache,
+                    fonts,
+                    clip,
+                    timeline_time,
+                    out_w,
+                    out_h,
+                );
+                if let Some(prev) = find_transition_predecessor(&track.clips, clip) {
+                    let mut from_layer = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
+                    render_clip_onto(
+                        &mut from_layer,
+                        project,
+                        cache,
+                        fonts,
+                        prev,
+                        timeline_time,
+                        out_w,
+                        out_h,
+                    );
+                    composite_transition(
                         &mut canvas,
-                        props,
-                        local_time,
-                        clip.duration,
-                        transform.opacity,
+                        Some(&from_layer),
+                        Some(&to_layer),
+                        clip.transition_in.kind,
+                        p,
+                    );
+                } else {
+                    composite_transition(
+                        &mut canvas,
+                        None,
+                        Some(&to_layer),
+                        clip.transition_in.kind,
+                        p,
                     );
                 }
-                ClipContent::Audio { .. } => {}
+            } else if out_d > 1e-4 && local_time > clip.duration - out_d {
+                let raw_p = ((local_time - (clip.duration - out_d)) / out_d).clamp(0.0, 1.0) as f32;
+                let p = clip.transition_out.easing.apply(raw_p);
+                let mut from_layer = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
+                render_clip_onto(
+                    &mut from_layer,
+                    project,
+                    cache,
+                    fonts,
+                    clip,
+                    timeline_time,
+                    out_w,
+                    out_h,
+                );
+                composite_transition(
+                    &mut canvas,
+                    Some(&from_layer),
+                    None,
+                    clip.transition_out.kind,
+                    p,
+                );
+            } else {
+                render_clip_onto(
+                    &mut canvas,
+                    project,
+                    cache,
+                    fonts,
+                    clip,
+                    timeline_time,
+                    out_w,
+                    out_h,
+                );
             }
         }
     }
 
     canvas
+}
+
+fn find_transition_predecessor<'a>(clips: &'a [Clip], incoming: &Clip) -> Option<&'a Clip> {
+    clips
+        .iter()
+        .filter(|c| {
+            c.id != incoming.id
+                && c.is_visual()
+                && c.start_time < incoming.start_time
+                && ((incoming.start_time - c.end_time()).abs() <= 0.06
+                    || c.end_time() > incoming.start_time)
+        })
+        .max_by(|a, b| {
+            a.end_time()
+                .partial_cmp(&b.end_time())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+}
+
+fn render_clip_onto(
+    dst: &mut RgbaFrame,
+    project: &Project,
+    cache: &MediaCache,
+    fonts: &FontRegistry,
+    clip: &Clip,
+    timeline_time: f64,
+    out_w: u32,
+    out_h: u32,
+) {
+    let local_time = (timeline_time - clip.start_time).clamp(0.0, clip.duration.max(0.0));
+    let transform = clip.evaluate_transform(clip.start_time + local_time);
+    if transform.opacity <= 0.001 {
+        return;
+    }
+
+    match &clip.content {
+        ClipContent::Video { asset_id, .. } | ClipContent::Image { asset_id } => {
+            if let Some(asset) = project.get_asset(*asset_id) {
+                let source_time = clip.source_in + (timeline_time - clip.start_time).max(0.0);
+                if let Some(src) = cache.get_visual_frame(asset, source_time, out_w, out_h) {
+                    composite_transformed_frame(dst, &src, &transform);
+                }
+            }
+        }
+        ClipContent::Text(props) => {
+            if let Some(text_frame) = rasterize_text(props, fonts, out_w, out_h) {
+                composite_text_or_overlay(dst, &text_frame, &transform);
+            }
+        }
+        ClipContent::Drawing(props) => {
+            rasterize_drawing(dst, props, local_time, clip.duration, transform.opacity);
+        }
+        ClipContent::Audio { .. } => {}
+    }
+}
+
+/// Smoothstep threshold mask: 0.0 everywhere at `p == 0`, 1.0 everywhere at `p == 1`,
+/// with a soft feathered edge of width `2 * feather` across `val in [0, 1]`.
+#[inline]
+fn smooth_reveal(val: f32, p: f32, feather: f32) -> f32 {
+    if p <= 0.0 {
+        return 0.0;
+    }
+    if p >= 1.0 {
+        return 1.0;
+    }
+    let f = feather.max(1e-4);
+    let edge = p * (1.0 + 2.0 * f) - f;
+    let t = ((edge + f - val) / (2.0 * f)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn blend_from_to_pixel(dst: &mut [u8], fp: [u8; 4], tp: [u8; 4], m: f32) {
+    let fa = (fp[3] as f32 / 255.0) * (1.0 - m);
+    let ta = (tp[3] as f32 / 255.0) * m;
+    let out_a = fa + ta;
+    if out_a <= 0.001 {
+        return;
+    }
+    let inv_a = 1.0 / out_a;
+    let r = (fp[0] as f32 * fa + tp[0] as f32 * ta) * inv_a;
+    let g = (fp[1] as f32 * fa + tp[1] as f32 * ta) * inv_a;
+    let b = (fp[2] as f32 * fa + tp[2] as f32 * ta) * inv_a;
+    blend_pixel(dst, r as u8, g as u8, b as u8, out_a.min(1.0));
+}
+
+#[inline]
+fn sample_layer_opt(layer: Option<&RgbaFrame>, x: u32, y: u32) -> [u8; 4] {
+    match layer {
+        Some(f) => f.get_pixel(x, y),
+        None => [0, 0, 0, 0],
+    }
+}
+
+/// Composites a transition between optional `from` and `to` full-canvas layers onto `dst`
+/// at normalized progress `p in [0.0, 1.0]`.
+pub fn composite_transition(
+    dst: &mut RgbaFrame,
+    from: Option<&RgbaFrame>,
+    to: Option<&RgbaFrame>,
+    kind: TransitionKind,
+    progress: f32,
+) {
+    let p = progress.clamp(0.0, 1.0);
+    let w = dst.width;
+    let h = dst.height;
+    let wf = w as f32;
+    let hf = h as f32;
+    let cx = wf * 0.5;
+    let cy = hf * 0.5;
+
+    match kind {
+        TransitionKind::None => {
+            if let Some(layer) = if p < 0.5 { from } else { to } {
+                blit_transformed(dst, layer, cx, cy, wf, hf, 0.0, 1.0);
+            }
+        }
+        TransitionKind::CrossDissolve => {
+            for y in 0..h {
+                let row = (y as usize) * (w as usize);
+                for x in 0..w {
+                    let fp = sample_layer_opt(from, x, y);
+                    let tp = sample_layer_opt(to, x, y);
+                    let idx = (row + x as usize) * 4;
+                    blend_from_to_pixel(&mut dst.data[idx..idx + 4], fp, tp, p);
+                }
+            }
+        }
+        TransitionKind::DipToBlack | TransitionKind::DipToWhite => {
+            let dip: f32 = if kind == TransitionKind::DipToWhite {
+                255.0
+            } else {
+                0.0
+            };
+            for y in 0..h {
+                let row = (y as usize) * (w as usize);
+                for x in 0..w {
+                    let fp = sample_layer_opt(from, x, y);
+                    let tp = sample_layer_opt(to, x, y);
+                    let idx = (row + x as usize) * 4;
+                    if p < 0.5 {
+                        let q = p * 2.0;
+                        if from.is_some() {
+                            let fa = fp[3] as f32 / 255.0;
+                            if fa > 0.001 {
+                                let r = fp[0] as f32 * (1.0 - q) + dip * q;
+                                let g = fp[1] as f32 * (1.0 - q) + dip * q;
+                                let b = fp[2] as f32 * (1.0 - q) + dip * q;
+                                blend_pixel(&mut dst.data[idx..idx + 4], r as u8, g as u8, b as u8, fa);
+                            }
+                        } else {
+                            // Standalone transition in: ramp dip color in where `to` exists
+                            let ta = (tp[3] as f32 / 255.0) * q;
+                            if ta > 0.001 {
+                                blend_pixel(
+                                    &mut dst.data[idx..idx + 4],
+                                    dip as u8,
+                                    dip as u8,
+                                    dip as u8,
+                                    ta,
+                                );
+                            }
+                        }
+                    } else {
+                        let q = (p - 0.5) * 2.0;
+                        if to.is_some() {
+                            let ta = tp[3] as f32 / 255.0;
+                            if ta > 0.001 {
+                                let r = dip * (1.0 - q) + tp[0] as f32 * q;
+                                let g = dip * (1.0 - q) + tp[1] as f32 * q;
+                                let b = dip * (1.0 - q) + tp[2] as f32 * q;
+                                blend_pixel(&mut dst.data[idx..idx + 4], r as u8, g as u8, b as u8, ta);
+                            }
+                        } else {
+                            // Standalone transition out: fade dip color out where `from` exists
+                            let fa = (fp[3] as f32 / 255.0) * (1.0 - q);
+                            if fa > 0.001 {
+                                blend_pixel(
+                                    &mut dst.data[idx..idx + 4],
+                                    dip as u8,
+                                    dip as u8,
+                                    dip as u8,
+                                    fa,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TransitionKind::WipeLeft
+        | TransitionKind::WipeRight
+        | TransitionKind::WipeUp
+        | TransitionKind::WipeDown
+        | TransitionKind::IrisCircle
+        | TransitionKind::ClockWipe
+        | TransitionKind::BarnDoors
+        | TransitionKind::Blinds => {
+            let aspect = wf / hf.max(1.0);
+            let max_r = ((0.5 * aspect).powi(2) + 0.25).sqrt();
+            for y in 0..h {
+                let v = (y as f32 + 0.5) / hf;
+                let dy = v - 0.5;
+                let row = (y as usize) * (w as usize);
+                for x in 0..w {
+                    let u = (x as f32 + 0.5) / wf;
+                    let m = match kind {
+                        TransitionKind::WipeRight => smooth_reveal(u, p, 0.03),
+                        TransitionKind::WipeLeft => smooth_reveal(1.0 - u, p, 0.03),
+                        TransitionKind::WipeDown => smooth_reveal(v, p, 0.03),
+                        TransitionKind::WipeUp => smooth_reveal(1.0 - v, p, 0.03),
+                        TransitionKind::IrisCircle => {
+                            let dx = (u - 0.5) * aspect;
+                            let r_norm = (dx * dx + dy * dy).sqrt() / max_r;
+                            smooth_reveal(r_norm, p, 0.035)
+                        }
+                        TransitionKind::ClockWipe => {
+                            let dx = (u - 0.5) * aspect;
+                            let mut angle = dx.atan2(-dy);
+                            if angle < 0.0 {
+                                angle += std::f32::consts::TAU;
+                            }
+                            let a_norm = angle / std::f32::consts::TAU;
+                            smooth_reveal(a_norm, p, 0.02)
+                        }
+                        TransitionKind::BarnDoors => {
+                            let dist = (u - 0.5).abs() * 2.0;
+                            smooth_reveal(dist, p, 0.03)
+                        }
+                        TransitionKind::Blinds => {
+                            let slat = (v * 8.0).fract();
+                            smooth_reveal(slat, p, 0.04)
+                        }
+                        _ => p,
+                    };
+                    let fp = sample_layer_opt(from, x, y);
+                    let tp = sample_layer_opt(to, x, y);
+                    let idx = (row + x as usize) * 4;
+                    blend_from_to_pixel(&mut dst.data[idx..idx + 4], fp, tp, m);
+                }
+            }
+        }
+        TransitionKind::SlideLeft => {
+            if let Some(t) = to {
+                if let Some(f) = from {
+                    blit_transformed(dst, f, cx, cy, wf, hf, 0.0, 1.0);
+                }
+                blit_transformed(dst, t, cx + (1.0 - p) * wf, cy, wf, hf, 0.0, 1.0);
+            } else if let Some(f) = from {
+                blit_transformed(dst, f, cx - p * wf, cy, wf, hf, 0.0, 1.0);
+            }
+        }
+        TransitionKind::SlideRight => {
+            if let Some(t) = to {
+                if let Some(f) = from {
+                    blit_transformed(dst, f, cx, cy, wf, hf, 0.0, 1.0);
+                }
+                blit_transformed(dst, t, cx - (1.0 - p) * wf, cy, wf, hf, 0.0, 1.0);
+            } else if let Some(f) = from {
+                blit_transformed(dst, f, cx + p * wf, cy, wf, hf, 0.0, 1.0);
+            }
+        }
+        TransitionKind::SlideUp => {
+            if let Some(t) = to {
+                if let Some(f) = from {
+                    blit_transformed(dst, f, cx, cy, wf, hf, 0.0, 1.0);
+                }
+                blit_transformed(dst, t, cx, cy + (1.0 - p) * hf, wf, hf, 0.0, 1.0);
+            } else if let Some(f) = from {
+                blit_transformed(dst, f, cx, cy - p * hf, wf, hf, 0.0, 1.0);
+            }
+        }
+        TransitionKind::SlideDown => {
+            if let Some(t) = to {
+                if let Some(f) = from {
+                    blit_transformed(dst, f, cx, cy, wf, hf, 0.0, 1.0);
+                }
+                blit_transformed(dst, t, cx, cy - (1.0 - p) * hf, wf, hf, 0.0, 1.0);
+            } else if let Some(f) = from {
+                blit_transformed(dst, f, cx, cy + p * hf, wf, hf, 0.0, 1.0);
+            }
+        }
+        TransitionKind::PushLeft => {
+            if let Some(f) = from {
+                blit_transformed(dst, f, cx - p * wf, cy, wf, hf, 0.0, 1.0);
+            }
+            if let Some(t) = to {
+                blit_transformed(dst, t, cx + (1.0 - p) * wf, cy, wf, hf, 0.0, 1.0);
+            }
+        }
+        TransitionKind::PushRight => {
+            if let Some(f) = from {
+                blit_transformed(dst, f, cx + p * wf, cy, wf, hf, 0.0, 1.0);
+            }
+            if let Some(t) = to {
+                blit_transformed(dst, t, cx - (1.0 - p) * wf, cy, wf, hf, 0.0, 1.0);
+            }
+        }
+        TransitionKind::ZoomIn => {
+            if let Some(f) = from {
+                let s = 1.0 + 0.5 * p;
+                blit_transformed(dst, f, cx, cy, wf * s, hf * s, 0.0, 1.0 - p);
+            }
+            if let Some(t) = to {
+                let s = 0.5 + 0.5 * p;
+                blit_transformed(dst, t, cx, cy, wf * s, hf * s, 0.0, p);
+            }
+        }
+        TransitionKind::ZoomOut => {
+            if let Some(f) = from {
+                let s = (1.0 - 0.5 * p).max(0.05);
+                blit_transformed(dst, f, cx, cy, wf * s, hf * s, 0.0, 1.0 - p);
+            }
+            if let Some(t) = to {
+                let s = 1.5 - 0.5 * p;
+                blit_transformed(dst, t, cx, cy, wf * s, hf * s, 0.0, p);
+            }
+        }
+        TransitionKind::SpinZoom => {
+            if let Some(f) = from {
+                let s = 1.0 + 0.4 * p;
+                blit_transformed(dst, f, cx, cy, wf * s, hf * s, 120.0 * p, 1.0 - p);
+            }
+            if let Some(t) = to {
+                let s = 0.5 + 0.5 * p;
+                blit_transformed(
+                    dst,
+                    t,
+                    cx,
+                    cy,
+                    wf * s,
+                    hf * s,
+                    -120.0 * (1.0 - p),
+                    p,
+                );
+            }
+        }
+        TransitionKind::Pixelate => {
+            let strength = (p * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+            let max_block = (wf.min(hf) * 0.06).max(6.0);
+            let block = (1.0 + strength * max_block).round().max(1.0) as u32;
+            let half_b = block / 2;
+            let mix_t = ((p - 0.35) / 0.30).clamp(0.0, 1.0);
+            let m = mix_t * mix_t * (3.0 - 2.0 * mix_t);
+            for y in 0..h {
+                let sy = ((y / block) * block + half_b).min(h - 1);
+                let row = (y as usize) * (w as usize);
+                for x in 0..w {
+                    let sx = ((x / block) * block + half_b).min(w - 1);
+                    let fp = sample_layer_opt(from, sx, sy);
+                    let tp = sample_layer_opt(to, sx, sy);
+                    let idx = (row + x as usize) * 4;
+                    blend_from_to_pixel(&mut dst.data[idx..idx + 4], fp, tp, m);
+                }
+            }
+        }
+        TransitionKind::Glitch => {
+            let intensity = (p * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+            let phase = (p * 18.0) as u32;
+            let rgb_off = (wf * 0.025 * intensity).round() as i32;
+            let max_shift = (wf * 0.12 * intensity).round() as i32;
+            let w_i = w as i32;
+            for y in 0..h {
+                let band = (y * 24) / h.max(1);
+                let hash = band
+                    .wrapping_mul(2_654_435_761)
+                    .xor_mix(phase.wrapping_mul(374_761_393));
+                let band_f = (hash & 0xFFFF) as f32 / 65535.0;
+                let shift_f = (((hash >> 16) & 0xFFFF) as f32 / 65535.0) * 2.0 - 1.0;
+                let shift_x = if band_f > 0.35 {
+                    (shift_f * max_shift as f32) as i32
+                } else {
+                    0
+                };
+                let thresh = 0.12 + band_f * 0.76;
+                let use_to = p >= thresh;
+                let src_layer = if use_to { to } else { from };
+                let row = (y as usize) * (w as usize);
+                if let Some(src) = src_layer {
+                    for x in 0..w {
+                        let bx = (x as i32 + shift_x).clamp(0, w_i - 1);
+                        let rx = (bx - rgb_off).clamp(0, w_i - 1) as u32;
+                        let gx = bx as u32;
+                        let bx_c = (bx + rgb_off).clamp(0, w_i - 1) as u32;
+                        let pr = src.get_pixel(rx, y);
+                        let pg = src.get_pixel(gx, y);
+                        let pb = src.get_pixel(bx_c, y);
+                        let a = (pr[3].max(pg[3]).max(pb[3]) as f32) / 255.0;
+                        if a > 0.001 {
+                            let idx = (row + x as usize) * 4;
+                            blend_pixel(&mut dst.data[idx..idx + 4], pr[0], pg[1], pb[2], a);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+trait HashMix {
+    fn xor_mix(self, other: Self) -> Self;
+}
+
+impl HashMix for u32 {
+    #[inline]
+    fn xor_mix(self, other: Self) -> Self {
+        let mut x = self ^ other;
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x7feb_352d);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x846c_a68b);
+        x ^ (x >> 16)
+    }
 }
 
 /// Composites `src` onto `dst` using aspect-preserving fit-to-canvas base size + Transform (x, y, scale, rotation, opacity).

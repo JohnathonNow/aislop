@@ -1,16 +1,30 @@
-use crate::model::{ClipContent, DrawingTool, Easing, TextAlign};
+use crate::model::{
+    ClipContent, ClipTransition, DrawingTool, Easing, SceneGroupId, TextAlign, TrackKind,
+    TransitionKind, SCENE_GROUP_PALETTE,
+};
 use crate::ui::{CanvasMode, EditorApp};
 use eframe::egui;
+
+const TRANSITION_EASINGS: &[Easing] = &[
+    Easing::Linear,
+    Easing::EaseIn,
+    Easing::EaseOut,
+    Easing::EaseInOut,
+];
 
 pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     ui.heading("Inspector");
     ui.separator();
 
     let Some(clip_id) = app.selected_clip else {
+        if let Some(group_id) = app.selected_scene_group {
+            show_scene_group_inspector(app, ui, group_id);
+            return;
+        }
         ui.add_space(10.0);
         ui.label(
             egui::RichText::new(
-                "Select any clip on the timeline to edit its properties, motion keyframes, mouse tracking, text style, drawing overlays, or audio mix.",
+                "Select any clip or scene group on the timeline to edit its properties, transitions, motion keyframes, mouse tracking, text style, drawing overlays, or audio mix.",
             )
             .weak(),
         );
@@ -123,6 +137,82 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
             });
 
             ui.separator();
+
+            // Visual Transitions (In / Out) for all visual clips
+            if clip.is_visual() {
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("Transitions (In / Out)")
+                        .strong()
+                        .color(egui::Color32::from_rgb(130, 230, 255)),
+                )
+                .default_open(true)
+                .show(ui, |ui| {
+                    if show_transition_editor(
+                        ui,
+                        "Transition In",
+                        "clip_tr_in",
+                        &mut clip.transition_in,
+                        clip.duration,
+                    ) {
+                        changed = true;
+                    }
+                    ui.add_space(4.0);
+                    if show_transition_editor(
+                        ui,
+                        "Transition Out",
+                        "clip_tr_out",
+                        &mut clip.transition_out,
+                        clip.duration,
+                    ) {
+                        changed = true;
+                    }
+
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Quick Presets:").small().weak());
+                    ui.horizontal_wrapped(|ui| {
+                        let d = app.default_transition_duration.min((clip.duration * 0.45).max(0.1));
+                        if ui.small_button("Fade In/Out").clicked() {
+                            clip.transition_in = ClipTransition::new(TransitionKind::CrossDissolve, d);
+                            clip.transition_out = ClipTransition::new(TransitionKind::CrossDissolve, d);
+                            changed = true;
+                        }
+                        if ui.small_button("Dip Black").clicked() {
+                            clip.transition_in = ClipTransition::new(TransitionKind::DipToBlack, d);
+                            clip.transition_out = ClipTransition::new(TransitionKind::DipToBlack, d);
+                            changed = true;
+                        }
+                        if ui.small_button("Wipe").clicked() {
+                            clip.transition_in = ClipTransition::new(TransitionKind::WipeRight, d);
+                            clip.transition_out = ClipTransition::new(TransitionKind::WipeLeft, d);
+                            changed = true;
+                        }
+                        if ui.small_button("Slide").clicked() {
+                            clip.transition_in = ClipTransition::new(TransitionKind::SlideLeft, d);
+                            clip.transition_out = ClipTransition::new(TransitionKind::SlideRight, d);
+                            changed = true;
+                        }
+                        if ui.small_button("Zoom").clicked() {
+                            clip.transition_in = ClipTransition::new(TransitionKind::ZoomIn, d);
+                            clip.transition_out = ClipTransition::new(TransitionKind::ZoomOut, d);
+                            changed = true;
+                        }
+                        if ui.small_button("Iris").clicked() {
+                            clip.transition_in = ClipTransition::new(TransitionKind::IrisCircle, d);
+                            changed = true;
+                        }
+                        if ui.small_button("Glitch").clicked() {
+                            clip.transition_in = ClipTransition::new(TransitionKind::Glitch, d);
+                            changed = true;
+                        }
+                        if ui.small_button("Clear").clicked() {
+                            clip.transition_in = ClipTransition::default();
+                            clip.transition_out = ClipTransition::default();
+                            changed = true;
+                        }
+                    });
+                });
+                ui.separator();
+            }
 
             // Visual Transform & Motion Keyframes + Mouse Tracking
             if clip.is_visual() && !matches!(clip.content, ClipContent::Drawing(_)) {
@@ -613,5 +703,352 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if stop_mouse_track_requested {
         app.stop_mouse_tracking();
+    }
+}
+
+fn show_transition_editor(
+    ui: &mut egui::Ui,
+    title: &str,
+    id_prefix: &str,
+    tr: &mut ClipTransition,
+    clip_duration: f64,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(title).small().strong());
+        egui::ComboBox::from_id_salt(format!("{id_prefix}_kind"))
+            .selected_text(tr.kind.label())
+            .width(155.0)
+            .show_ui(ui, |ui| {
+                let mut last_cat = "";
+                for &kind in TransitionKind::ALL {
+                    let cat = kind.category();
+                    if cat != last_cat && !last_cat.is_empty() {
+                        ui.separator();
+                    }
+                    if cat != last_cat && kind != TransitionKind::None {
+                        ui.label(egui::RichText::new(cat).small().weak());
+                    }
+                    last_cat = cat;
+                    if ui.selectable_value(&mut tr.kind, kind, kind.label()).clicked() {
+                        if kind != TransitionKind::None && tr.duration < 0.05 {
+                            tr.duration = 0.75;
+                        }
+                        changed = true;
+                    }
+                }
+            });
+    });
+
+    if tr.kind.is_active() {
+        let max_dur = clip_duration.max(0.2).min(5.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Dur:").small());
+            if ui
+                .add(
+                    egui::Slider::new(&mut tr.duration, 0.05..=max_dur)
+                        .suffix("s")
+                        .fixed_decimals(2),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Ease:").small());
+            egui::ComboBox::from_id_salt(format!("{id_prefix}_ease"))
+                .selected_text(tr.easing.label())
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for &e in TRANSITION_EASINGS {
+                        if ui.selectable_value(&mut tr.easing, e, e.label()).clicked() {
+                            changed = true;
+                        }
+                    }
+                });
+        });
+    }
+
+    changed
+}
+
+fn show_scene_group_inspector(app: &mut EditorApp, ui: &mut egui::Ui, group_id: SceneGroupId) {
+    let Some(group_snapshot) = app.project.get_scene_group(group_id).cloned() else {
+        app.selected_scene_group = None;
+        return;
+    };
+    let mut group = group_snapshot;
+    let mut changed = false;
+    let mut dirty_visuals = false;
+    let mut ungroup_req = false;
+    let mut delete_req = false;
+    let mut add_track_req: Option<TrackKind> = None;
+    let mut assign_track_req: Option<(u64, Option<SceneGroupId>)> = None;
+    let mut shift_req: f64 = 0.0;
+    let mut batch_transition_req: Option<TransitionKind> = None;
+
+    let bounds = app.project.scene_group_bounds(group_id);
+    let tracks_in_group: Vec<(u64, String, TrackKind, usize)> = app
+        .project
+        .tracks
+        .iter()
+        .filter(|t| t.scene_group_id == Some(group_id))
+        .map(|t| (t.id, t.name.clone(), t.kind, t.clips.len()))
+        .collect();
+    let ungrouped_tracks: Vec<(u64, String, TrackKind)> = app
+        .project
+        .tracks
+        .iter()
+        .filter(|t| t.scene_group_id.is_none())
+        .map(|t| (t.id, t.name.clone(), t.kind))
+        .collect();
+
+    egui::ScrollArea::vertical()
+        .id_salt("scene_group_inspector_scroll")
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("Scene Group")
+                    .strong()
+                    .color(egui::Color32::from_rgb(
+                        group.color[0],
+                        group.color[1],
+                        group.color[2],
+                    )),
+            );
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                ui.label("Name:");
+                if ui.text_edit_singleline(&mut group.name).changed() {
+                    changed = true;
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("Color:");
+                if ui.color_edit_button_srgb(&mut group.color).changed() {
+                    changed = true;
+                }
+                for &swatch in SCENE_GROUP_PALETTE {
+                    let c = egui::Color32::from_rgb(swatch[0], swatch[1], swatch[2]);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                    ui.painter().rect_filled(rect, 3.0, c);
+                    if resp.clicked() {
+                        group.color = swatch;
+                        changed = true;
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut group.collapsed, "Collapsed").changed() {
+                    changed = true;
+                }
+                if ui.checkbox(&mut group.hidden, "Hidden").changed() {
+                    changed = true;
+                    dirty_visuals = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut group.muted, "Muted").changed() {
+                    changed = true;
+                }
+                if ui.checkbox(&mut group.locked, "Locked").changed() {
+                    changed = true;
+                }
+            });
+
+            ui.separator();
+            ui.label(egui::RichText::new("Scene Overview").strong());
+            if let Some((min_s, max_e, clip_count)) = bounds {
+                ui.label(format!(
+                    "Tracks: {}  ·  Clips: {}",
+                    tracks_in_group.len(),
+                    clip_count
+                ));
+                ui.label(format!(
+                    "Range: {:.2}s – {:.2}s  ({:.2}s)",
+                    min_s,
+                    max_e,
+                    (max_e - min_s).max(0.0)
+                ));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Shift Scene:");
+                    for (lbl, dt) in [("-1s", -1.0), ("-0.5s", -0.5), ("+0.5s", 0.5), ("+1s", 1.0)]
+                    {
+                        if ui
+                            .add_enabled(!group.locked, egui::Button::new(lbl).small())
+                            .clicked()
+                        {
+                            shift_req = dt;
+                        }
+                    }
+                });
+            } else {
+                ui.label(
+                    egui::RichText::new("No clips in this scene group yet.")
+                        .small()
+                        .weak(),
+                );
+            }
+
+            ui.separator();
+            ui.label(egui::RichText::new("Tracks in Scene").strong());
+            ui.horizontal(|ui| {
+                if ui.small_button("+ Video Track").clicked() {
+                    add_track_req = Some(TrackKind::Video);
+                }
+                if ui.small_button("+ Audio Track").clicked() {
+                    add_track_req = Some(TrackKind::Audio);
+                }
+            });
+            ui.add_space(4.0);
+            if tracks_in_group.is_empty() {
+                ui.label(egui::RichText::new("No tracks assigned.").small().weak());
+            } else {
+                for (tid, tname, tkind, ccount) in &tracks_in_group {
+                    ui.horizontal(|ui| {
+                        let tag = if *tkind == TrackKind::Video { "V" } else { "A" };
+                        ui.label(egui::RichText::new(tag).small().strong());
+                        ui.label(format!("{tname} ({ccount})"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("Remove")
+                                .on_hover_text("Remove track from scene group")
+                                .clicked()
+                            {
+                                assign_track_req = Some((*tid, None));
+                            }
+                        });
+                    });
+                }
+            }
+
+            if !ungrouped_tracks.is_empty() {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Add Ungrouped Track:").small().weak());
+                for (tid, tname, tkind) in &ungrouped_tracks {
+                    ui.horizontal(|ui| {
+                        let tag = if *tkind == TrackKind::Video { "V" } else { "A" };
+                        ui.label(egui::RichText::new(tag).small().weak());
+                        ui.label(egui::RichText::new(tname).small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("+ Add").clicked() {
+                                assign_track_req = Some((*tid, Some(group_id)));
+                            }
+                        });
+                    });
+                }
+            }
+
+            ui.separator();
+            ui.label(egui::RichText::new("Batch Scene Transitions").strong());
+            ui.label(
+                egui::RichText::new("Apply a transition-in to all visual clips in this scene:")
+                    .small()
+                    .weak(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                for kind in [
+                    TransitionKind::CrossDissolve,
+                    TransitionKind::DipToBlack,
+                    TransitionKind::WipeRight,
+                    TransitionKind::SlideLeft,
+                    TransitionKind::ZoomIn,
+                    TransitionKind::IrisCircle,
+                    TransitionKind::Glitch,
+                    TransitionKind::None,
+                ] {
+                    if ui.small_button(kind.short_label()).clicked() {
+                        batch_transition_req = Some(kind);
+                    }
+                }
+            });
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Ungroup (Keep Tracks)").clicked() {
+                    ungroup_req = true;
+                }
+                if ui
+                    .button(
+                        egui::RichText::new("Delete Scene")
+                            .color(egui::Color32::from_rgb(255, 110, 110)),
+                    )
+                    .clicked()
+                {
+                    delete_req = true;
+                }
+            });
+        });
+
+    if changed {
+        if let Some(target) = app.project.get_scene_group_mut(group_id) {
+            *target = group;
+        }
+        if dirty_visuals {
+            app.dirty_preview = true;
+        }
+    }
+    if shift_req.abs() > 1e-6 {
+        app.push_undo();
+        app.project.shift_scene_group_clips(group_id, shift_req);
+        app.dirty_preview = true;
+    }
+    if let Some(kind) = add_track_req {
+        app.push_undo();
+        let prefix = if kind == TrackKind::Video {
+            "Video"
+        } else {
+            "Audio"
+        };
+        let count = app
+            .project
+            .tracks
+            .iter()
+            .filter(|t| t.kind == kind)
+            .count()
+            + 1;
+        app.project
+            .add_track_to_scene_group(format!("{prefix} {count}"), kind, Some(group_id));
+    }
+    if let Some((tid, target_gid)) = assign_track_req {
+        app.push_undo();
+        app.project.assign_track_to_scene_group(tid, target_gid);
+        app.dirty_preview = true;
+    }
+    if let Some(kind) = batch_transition_req {
+        app.push_undo();
+        let dur = app.default_transition_duration;
+        for track in &mut app.project.tracks {
+            if track.scene_group_id == Some(group_id) {
+                for clip in &mut track.clips {
+                    if clip.is_visual() {
+                        clip.transition_in = if kind == TransitionKind::None {
+                            ClipTransition::default()
+                        } else {
+                            ClipTransition::new(kind, dur)
+                        };
+                    }
+                }
+            }
+        }
+        app.dirty_preview = true;
+        app.status_toast = format!("Applied '{}' transition to scene clips.", kind.label());
+    }
+    if ungroup_req {
+        app.push_undo();
+        app.project.ungroup_scene_group(group_id);
+        app.selected_scene_group = None;
+        app.dirty_preview = true;
+    }
+    if delete_req {
+        app.push_undo();
+        app.project.delete_scene_group_and_tracks(group_id);
+        app.selected_scene_group = None;
+        app.dirty_preview = true;
     }
 }

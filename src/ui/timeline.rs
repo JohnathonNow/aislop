@@ -1,4 +1,6 @@
-use crate::model::{ClipContent, ClipId, TrackId, TrackKind};
+use crate::model::{
+    ClipContent, ClipId, ClipTransition, SceneGroupId, TrackId, TrackKind, TransitionKind,
+};
 use crate::ui::EditorApp;
 use eframe::egui;
 
@@ -9,6 +11,14 @@ pub enum ClipDragMode {
     TrimRight,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SceneGroupDragState {
+    pub group_id: SceneGroupId,
+    pub drag_origin_x: f32,
+    pub orig_min_start: f64,
+    pub last_applied_dt: f64,
+}
+
 #[derive(Debug, Default)]
 pub struct TimelineDragState {
     pub clip_id: Option<ClipId>,
@@ -17,6 +27,37 @@ pub struct TimelineDragState {
     pub orig_duration: f64,
     pub orig_source_in: f64,
     pub drag_origin_x: f32,
+    pub scene_group_drag: Option<SceneGroupDragState>,
+}
+
+enum TimelineRow {
+    SceneHeader {
+        group_idx: usize,
+        group_id: SceneGroupId,
+        collapsed: bool,
+    },
+    TrackRow {
+        track_idx: usize,
+        group_color: Option<[u8; 3]>,
+        group_id: Option<SceneGroupId>,
+    },
+}
+
+enum PendingTimelineAction {
+    MoveClipToTrack(ClipId, TrackId),
+    DeleteTrack(TrackId),
+    AddTrackToGroup(SceneGroupId, TrackKind),
+    AssignTrackToGroup(TrackId, Option<SceneGroupId>),
+    CreateGroupForTrack(TrackId),
+    UngroupScene(SceneGroupId),
+    ToggleGroupCollapsed(SceneGroupId),
+    SetClipTransition {
+        clip_id: ClipId,
+        is_in: bool,
+        kind: TransitionKind,
+    },
+    SplitClip(ClipId),
+    DeleteClip(ClipId),
 }
 
 pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
@@ -34,8 +75,11 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                 .filter(|t| t.kind == TrackKind::Video)
                 .count()
                 + 1;
-            app.project
-                .add_track(format!("Video {count}"), TrackKind::Video);
+            app.project.add_track_to_scene_group(
+                format!("Video {count}"),
+                TrackKind::Video,
+                app.selected_scene_group,
+            );
         }
         if ui.small_button("+ Audio Track").clicked() {
             app.push_undo();
@@ -46,14 +90,58 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                 .filter(|t| t.kind == TrackKind::Audio)
                 .count()
                 + 1;
-            app.project
-                .add_track(format!("Audio {count}"), TrackKind::Audio);
+            app.project.add_track_to_scene_group(
+                format!("Audio {count}"),
+                TrackKind::Audio,
+                app.selected_scene_group,
+            );
+        }
+        if ui
+            .small_button("+ Scene Group")
+            .on_hover_text("Create a new collapsible scene group in the timeline")
+            .clicked()
+        {
+            app.push_undo();
+            let scene_num = app.project.scene_groups.len() + 1;
+            let gid = app
+                .project
+                .add_scene_group(format!("Scene {scene_num}"), None);
+            let v_count = app
+                .project
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Video)
+                .count()
+                + 1;
+            app.project.add_track_to_scene_group(
+                format!("Scene {scene_num} Video {v_count}"),
+                TrackKind::Video,
+                Some(gid),
+            );
+            app.selected_scene_group = Some(gid);
+            app.selected_clip = None;
+            app.status_toast = format!("Created collapsible Scene Group 'Scene {scene_num}'.");
+        }
+
+        if !app.project.scene_groups.is_empty() {
+            let any_expanded = app.project.scene_groups.iter().any(|g| !g.collapsed);
+            let lbl = if any_expanded {
+                "Collapse Scenes"
+            } else {
+                "Expand Scenes"
+            };
+            if ui.small_button(lbl).clicked() {
+                app.project.set_all_scene_groups_collapsed(any_expanded);
+            }
         }
 
         ui.separator();
 
         if ui
-            .add_enabled(app.selected_clip.is_some(), egui::Button::new("Split (S)").small())
+            .add_enabled(
+                app.selected_clip.is_some(),
+                egui::Button::new("Split (S)").small(),
+            )
             .clicked()
         {
             if let Some(cid) = app.selected_clip {
@@ -65,7 +153,10 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
             }
         }
         if ui
-            .add_enabled(app.selected_clip.is_some(), egui::Button::new("Delete").small())
+            .add_enabled(
+                app.selected_clip.is_some(),
+                egui::Button::new("Delete").small(),
+            )
             .clicked()
         {
             if let Some(cid) = app.selected_clip {
@@ -90,36 +181,105 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     ui.separator();
 
-    // Order tracks for display: Video tracks top-down (highest layer first), then Audio tracks
-    let mut display_track_indices: Vec<usize> = app
+    // Build ordered display rows: Scene Groups (with their nested Video top-down & Audio tracks),
+    // followed by any ungrouped tracks.
+    let mut rows: Vec<TimelineRow> = Vec::new();
+    for (g_idx, group) in app.project.scene_groups.iter().enumerate() {
+        rows.push(TimelineRow::SceneHeader {
+            group_idx: g_idx,
+            group_id: group.id,
+            collapsed: group.collapsed,
+        });
+        if !group.collapsed {
+            let video_indices: Vec<usize> = app
+                .project
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.scene_group_id == Some(group.id) && t.kind == TrackKind::Video)
+                .map(|(i, _)| i)
+                .rev()
+                .collect();
+            for ti in video_indices {
+                rows.push(TimelineRow::TrackRow {
+                    track_idx: ti,
+                    group_color: Some(group.color),
+                    group_id: Some(group.id),
+                });
+            }
+            for (ti, t) in app.project.tracks.iter().enumerate() {
+                if t.scene_group_id == Some(group.id) && t.kind == TrackKind::Audio {
+                    rows.push(TimelineRow::TrackRow {
+                        track_idx: ti,
+                        group_color: Some(group.color),
+                        group_id: Some(group.id),
+                    });
+                }
+            }
+        }
+    }
+
+    // Ungrouped tracks
+    let ungrouped_video: Vec<usize> = app
         .project
         .tracks
         .iter()
         .enumerate()
-        .filter(|(_, t)| t.kind == TrackKind::Video)
+        .filter(|(_, t)| t.scene_group_id.is_none() && t.kind == TrackKind::Video)
         .map(|(i, _)| i)
         .rev()
         .collect();
-    display_track_indices.extend(
-        app.project
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.kind == TrackKind::Audio)
-            .map(|(i, _)| i),
-    );
+    for ti in ungrouped_video {
+        rows.push(TimelineRow::TrackRow {
+            track_idx: ti,
+            group_color: None,
+            group_id: None,
+        });
+    }
+    for (ti, t) in app.project.tracks.iter().enumerate() {
+        if t.scene_group_id.is_none() && t.kind == TrackKind::Audio {
+            rows.push(TimelineRow::TrackRow {
+                track_idx: ti,
+                group_color: None,
+                group_id: None,
+            });
+        }
+    }
 
-    let header_w = 165.0;
+    let header_w = 185.0;
     let ruler_h = 24.0;
-    let row_h = 44.0;
+    let track_row_h = 44.0;
     let total_dur = (app.project.total_duration() + 6.0).max(16.0);
     let pps = app.timeline_zoom;
     let content_w = (total_dur as f32 * pps).max(ui.available_width() - header_w - 16.0);
-    let total_h = ruler_h + display_track_indices.len() as f32 * row_h + 12.0;
 
-    // Collect snap targets (playhead + clip boundaries)
+    let row_heights: Vec<f32> = rows
+        .iter()
+        .map(|r| match r {
+            TimelineRow::SceneHeader { collapsed, .. } => {
+                if *collapsed {
+                    42.0
+                } else {
+                    36.0
+                }
+            }
+            TimelineRow::TrackRow { .. } => track_row_h,
+        })
+        .collect();
+    let total_rows_h: f32 = row_heights.iter().sum();
+    let total_h = ruler_h + total_rows_h + 12.0;
+
+    // Collect snap targets (playhead + clip boundaries outside active drag)
+    let dragged_group_id = app
+        .timeline_drag
+        .scene_group_drag
+        .as_ref()
+        .map(|d| d.group_id);
     let mut snap_points: Vec<f64> = vec![0.0, app.playhead];
     for track in &app.project.tracks {
+        if dragged_group_id.is_some() && track.scene_group_id == dragged_group_id {
+            continue;
+        }
         for c in &track.clips {
             if Some(c.id) != app.timeline_drag.clip_id {
                 snap_points.push(c.start_time);
@@ -128,8 +288,14 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
         }
     }
 
-    let mut pending_move_track: Option<(ClipId, TrackId)> = None;
-    let mut pending_delete_track: Option<TrackId> = None;
+    let scene_group_choices: Vec<(SceneGroupId, String)> = app
+        .project
+        .scene_groups
+        .iter()
+        .map(|g| (g.id, g.name.clone()))
+        .collect();
+
+    let mut pending_actions: Vec<PendingTimelineAction> = Vec::new();
 
     egui::ScrollArea::both()
         .id_salt("timeline_scroll")
@@ -140,7 +306,6 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                 egui::Sense::hover(),
             );
             let painter = ui.painter_at(full_rect);
-
             let tracks_origin_x = full_rect.min.x + header_w;
 
             // 1. Time Ruler
@@ -149,15 +314,13 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                 egui::vec2(content_w, ruler_h),
             );
             painter.rect_filled(ruler_rect, 0.0, egui::Color32::from_rgb(24, 27, 35));
-            let header_corner = egui::Rect::from_min_size(
-                full_rect.min,
-                egui::vec2(header_w, ruler_h),
-            );
+            let header_corner =
+                egui::Rect::from_min_size(full_rect.min, egui::vec2(header_w, ruler_h));
             painter.rect_filled(header_corner, 0.0, egui::Color32::from_rgb(20, 22, 29));
             painter.text(
                 header_corner.center(),
                 egui::Align2::CENTER_CENTER,
-                "Tracks",
+                "Scenes & Tracks",
                 egui::FontId::proportional(12.0),
                 egui::Color32::from_gray(165),
             );
@@ -176,7 +339,10 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
             while t <= total_dur {
                 let x = tracks_origin_x + (t as f32) * pps;
                 painter.line_segment(
-                    [egui::pos2(x, ruler_rect.min.y + 8.0), egui::pos2(x, ruler_rect.max.y)],
+                    [
+                        egui::pos2(x, ruler_rect.min.y + 8.0),
+                        egui::pos2(x, ruler_rect.max.y),
+                    ],
                     egui::Stroke::new(1.0_f32, egui::Color32::from_gray(110)),
                 );
                 painter.text(
@@ -202,281 +368,896 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
             }
 
-            // Record row rects for vertical cross-track dragging
+            // Precompute visible track rects for vertical cross-track dragging
             let mut row_rects: Vec<(TrackId, TrackKind, egui::Rect)> = Vec::new();
+            {
+                let mut y_cursor = full_rect.min.y + ruler_h;
+                for (row, &rh) in rows.iter().zip(row_heights.iter()) {
+                    if let TimelineRow::TrackRow { track_idx, .. } = row {
+                        let lane_rect = egui::Rect::from_min_size(
+                            egui::pos2(tracks_origin_x, y_cursor),
+                            egui::vec2(content_w, rh),
+                        );
+                        let trk = &app.project.tracks[*track_idx];
+                        row_rects.push((trk.id, trk.kind, lane_rect));
+                    }
+                    y_cursor += rh;
+                }
+            }
 
-            // 2. Track Rows & Clips
-            for (row_idx, &track_idx) in display_track_indices.iter().enumerate() {
-                let row_y = full_rect.min.y + ruler_h + row_idx as f32 * row_h;
+            // 2. Render Rows (Scene Group Headers & Track Rows)
+            let mut y_cursor = full_rect.min.y + ruler_h;
+            for (row_idx, (row, &rh)) in rows.iter().zip(row_heights.iter()).enumerate() {
+                let row_y = y_cursor;
+                y_cursor += rh;
+
                 let header_rect = egui::Rect::from_min_size(
                     egui::pos2(full_rect.min.x, row_y),
-                    egui::vec2(header_w, row_h),
+                    egui::vec2(header_w, rh),
                 );
                 let lane_rect = egui::Rect::from_min_size(
                     egui::pos2(tracks_origin_x, row_y),
-                    egui::vec2(content_w, row_h),
+                    egui::vec2(content_w, rh),
                 );
 
-                let track_id = app.project.tracks[track_idx].id;
-                let track_kind = app.project.tracks[track_idx].kind;
-                row_rects.push((track_id, track_kind, lane_rect));
+                match *row {
+                    TimelineRow::SceneHeader {
+                        group_idx,
+                        group_id,
+                        collapsed,
+                    } => {
+                        let group_snapshot = app.project.scene_groups[group_idx].clone();
+                        let accent = egui::Color32::from_rgb(
+                            group_snapshot.color[0],
+                            group_snapshot.color[1],
+                            group_snapshot.color[2],
+                        );
+                        let is_selected = app.selected_scene_group == Some(group_id);
 
-                let lane_bg = if track_kind == TrackKind::Video {
-                    if row_idx % 2 == 0 {
-                        egui::Color32::from_rgb(28, 31, 40)
-                    } else {
-                        egui::Color32::from_rgb(24, 27, 35)
-                    }
-                } else if row_idx % 2 == 0 {
-                    egui::Color32::from_rgb(24, 34, 32)
-                } else {
-                    egui::Color32::from_rgb(21, 30, 28)
-                };
-                painter.rect_filled(lane_rect, 0.0, lane_bg);
-                painter.line_segment(
-                    [
-                        egui::pos2(full_rect.min.x, lane_rect.max.y),
-                        egui::pos2(full_rect.max.x, lane_rect.max.y),
-                    ],
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 46, 58)),
-                );
+                        // Header & Lane backgrounds tinted with scene accent
+                        let hdr_bg = if is_selected {
+                            egui::Color32::from_rgb(44, 48, 64)
+                        } else {
+                            egui::Color32::from_rgb(34, 37, 49)
+                        };
+                        let lane_bg = egui::Color32::from_rgba_unmultiplied(
+                            group_snapshot.color[0] / 4 + 18,
+                            group_snapshot.color[1] / 4 + 20,
+                            group_snapshot.color[2] / 4 + 26,
+                            255,
+                        );
+                        painter.rect_filled(header_rect, 0.0, hdr_bg);
+                        painter.rect_filled(lane_rect, 0.0, lane_bg);
 
-                // Track header UI
-                painter.rect_filled(header_rect, 0.0, egui::Color32::from_rgb(31, 34, 44));
-                let mut child_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(header_rect.shrink(4.0))
-                        .layout(egui::Layout::top_down(egui::Align::LEFT)),
-                );
-                let can_delete_track = app.project.tracks.len() > 2;
-                let track = &mut app.project.tracks[track_idx];
-                child_ui.horizontal(|ui| {
-                    let tag = if track.kind == TrackKind::Video {
-                        egui::RichText::new("V")
-                            .small()
-                            .strong()
-                            .color(egui::Color32::from_rgb(100, 180, 255))
-                    } else {
-                        egui::RichText::new("A")
-                            .small()
-                            .strong()
-                            .color(egui::Color32::from_rgb(100, 225, 140))
-                    };
-                    ui.label(tag);
-                    ui.label(egui::RichText::new(&track.name).small().strong());
-                });
-                child_ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(track.muted, egui::RichText::new("M").small())
-                        .on_hover_text("Mute Track")
-                        .clicked()
-                    {
-                        track.muted = !track.muted;
-                    }
-                    if track.kind == TrackKind::Video
-                        && ui
-                            .selectable_label(track.hidden, egui::RichText::new("H").small())
-                            .on_hover_text("Hide Video Track")
-                            .clicked()
-                    {
-                        track.hidden = !track.hidden;
-                        app.dirty_preview = true;
-                    }
-                    if ui
-                        .selectable_label(track.locked, egui::RichText::new("L").small())
-                        .on_hover_text("Lock Track")
-                        .clicked()
-                    {
-                        track.locked = !track.locked;
-                    }
-                    if can_delete_track
-                        && ui
-                            .small_button("x")
-                            .on_hover_text("Remove Track")
-                            .clicked()
-                    {
-                        pending_delete_track = Some(track.id);
-                    }
-                });
+                        // Left accent stripe
+                        let stripe = egui::Rect::from_min_size(
+                            header_rect.min,
+                            egui::vec2(5.0, rh),
+                        );
+                        painter.rect_filled(stripe, 0.0, accent);
 
-                // Render clips on this track
-                let track_locked = app.project.tracks[track_idx].locked;
-                let clip_count = app.project.tracks[track_idx].clips.len();
-                for c_idx in 0..clip_count {
-                    let clip = app.project.tracks[track_idx].clips[c_idx].clone();
-                    let x0 = tracks_origin_x + (clip.start_time as f32) * pps;
-                    let w = ((clip.duration as f32) * pps).max(16.0);
-                    let clip_rect = egui::Rect::from_min_size(
-                        egui::pos2(x0, row_y + 4.0),
-                        egui::vec2(w, row_h - 8.0),
-                    );
+                        // Top & bottom separators
+                        painter.line_segment(
+                            [
+                                egui::pos2(full_rect.min.x, row_y),
+                                egui::pos2(full_rect.max.x, row_y),
+                            ],
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 62, 78)),
+                        );
+                        painter.line_segment(
+                            [
+                                egui::pos2(full_rect.min.x, row_y + rh),
+                                egui::pos2(full_rect.max.x, row_y + rh),
+                            ],
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 54, 68)),
+                        );
 
-                    let is_selected = app.selected_clip == Some(clip.id);
-                    let fill = clip_color(&clip.content, is_selected);
-                    painter.rect_filled(clip_rect, 4.0, fill);
+                        // Count child tracks
+                        let child_track_count = app
+                            .project
+                            .tracks
+                            .iter()
+                            .filter(|t| t.scene_group_id == Some(group_id))
+                            .count();
 
-                    // Draw waveform inside Audio clips
-                    if let ClipContent::Audio { asset_id, .. } | ClipContent::Video { asset_id, .. } =
-                        &clip.content
-                    {
-                        if let Some(abuf) = app.media_cache.audio.get(asset_id) {
-                            draw_waveform(
-                                &painter,
-                                clip_rect,
-                                abuf,
-                                clip.source_in,
-                                clip.duration,
-                                matches!(clip.content, ClipContent::Audio { .. }),
+                        // Scene header controls
+                        let inner_hdr = egui::Rect::from_min_max(
+                            header_rect.min + egui::vec2(7.0, 2.0),
+                            header_rect.max - egui::vec2(3.0, 2.0),
+                        );
+                        let mut child_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(inner_hdr)
+                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        );
+                        child_ui.spacing_mut().item_spacing = egui::vec2(3.0, 1.0);
+                        child_ui.horizontal(|ui| {
+                            let chevron = if collapsed { "▶" } else { "▼" };
+                            if ui
+                                .small_button(egui::RichText::new(chevron).color(accent))
+                                .on_hover_text(if collapsed {
+                                    "Expand Scene Group"
+                                } else {
+                                    "Collapse Scene Group"
+                                })
+                                .clicked()
+                            {
+                                pending_actions
+                                    .push(PendingTimelineAction::ToggleGroupCollapsed(group_id));
+                            }
+                            let name_text = egui::RichText::new(&group_snapshot.name)
+                                .small()
+                                .strong()
+                                .color(if is_selected {
+                                    egui::Color32::from_rgb(255, 235, 130)
+                                } else {
+                                    egui::Color32::WHITE
+                                });
+                            let name_resp = ui.selectable_label(is_selected, name_text);
+                            if name_resp.clicked() {
+                                app.selected_scene_group = Some(group_id);
+                                app.selected_clip = None;
+                            }
+                            if name_resp.double_clicked() {
+                                pending_actions
+                                    .push(PendingTimelineAction::ToggleGroupCollapsed(group_id));
+                            }
+                        });
+                        child_ui.horizontal(|ui| {
+                            let g = &mut app.project.scene_groups[group_idx];
+                            if ui
+                                .selectable_label(g.muted, egui::RichText::new("M").small())
+                                .on_hover_text("Mute Scene Group")
+                                .clicked()
+                            {
+                                g.muted = !g.muted;
+                            }
+                            if ui
+                                .selectable_label(g.hidden, egui::RichText::new("H").small())
+                                .on_hover_text("Hide Scene Group")
+                                .clicked()
+                            {
+                                g.hidden = !g.hidden;
+                                app.dirty_preview = true;
+                            }
+                            if ui
+                                .selectable_label(g.locked, egui::RichText::new("L").small())
+                                .on_hover_text("Lock Scene Group")
+                                .clicked()
+                            {
+                                g.locked = !g.locked;
+                            }
+                            if ui
+                                .small_button("+V")
+                                .on_hover_text("Add Video Track to Scene")
+                                .clicked()
+                            {
+                                pending_actions.push(PendingTimelineAction::AddTrackToGroup(
+                                    group_id,
+                                    TrackKind::Video,
+                                ));
+                            }
+                            if ui
+                                .small_button("+A")
+                                .on_hover_text("Add Audio Track to Scene")
+                                .clicked()
+                            {
+                                pending_actions.push(PendingTimelineAction::AddTrackToGroup(
+                                    group_id,
+                                    TrackKind::Audio,
+                                ));
+                            }
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Ungroup Scene (keeps all tracks)")
+                                .clicked()
+                            {
+                                pending_actions
+                                    .push(PendingTimelineAction::UngroupScene(group_id));
+                            }
+                        });
+
+                        // Scene Group Summary Bar in the timeline lane
+                        let bounds = app.project.scene_group_bounds(group_id);
+                        if let Some((min_start, max_end, clip_count)) = bounds {
+                            let bar_x0 = tracks_origin_x + (min_start as f32) * pps;
+                            let bar_w = (((max_end - min_start) as f32) * pps).max(32.0);
+                            let pad_y = if collapsed { 4.0 } else { 5.0 };
+                            let bar_rect = egui::Rect::from_min_size(
+                                egui::pos2(bar_x0, row_y + pad_y),
+                                egui::vec2(bar_w, rh - pad_y * 2.0),
+                            );
+
+                            let fill_alpha = if collapsed { 215 } else { 90 };
+                            let bar_fill = egui::Color32::from_rgba_unmultiplied(
+                                (group_snapshot.color[0] as u16 * 6 / 10) as u8,
+                                (group_snapshot.color[1] as u16 * 6 / 10) as u8,
+                                (group_snapshot.color[2] as u16 * 6 / 10) as u8,
+                                fill_alpha,
+                            );
+                            painter.rect_filled(bar_rect, 5.0, bar_fill);
+
+                            // When collapsed, draw miniature clip strips inside the summary bar
+                            if collapsed {
+                                let child_tracks: Vec<_> = app
+                                    .project
+                                    .tracks
+                                    .iter()
+                                    .filter(|t| t.scene_group_id == Some(group_id))
+                                    .collect();
+                                let lane_count = child_tracks.len().max(1);
+                                let strips_top = bar_rect.min.y + 15.0;
+                                let strips_h = (bar_rect.max.y - strips_top - 3.0).max(4.0);
+                                let sub_h = (strips_h / lane_count as f32).clamp(2.5, 6.0);
+                                let clip_p = painter.with_clip_rect(bar_rect.shrink(2.0));
+                                for (li, trk) in child_tracks.iter().enumerate() {
+                                    let sy = strips_top + (li as f32) * sub_h;
+                                    for c in &trk.clips {
+                                        let cx0 = tracks_origin_x + (c.start_time as f32) * pps;
+                                        let cw = ((c.duration as f32) * pps).max(4.0);
+                                        let mini_r = egui::Rect::from_min_size(
+                                            egui::pos2(cx0, sy),
+                                            egui::vec2(cw, (sub_h - 1.0).max(2.0)),
+                                        );
+                                        clip_p.rect_filled(
+                                            mini_r,
+                                            1.5,
+                                            clip_color(&c.content, false),
+                                        );
+                                    }
+                                }
+                            }
+
+                            let border_col = if is_selected {
+                                egui::Color32::from_rgb(255, 235, 110)
+                            } else {
+                                accent
+                            };
+                            painter.rect_stroke(
+                                bar_rect,
+                                5.0,
+                                egui::Stroke::new(
+                                    if is_selected { 2.0_f32 } else { 1.2_f32 },
+                                    border_col,
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+
+                            // Summary text inside scene bar
+                            let dur = (max_end - min_start).max(0.0);
+                            let summary = if collapsed {
+                                format!(
+                                    "▶ {}  ·  {} tracks, {} clips ({:.1}s)",
+                                    group_snapshot.name, child_track_count, clip_count, dur
+                                )
+                            } else {
+                                format!(
+                                    "{}  ({} tracks · {:.1}s–{:.1}s)",
+                                    group_snapshot.name, child_track_count, min_start, max_end
+                                )
+                            };
+                            let text_p = painter.with_clip_rect(bar_rect.shrink(4.0));
+                            text_p.text(
+                                egui::pos2(bar_rect.min.x + 6.0, bar_rect.min.y + 3.0),
+                                egui::Align2::LEFT_TOP,
+                                summary,
+                                egui::FontId::proportional(11.0),
+                                egui::Color32::WHITE,
+                            );
+
+                            // Interactive drag to move entire scene group in time + double-click to collapse/expand
+                            let bar_resp = ui.interact(
+                                bar_rect,
+                                ui.id().with(("scene_bar", group_id)),
+                                egui::Sense::click_and_drag(),
+                            );
+                            if bar_resp.clicked() || bar_resp.drag_started() {
+                                app.selected_scene_group = Some(group_id);
+                                app.selected_clip = None;
+                            }
+                            if bar_resp.double_clicked() {
+                                pending_actions
+                                    .push(PendingTimelineAction::ToggleGroupCollapsed(group_id));
+                            }
+                            if !group_snapshot.locked {
+                                if bar_resp.drag_started() {
+                                    app.push_undo();
+                                    let ptr_x = bar_resp
+                                        .interact_pointer_pos()
+                                        .map(|p| p.x)
+                                        .unwrap_or(bar_rect.center().x);
+                                    app.timeline_drag.scene_group_drag = Some(SceneGroupDragState {
+                                        group_id,
+                                        drag_origin_x: ptr_x,
+                                        orig_min_start: min_start,
+                                        last_applied_dt: 0.0,
+                                    });
+                                }
+                                if bar_resp.dragged() {
+                                    if let Some(drag) = &app.timeline_drag.scene_group_drag {
+                                        if drag.group_id == group_id {
+                                            if let Some(pos) = bar_resp.interact_pointer_pos() {
+                                                let raw_dt = (pos.x - drag.drag_origin_x) as f64
+                                                    / pps as f64;
+                                                let mut target_start =
+                                                    (drag.orig_min_start + raw_dt).max(0.0);
+                                                if app.snap_enabled {
+                                                    let snap_tol = 8.0 / pps as f64;
+                                                    target_start = snap_time(
+                                                        target_start,
+                                                        &snap_points,
+                                                        snap_tol,
+                                                    );
+                                                }
+                                                let desired_dt =
+                                                    target_start - drag.orig_min_start;
+                                                let inc = desired_dt - drag.last_applied_dt;
+                                                let applied = app
+                                                    .project
+                                                    .shift_scene_group_clips(group_id, inc);
+                                                if let Some(d) =
+                                                    &mut app.timeline_drag.scene_group_drag
+                                                {
+                                                    d.last_applied_dt += applied;
+                                                }
+                                                app.dirty_preview = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if bar_resp.drag_stopped() {
+                                    if app
+                                        .timeline_drag
+                                        .scene_group_drag
+                                        .as_ref()
+                                        .map(|d| d.group_id == group_id)
+                                        .unwrap_or(false)
+                                    {
+                                        app.timeline_drag.scene_group_drag = None;
+                                    }
+                                }
+                            }
+                            bar_resp.on_hover_text(
+                                "Drag horizontally to shift all clips in this scene · Double-click to collapse/expand",
+                            );
+                        } else {
+                            // Empty scene group lane hint
+                            let empty_resp = ui.interact(
+                                lane_rect,
+                                ui.id().with(("scene_empty", group_id)),
+                                egui::Sense::click(),
+                            );
+                            if empty_resp.clicked() {
+                                app.selected_scene_group = Some(group_id);
+                                app.selected_clip = None;
+                            }
+                            if empty_resp.double_clicked() {
+                                pending_actions
+                                    .push(PendingTimelineAction::ToggleGroupCollapsed(group_id));
+                            }
+                            painter.text(
+                                egui::pos2(lane_rect.min.x + 10.0, lane_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                format!("Empty scene ({child_track_count} tracks)"),
+                                egui::FontId::proportional(11.0),
+                                egui::Color32::from_gray(130),
                             );
                         }
                     }
 
-                    // Draw keyframe diamonds on clips with motion keyframes
-                    if !clip.keyframes.is_empty() {
-                        let step = (clip.keyframes.len() / 25).max(1);
-                        for (k_i, kf) in clip.keyframes.iter().enumerate() {
-                            if k_i % step != 0 && k_i != clip.keyframes.len() - 1 {
-                                continue;
-                            }
-                            let kx = x0 + (kf.time_offset as f32) * pps;
-                            let ky = clip_rect.max.y - 6.0;
-                            if kx >= clip_rect.min.x + 3.0 && kx <= clip_rect.max.x - 3.0 {
-                                let pts = vec![
-                                    egui::pos2(kx, ky - 3.5),
-                                    egui::pos2(kx + 3.5, ky),
-                                    egui::pos2(kx, ky + 3.5),
-                                    egui::pos2(kx - 3.5, ky),
-                                ];
-                                painter.add(egui::Shape::convex_polygon(
-                                    pts,
-                                    egui::Color32::from_rgb(255, 225, 70),
-                                    egui::Stroke::NONE,
-                                ));
-                            }
-                        }
-                    }
+                    TimelineRow::TrackRow {
+                        track_idx,
+                        group_color,
+                        group_id,
+                    } => {
+                        let track_id = app.project.tracks[track_idx].id;
+                        let track_kind = app.project.tracks[track_idx].kind;
+                        let effective_locked =
+                            app.project.is_track_effectively_locked(&app.project.tracks[track_idx]);
 
-                    // Clip border
-                    let border = if is_selected {
-                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 235, 110))
-                    } else {
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120))
-                    };
-                    painter.rect_stroke(clip_rect, 4.0, border, egui::StrokeKind::Inside);
-
-                    // Clip title text (clipped to clip rect)
-                    let clip_painter = painter.with_clip_rect(clip_rect.shrink(3.0));
-                    clip_painter.text(
-                        clip_rect.min + egui::vec2(6.0, 5.0),
-                        egui::Align2::LEFT_TOP,
-                        &clip.name,
-                        egui::FontId::proportional(12.0),
-                        egui::Color32::WHITE,
-                    );
-
-                    // Interactive clip drag + left/right edge trim
-                    let resp = ui.interact(
-                        clip_rect,
-                        ui.id().with(("clip_rect", clip.id)),
-                        egui::Sense::click_and_drag(),
-                    );
-                    if resp.clicked() || resp.drag_started() {
-                        app.selected_clip = Some(clip.id);
-                    }
-
-                    if !track_locked {
-                        if resp.drag_started() {
-                            app.push_undo();
-                            let ptr_x = resp
-                                .interact_pointer_pos()
-                                .map(|p| p.x)
-                                .unwrap_or(clip_rect.center().x);
-                            let edge = 8.0_f32.min(clip_rect.width() * 0.25);
-                            let mode = if (ptr_x - clip_rect.min.x).abs() <= edge {
-                                ClipDragMode::TrimLeft
-                            } else if (ptr_x - clip_rect.max.x).abs() <= edge {
-                                ClipDragMode::TrimRight
+                        let lane_bg = if track_kind == TrackKind::Video {
+                            if row_idx % 2 == 0 {
+                                egui::Color32::from_rgb(28, 31, 40)
                             } else {
-                                ClipDragMode::Move
-                            };
-                            app.timeline_drag = TimelineDragState {
-                                clip_id: Some(clip.id),
-                                mode: Some(mode),
-                                orig_start: clip.start_time,
-                                orig_duration: clip.duration,
-                                orig_source_in: clip.source_in,
-                                drag_origin_x: ptr_x,
-                            };
-                        }
+                                egui::Color32::from_rgb(24, 27, 35)
+                            }
+                        } else if row_idx % 2 == 0 {
+                            egui::Color32::from_rgb(24, 34, 32)
+                        } else {
+                            egui::Color32::from_rgb(21, 30, 28)
+                        };
+                        painter.rect_filled(lane_rect, 0.0, lane_bg);
+                        painter.line_segment(
+                            [
+                                egui::pos2(full_rect.min.x, lane_rect.max.y),
+                                egui::pos2(full_rect.max.x, lane_rect.max.y),
+                            ],
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 46, 58)),
+                        );
 
-                        if resp.dragged() && app.timeline_drag.clip_id == Some(clip.id) {
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                let dt = (pos.x - app.timeline_drag.drag_origin_x) as f64 / pps as f64;
-                                let snap_tol = 8.0 / pps as f64;
-                                match app.timeline_drag.mode {
-                                    Some(ClipDragMode::Move) => {
-                                        let mut new_start = (app.timeline_drag.orig_start + dt).max(0.0);
-                                        if app.snap_enabled {
-                                            new_start = snap_time(new_start, &snap_points, snap_tol);
-                                        }
-                                        if let Some((_, c)) = app.project.find_clip_mut(clip.id) {
-                                            c.start_time = new_start;
-                                        }
-                                        // Check if pointer moved vertically onto another compatible track
-                                        for &(tid, tkind, rect) in &row_rects {
-                                            if rect.y_range().contains(pos.y) && tid != track_id {
-                                                let clip_is_audio =
-                                                    matches!(clip.content, ClipContent::Audio { .. });
-                                                let compat = (clip_is_audio
-                                                    && tkind == TrackKind::Audio)
-                                                    || (!clip_is_audio
-                                                        && tkind == TrackKind::Video);
-                                                if compat {
-                                                    pending_move_track = Some((clip.id, tid));
-                                                }
-                                            }
-                                        }
-                                        app.dirty_preview = true;
+                        // Track header UI (indented with accent rail when nested inside a Scene Group)
+                        painter.rect_filled(header_rect, 0.0, egui::Color32::from_rgb(31, 34, 44));
+                        let left_pad = if let Some(rgb) = group_color {
+                            let rail = egui::Rect::from_min_size(
+                                header_rect.min,
+                                egui::vec2(5.0, rh),
+                            );
+                            painter.rect_filled(
+                                rail,
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 190),
+                            );
+                            10.0
+                        } else {
+                            4.0
+                        };
+
+                        let hdr_inner = egui::Rect::from_min_max(
+                            header_rect.min + egui::vec2(left_pad, 3.0),
+                            header_rect.max - egui::vec2(4.0, 3.0),
+                        );
+                        let mut child_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(hdr_inner)
+                                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        );
+                        child_ui.spacing_mut().item_spacing = egui::vec2(3.0, 1.0);
+                        let can_delete_track = app.project.tracks.len() > 2;
+                        let track = &mut app.project.tracks[track_idx];
+                        child_ui.horizontal(|ui| {
+                            let tag = if track.kind == TrackKind::Video {
+                                egui::RichText::new("V")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(100, 180, 255))
+                            } else {
+                                egui::RichText::new("A")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(100, 225, 140))
+                            };
+                            ui.label(tag);
+                            ui.label(egui::RichText::new(&track.name).small().strong());
+                        });
+                        child_ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(track.muted, egui::RichText::new("M").small())
+                                .on_hover_text("Mute Track")
+                                .clicked()
+                            {
+                                track.muted = !track.muted;
+                            }
+                            if track.kind == TrackKind::Video
+                                && ui
+                                    .selectable_label(
+                                        track.hidden,
+                                        egui::RichText::new("H").small(),
+                                    )
+                                    .on_hover_text("Hide Video Track")
+                                    .clicked()
+                            {
+                                track.hidden = !track.hidden;
+                                app.dirty_preview = true;
+                            }
+                            if ui
+                                .selectable_label(track.locked, egui::RichText::new("L").small())
+                                .on_hover_text("Lock Track")
+                                .clicked()
+                            {
+                                track.locked = !track.locked;
+                            }
+                            // Scene group assignment menu
+                            ui.menu_button(egui::RichText::new("Grp").small(), |ui| {
+                                if group_id.is_some()
+                                    && ui.button("Remove from Scene Group").clicked()
+                                {
+                                    pending_actions.push(
+                                        PendingTimelineAction::AssignTrackToGroup(track_id, None),
+                                    );
+                                    ui.close_menu();
+                                }
+                                for (gid, gname) in &scene_group_choices {
+                                    let is_cur = group_id == Some(*gid);
+                                    if ui.selectable_label(is_cur, gname).clicked() {
+                                        pending_actions.push(
+                                            PendingTimelineAction::AssignTrackToGroup(
+                                                track_id,
+                                                Some(*gid),
+                                            ),
+                                        );
+                                        ui.close_menu();
                                     }
-                                    Some(ClipDragMode::TrimRight) => {
-                                        let mut new_end =
-                                            (app.timeline_drag.orig_start
-                                                + app.timeline_drag.orig_duration
-                                                + dt)
-                                                .max(app.timeline_drag.orig_start + 0.15);
-                                        if app.snap_enabled {
-                                            new_end = snap_time(new_end, &snap_points, snap_tol);
-                                        }
-                                        if let Some((_, c)) = app.project.find_clip_mut(clip.id) {
-                                            c.duration = (new_end - c.start_time).max(0.15);
-                                        }
-                                        app.dirty_preview = true;
-                                    }
-                                    Some(ClipDragMode::TrimLeft) => {
-                                        let orig_end = app.timeline_drag.orig_start
-                                            + app.timeline_drag.orig_duration;
-                                        let mut new_start = (app.timeline_drag.orig_start + dt)
-                                            .clamp(0.0, orig_end - 0.15);
-                                        if app.snap_enabled {
-                                            new_start = snap_time(new_start, &snap_points, snap_tol);
-                                            new_start = new_start.clamp(0.0, orig_end - 0.15);
-                                        }
-                                        let delta = new_start - app.timeline_drag.orig_start;
-                                        if let Some((_, c)) = app.project.find_clip_mut(clip.id) {
-                                            c.start_time = new_start;
-                                            c.duration = (orig_end - new_start).max(0.15);
-                                            c.source_in =
-                                                (app.timeline_drag.orig_source_in + delta).max(0.0);
-                                        }
-                                        app.dirty_preview = true;
-                                    }
-                                    None => {}
+                                }
+                                ui.separator();
+                                if ui.button("+ New Scene Group...").clicked() {
+                                    pending_actions.push(
+                                        PendingTimelineAction::CreateGroupForTrack(track_id),
+                                    );
+                                    ui.close_menu();
+                                }
+                            });
+                            if can_delete_track
+                                && ui
+                                    .small_button("×")
+                                    .on_hover_text("Remove Track")
+                                    .clicked()
+                            {
+                                pending_actions.push(PendingTimelineAction::DeleteTrack(track_id));
+                            }
+                        });
+
+                        // Render clips on this track
+                        let clip_count = app.project.tracks[track_idx].clips.len();
+                        for c_idx in 0..clip_count {
+                            let clip = app.project.tracks[track_idx].clips[c_idx].clone();
+                            let x0 = tracks_origin_x + (clip.start_time as f32) * pps;
+                            let w = ((clip.duration as f32) * pps).max(16.0);
+                            let clip_rect = egui::Rect::from_min_size(
+                                egui::pos2(x0, row_y + 4.0),
+                                egui::vec2(w, rh - 8.0),
+                            );
+
+                            let is_selected = app.selected_clip == Some(clip.id);
+                            let fill = clip_color(&clip.content, is_selected);
+                            painter.rect_filled(clip_rect, 4.0, fill);
+
+                            // Draw waveform inside Audio/Video clips
+                            if let ClipContent::Audio { asset_id, .. }
+                            | ClipContent::Video { asset_id, .. } = &clip.content
+                            {
+                                if let Some(abuf) = app.media_cache.audio.get(asset_id) {
+                                    draw_waveform(
+                                        &painter,
+                                        clip_rect,
+                                        abuf,
+                                        clip.source_in,
+                                        clip.duration,
+                                        matches!(clip.content, ClipContent::Audio { .. }),
+                                    );
                                 }
                             }
-                        }
 
-                        if resp.drag_stopped() && app.timeline_drag.clip_id == Some(clip.id) {
-                            app.timeline_drag = TimelineDragState::default();
+                            // Draw transition-in / transition-out visual wedges and badges
+                            if clip.is_visual() {
+                                let (in_d, out_d) = clip.effective_transition_durations();
+                                if in_d > 0.001 {
+                                    let tw = ((in_d as f32) * pps)
+                                        .clamp(10.0, (clip_rect.width() * 0.5).max(10.0));
+                                    let wedge = vec![
+                                        clip_rect.min,
+                                        egui::pos2(clip_rect.min.x + tw, clip_rect.min.y),
+                                        egui::pos2(clip_rect.min.x, clip_rect.max.y),
+                                    ];
+                                    painter.add(egui::Shape::convex_polygon(
+                                        wedge,
+                                        egui::Color32::from_rgba_unmultiplied(110, 235, 255, 95),
+                                        egui::Stroke::NONE,
+                                    ));
+                                    painter.line_segment(
+                                        [
+                                            egui::pos2(clip_rect.min.x, clip_rect.max.y),
+                                            egui::pos2(clip_rect.min.x + tw, clip_rect.min.y),
+                                        ],
+                                        egui::Stroke::new(
+                                            1.4_f32,
+                                            egui::Color32::from_rgb(130, 240, 255),
+                                        ),
+                                    );
+                                    if tw >= 24.0 {
+                                        let pill = egui::Rect::from_min_size(
+                                            egui::pos2(clip_rect.min.x + 2.0, clip_rect.max.y - 14.0),
+                                            egui::vec2((tw - 4.0).clamp(22.0, 56.0), 12.0),
+                                        );
+                                        painter.rect_filled(
+                                            pill,
+                                            2.5,
+                                            egui::Color32::from_rgba_unmultiplied(16, 42, 56, 200),
+                                        );
+                                        let p_clip = painter.with_clip_rect(pill);
+                                        p_clip.text(
+                                            pill.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            clip.transition_in.kind.short_label(),
+                                            egui::FontId::proportional(9.0),
+                                            egui::Color32::from_rgb(155, 245, 255),
+                                        );
+                                    }
+                                }
+                                if out_d > 0.001 {
+                                    let tw = ((out_d as f32) * pps)
+                                        .clamp(10.0, (clip_rect.width() * 0.5).max(10.0));
+                                    let wedge = vec![
+                                        egui::pos2(clip_rect.max.x - tw, clip_rect.min.y),
+                                        egui::pos2(clip_rect.max.x, clip_rect.min.y),
+                                        clip_rect.max,
+                                    ];
+                                    painter.add(egui::Shape::convex_polygon(
+                                        wedge,
+                                        egui::Color32::from_rgba_unmultiplied(255, 175, 95, 95),
+                                        egui::Stroke::NONE,
+                                    ));
+                                    painter.line_segment(
+                                        [
+                                            egui::pos2(clip_rect.max.x - tw, clip_rect.min.y),
+                                            clip_rect.max,
+                                        ],
+                                        egui::Stroke::new(
+                                            1.4_f32,
+                                            egui::Color32::from_rgb(255, 195, 115),
+                                        ),
+                                    );
+                                    if tw >= 24.0 {
+                                        let pw = (tw - 4.0).clamp(22.0, 56.0);
+                                        let pill = egui::Rect::from_min_size(
+                                            egui::pos2(
+                                                clip_rect.max.x - pw - 2.0,
+                                                clip_rect.max.y - 14.0,
+                                            ),
+                                            egui::vec2(pw, 12.0),
+                                        );
+                                        painter.rect_filled(
+                                            pill,
+                                            2.5,
+                                            egui::Color32::from_rgba_unmultiplied(58, 34, 14, 200),
+                                        );
+                                        let p_clip = painter.with_clip_rect(pill);
+                                        p_clip.text(
+                                            pill.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            clip.transition_out.kind.short_label(),
+                                            egui::FontId::proportional(9.0),
+                                            egui::Color32::from_rgb(255, 215, 140),
+                                        );
+                                    }
+                                }
+                            }
+
+                            // Draw keyframe diamonds on clips with motion keyframes
+                            if !clip.keyframes.is_empty() {
+                                let step = (clip.keyframes.len() / 25).max(1);
+                                for (k_i, kf) in clip.keyframes.iter().enumerate() {
+                                    if k_i % step != 0 && k_i != clip.keyframes.len() - 1 {
+                                        continue;
+                                    }
+                                    let kx = x0 + (kf.time_offset as f32) * pps;
+                                    let ky = clip_rect.max.y - 6.0;
+                                    if kx >= clip_rect.min.x + 3.0 && kx <= clip_rect.max.x - 3.0 {
+                                        let pts = vec![
+                                            egui::pos2(kx, ky - 3.5),
+                                            egui::pos2(kx + 3.5, ky),
+                                            egui::pos2(kx, ky + 3.5),
+                                            egui::pos2(kx - 3.5, ky),
+                                        ];
+                                        painter.add(egui::Shape::convex_polygon(
+                                            pts,
+                                            egui::Color32::from_rgb(255, 225, 70),
+                                            egui::Stroke::NONE,
+                                        ));
+                                    }
+                                }
+                            }
+
+                            // Clip border
+                            let border = if is_selected {
+                                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 235, 110))
+                            } else {
+                                egui::Stroke::new(
+                                    1.0_f32,
+                                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                                )
+                            };
+                            painter.rect_stroke(clip_rect, 4.0, border, egui::StrokeKind::Inside);
+
+                            // Clip title text (clipped to clip rect)
+                            let clip_painter = painter.with_clip_rect(clip_rect.shrink(3.0));
+                            clip_painter.text(
+                                clip_rect.min + egui::vec2(6.0, 4.0),
+                                egui::Align2::LEFT_TOP,
+                                &clip.name,
+                                egui::FontId::proportional(11.5),
+                                egui::Color32::WHITE,
+                            );
+
+                            // Interactive clip drag + left/right edge trim + right-click transition menu
+                            let resp = ui.interact(
+                                clip_rect,
+                                ui.id().with(("clip_rect", clip.id)),
+                                egui::Sense::click_and_drag(),
+                            );
+                            if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
+                                app.selected_clip = Some(clip.id);
+                                app.selected_scene_group = None;
+                            }
+
+                            if clip.is_visual() {
+                                let mut tip = format!(
+                                    "{} ({:.2}s – {:.2}s)",
+                                    clip.name,
+                                    clip.start_time,
+                                    clip.end_time()
+                                );
+                                if clip.transition_in.is_active() {
+                                    tip.push_str(&format!(
+                                        "\nIn: {} ({:.2}s)",
+                                        clip.transition_in.kind.label(),
+                                        clip.transition_in.duration
+                                    ));
+                                }
+                                if clip.transition_out.is_active() {
+                                    tip.push_str(&format!(
+                                        "\nOut: {} ({:.2}s)",
+                                        clip.transition_out.kind.label(),
+                                        clip.transition_out.duration
+                                    ));
+                                }
+                                tip.push_str("\nRight-click for quick transitions");
+                                resp.clone().on_hover_text(tip);
+
+                                resp.context_menu(|ui| {
+                                    ui.menu_button("Transition In", |ui| {
+                                        for &kind in TransitionKind::ALL {
+                                            let sel = clip.transition_in.kind == kind;
+                                            if ui.selectable_label(sel, kind.label()).clicked() {
+                                                pending_actions.push(
+                                                    PendingTimelineAction::SetClipTransition {
+                                                        clip_id: clip.id,
+                                                        is_in: true,
+                                                        kind,
+                                                    },
+                                                );
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                    ui.menu_button("Transition Out", |ui| {
+                                        for &kind in TransitionKind::ALL {
+                                            let sel = clip.transition_out.kind == kind;
+                                            if ui.selectable_label(sel, kind.label()).clicked() {
+                                                pending_actions.push(
+                                                    PendingTimelineAction::SetClipTransition {
+                                                        clip_id: clip.id,
+                                                        is_in: false,
+                                                        kind,
+                                                    },
+                                                );
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                    ui.separator();
+                                    if ui.button("Split at Playhead (S)").clicked() {
+                                        pending_actions
+                                            .push(PendingTimelineAction::SplitClip(clip.id));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Delete Clip").clicked() {
+                                        pending_actions
+                                            .push(PendingTimelineAction::DeleteClip(clip.id));
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+
+                            if !effective_locked {
+                                if resp.drag_started() {
+                                    app.push_undo();
+                                    let ptr_x = resp
+                                        .interact_pointer_pos()
+                                        .map(|p| p.x)
+                                        .unwrap_or(clip_rect.center().x);
+                                    let edge = 8.0_f32.min(clip_rect.width() * 0.25);
+                                    let mode = if (ptr_x - clip_rect.min.x).abs() <= edge {
+                                        ClipDragMode::TrimLeft
+                                    } else if (ptr_x - clip_rect.max.x).abs() <= edge {
+                                        ClipDragMode::TrimRight
+                                    } else {
+                                        ClipDragMode::Move
+                                    };
+                                    app.timeline_drag.clip_id = Some(clip.id);
+                                    app.timeline_drag.mode = Some(mode);
+                                    app.timeline_drag.orig_start = clip.start_time;
+                                    app.timeline_drag.orig_duration = clip.duration;
+                                    app.timeline_drag.orig_source_in = clip.source_in;
+                                    app.timeline_drag.drag_origin_x = ptr_x;
+                                }
+
+                                if resp.dragged() && app.timeline_drag.clip_id == Some(clip.id) {
+                                    if let Some(pos) = resp.interact_pointer_pos() {
+                                        let dt = (pos.x - app.timeline_drag.drag_origin_x) as f64
+                                            / pps as f64;
+                                        let snap_tol = 8.0 / pps as f64;
+                                        match app.timeline_drag.mode {
+                                            Some(ClipDragMode::Move) => {
+                                                let mut new_start =
+                                                    (app.timeline_drag.orig_start + dt).max(0.0);
+                                                if app.snap_enabled {
+                                                    new_start =
+                                                        snap_time(new_start, &snap_points, snap_tol);
+                                                }
+                                                if let Some((_, c)) =
+                                                    app.project.find_clip_mut(clip.id)
+                                                {
+                                                    c.start_time = new_start;
+                                                }
+                                                for &(tid, tkind, rect) in &row_rects {
+                                                    if rect.y_range().contains(pos.y)
+                                                        && tid != track_id
+                                                    {
+                                                        let clip_is_audio = matches!(
+                                                            clip.content,
+                                                            ClipContent::Audio { .. }
+                                                        );
+                                                        let compat = (clip_is_audio
+                                                            && tkind == TrackKind::Audio)
+                                                            || (!clip_is_audio
+                                                                && tkind == TrackKind::Video);
+                                                        if compat {
+                                                            pending_actions.push(
+                                                                PendingTimelineAction::MoveClipToTrack(
+                                                                    clip.id, tid,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                app.dirty_preview = true;
+                                            }
+                                            Some(ClipDragMode::TrimRight) => {
+                                                let mut new_end = (app.timeline_drag.orig_start
+                                                    + app.timeline_drag.orig_duration
+                                                    + dt)
+                                                    .max(app.timeline_drag.orig_start + 0.15);
+                                                if app.snap_enabled {
+                                                    new_end =
+                                                        snap_time(new_end, &snap_points, snap_tol);
+                                                }
+                                                if let Some((_, c)) =
+                                                    app.project.find_clip_mut(clip.id)
+                                                {
+                                                    c.duration = (new_end - c.start_time).max(0.15);
+                                                }
+                                                app.dirty_preview = true;
+                                            }
+                                            Some(ClipDragMode::TrimLeft) => {
+                                                let orig_end = app.timeline_drag.orig_start
+                                                    + app.timeline_drag.orig_duration;
+                                                let mut new_start =
+                                                    (app.timeline_drag.orig_start + dt)
+                                                        .clamp(0.0, orig_end - 0.15);
+                                                if app.snap_enabled {
+                                                    new_start = snap_time(
+                                                        new_start,
+                                                        &snap_points,
+                                                        snap_tol,
+                                                    );
+                                                    new_start =
+                                                        new_start.clamp(0.0, orig_end - 0.15);
+                                                }
+                                                let delta =
+                                                    new_start - app.timeline_drag.orig_start;
+                                                if let Some((_, c)) =
+                                                    app.project.find_clip_mut(clip.id)
+                                                {
+                                                    c.start_time = new_start;
+                                                    c.duration = (orig_end - new_start).max(0.15);
+                                                    c.source_in =
+                                                        (app.timeline_drag.orig_source_in + delta)
+                                                            .max(0.0);
+                                                }
+                                                app.dirty_preview = true;
+                                            }
+                                            None => {}
+                                        }
+                                    }
+                                }
+
+                                if resp.drag_stopped()
+                                    && app.timeline_drag.clip_id == Some(clip.id)
+                                {
+                                    app.timeline_drag.clip_id = None;
+                                    app.timeline_drag.mode = None;
+                                }
+                            }
                         }
                     }
                 }
@@ -485,7 +1266,10 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
             // 3. Red Playhead Vertical Line
             let ph_x = tracks_origin_x + (app.playhead as f32) * pps;
             painter.line_segment(
-                [egui::pos2(ph_x, full_rect.min.y), egui::pos2(ph_x, full_rect.max.y)],
+                [
+                    egui::pos2(ph_x, full_rect.min.y),
+                    egui::pos2(ph_x, full_rect.max.y),
+                ],
                 egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(245, 70, 75)),
             );
             let head_pts = vec![
@@ -500,14 +1284,102 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
             ));
         });
 
-    if let Some((cid, target_tid)) = pending_move_track {
-        app.project.move_clip_to_track(cid, target_tid);
-        app.dirty_preview = true;
-    }
-    if let Some(tid) = pending_delete_track {
-        app.push_undo();
-        app.project.tracks.retain(|t| t.id != tid);
-        app.dirty_preview = true;
+    // Apply deferred timeline actions cleanly
+    for action in pending_actions {
+        match action {
+            PendingTimelineAction::MoveClipToTrack(cid, target_tid) => {
+                app.project.move_clip_to_track(cid, target_tid);
+                app.dirty_preview = true;
+            }
+            PendingTimelineAction::DeleteTrack(tid) => {
+                app.push_undo();
+                app.project.tracks.retain(|t| t.id != tid);
+                app.dirty_preview = true;
+            }
+            PendingTimelineAction::AddTrackToGroup(gid, kind) => {
+                app.push_undo();
+                let prefix = if kind == TrackKind::Video {
+                    "Video"
+                } else {
+                    "Audio"
+                };
+                let count = app
+                    .project
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == kind)
+                    .count()
+                    + 1;
+                app.project
+                    .add_track_to_scene_group(format!("{prefix} {count}"), kind, Some(gid));
+                if let Some(g) = app.project.get_scene_group_mut(gid) {
+                    g.collapsed = false;
+                }
+            }
+            PendingTimelineAction::AssignTrackToGroup(tid, gid) => {
+                app.push_undo();
+                app.project.assign_track_to_scene_group(tid, gid);
+                app.dirty_preview = true;
+            }
+            PendingTimelineAction::CreateGroupForTrack(tid) => {
+                app.push_undo();
+                let num = app.project.scene_groups.len() + 1;
+                let gid = app.project.add_scene_group(format!("Scene {num}"), None);
+                app.project.assign_track_to_scene_group(tid, Some(gid));
+                app.selected_scene_group = Some(gid);
+                app.selected_clip = None;
+            }
+            PendingTimelineAction::UngroupScene(gid) => {
+                app.push_undo();
+                app.project.ungroup_scene_group(gid);
+                if app.selected_scene_group == Some(gid) {
+                    app.selected_scene_group = None;
+                }
+                app.dirty_preview = true;
+            }
+            PendingTimelineAction::ToggleGroupCollapsed(gid) => {
+                app.project.toggle_scene_group_collapsed(gid);
+            }
+            PendingTimelineAction::SetClipTransition {
+                clip_id,
+                is_in,
+                kind,
+            } => {
+                app.push_undo();
+                let default_dur = app.default_transition_duration;
+                if let Some((_, c)) = app.project.find_clip_mut(clip_id) {
+                    let target = if is_in {
+                        &mut c.transition_in
+                    } else {
+                        &mut c.transition_out
+                    };
+                    if kind == TransitionKind::None {
+                        *target = ClipTransition::default();
+                    } else {
+                        target.kind = kind;
+                        if target.duration < 0.05 {
+                            target.duration = default_dur;
+                        }
+                    }
+                }
+                app.dirty_preview = true;
+            }
+            PendingTimelineAction::SplitClip(cid) => {
+                app.push_undo();
+                if let Some(new_id) = app.project.split_clip(cid, app.playhead) {
+                    app.selected_clip = Some(new_id);
+                    app.dirty_preview = true;
+                }
+            }
+            PendingTimelineAction::DeleteClip(cid) => {
+                app.push_undo();
+                app.project.delete_clip(cid);
+                if app.selected_clip == Some(cid) {
+                    app.selected_clip = None;
+                }
+                app.dirty_preview = true;
+            }
+        }
     }
 }
 

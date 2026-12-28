@@ -1,10 +1,11 @@
 use rust_video_editor::audio::mix_audio_range;
-use rust_video_editor::compositor::{render_frame, FontRegistry};
+use rust_video_editor::compositor::{composite_transition, render_frame, FontRegistry};
 use rust_video_editor::export::{export_project_sync, ExportProgress, IncrementalExporter};
-use rust_video_editor::media::{decode_mjpeg_avi, decode_mjpeg_avi_bytes, MediaCache};
+use rust_video_editor::media::{decode_mjpeg_avi, decode_mjpeg_avi_bytes, MediaCache, RgbaFrame};
 use rust_video_editor::model::{
-    Clip, ClipContent, DrawingProperties, DrawingStroke, DrawingTool, Easing, ExportFormat,
-    ExportSettings, MotionKeyframe, Project, ResolutionPreset, TextProperties, Transform,
+    Clip, ClipContent, ClipTransition, DrawingProperties, DrawingStroke, DrawingTool, Easing,
+    ExportFormat, ExportSettings, MotionKeyframe, Project, ResolutionPreset, TextProperties,
+    Transform, TransitionKind,
 };
 use rust_video_editor::ui::build_demo_project;
 use std::path::PathBuf;
@@ -20,6 +21,8 @@ fn test_keyframe_motion_and_mouse_path_processing() {
         transform: Transform::default(),
         keyframes: Vec::new(),
         mouse_track_armed: true,
+        transition_in: ClipTransition::default(),
+        transition_out: ClipTransition::default(),
         content: ClipContent::Image { asset_id: 10 },
     };
 
@@ -96,6 +99,8 @@ fn test_clip_split_preserves_keyframes_and_timing() {
                 },
             ],
             mouse_track_armed: false,
+            transition_in: ClipTransition::new(TransitionKind::CrossDissolve, 0.5),
+            transition_out: ClipTransition::new(TransitionKind::DipToBlack, 0.5),
             content: ClipContent::Text(TextProperties::default()),
         },
     );
@@ -134,6 +139,8 @@ fn test_compositor_renders_video_moving_image_text_and_drawings_at_multiple_reso
             transform: Transform::default(),
             keyframes: Vec::new(),
             mouse_track_armed: false,
+            transition_in: ClipTransition::default(),
+            transition_out: ClipTransition::default(),
             content: ClipContent::Drawing(DrawingProperties {
                 strokes: vec![
                     DrawingStroke {
@@ -410,4 +417,139 @@ fn test_incremental_in_memory_export_and_bytes_import() {
         .bytes
         .windows(b"audio.wav".len())
         .any(|w| w == b"audio.wav"));
+}
+
+#[test]
+fn test_all_transition_kinds_render_and_blend_between_clips() {
+    let from = RgbaFrame::new(96, 64, [220, 40, 40, 255]);
+    let to = RgbaFrame::new(96, 64, [40, 80, 230, 255]);
+
+    for &kind in TransitionKind::ACTIVE_ALL {
+        // Test A -> B transition at start (0.0), middle (0.5), and end (1.0)
+        let mut f_start = RgbaFrame::new(96, 64, [0, 0, 0, 255]);
+        let mut f_mid = RgbaFrame::new(96, 64, [0, 0, 0, 255]);
+        let mut f_end = RgbaFrame::new(96, 64, [0, 0, 0, 255]);
+
+        composite_transition(&mut f_start, Some(&from), Some(&to), kind, 0.0);
+        composite_transition(&mut f_mid, Some(&from), Some(&to), kind, 0.5);
+        composite_transition(&mut f_end, Some(&from), Some(&to), kind, 1.0);
+
+        assert_eq!(
+            f_start.data, from.data,
+            "Transition {kind:?} at p=0.0 should match `from` frame"
+        );
+        assert_eq!(
+            f_end.data, to.data,
+            "Transition {kind:?} at p=1.0 should match `to` frame"
+        );
+        assert_ne!(
+            f_mid.data, from.data,
+            "Transition {kind:?} at p=0.5 should differ from `from`"
+        );
+        assert_ne!(
+            f_mid.data, to.data,
+            "Transition {kind:?} at p=0.5 should differ from `to`"
+        );
+
+        // Also test standalone transition IN (None -> Some) and OUT (Some -> None)
+        let mut solo_in = RgbaFrame::new(96, 64, [10, 12, 16, 255]);
+        let mut solo_out = RgbaFrame::new(96, 64, [10, 12, 16, 255]);
+        composite_transition(&mut solo_in, None, Some(&to), kind, 0.5);
+        composite_transition(&mut solo_out, Some(&from), None, kind, 0.5);
+        assert_eq!(solo_in.data.len(), 96 * 64 * 4);
+        assert_eq!(solo_out.data.len(), 96 * 64 * 4);
+    }
+
+    // Verify adjacent same-track A->B clip transition through full render_frame pipeline
+    let mut cache = MediaCache::new();
+    let (project, _) = build_demo_project(&mut cache);
+    let fonts = FontRegistry::new();
+    // In demo project, Video 1 has Part 1 (0..4s) and Part 2 (4..8s, IrisCircle 0.9s)
+    let before_cut = render_frame(&project, &cache, &fonts, 3.9, 160, 90);
+    let mid_iris = render_frame(&project, &cache, &fonts, 4.45, 160, 90);
+    let after_iris = render_frame(&project, &cache, &fonts, 5.1, 160, 90);
+    assert_ne!(before_cut.data, mid_iris.data);
+    assert_ne!(mid_iris.data, after_iris.data);
+}
+
+#[test]
+fn test_collapsible_scene_groups_behavior_and_persistence() {
+    let mut cache = MediaCache::new();
+    let (mut project, _) = build_demo_project(&mut cache);
+    let fonts = FontRegistry::new();
+
+    assert_eq!(project.scene_groups.len(), 2);
+    let visual_gid = project.scene_groups[0].id;
+    let audio_gid = project.scene_groups[1].id;
+
+    // 1. Bounds & collapsing
+    let (min_s, max_e, clip_count) = project
+        .scene_group_bounds(visual_gid)
+        .expect("visual scene group should have clips");
+    assert!((min_s - 0.0).abs() < 1e-6);
+    assert!((max_e - 8.0).abs() < 1e-6);
+    assert!(clip_count >= 4);
+
+    assert!(!project.get_scene_group(visual_gid).unwrap().collapsed);
+    project.toggle_scene_group_collapsed(visual_gid);
+    assert!(project.get_scene_group(visual_gid).unwrap().collapsed);
+
+    project.set_all_scene_groups_collapsed(false);
+    assert!(project.scene_groups.iter().all(|g| !g.collapsed));
+    project.set_all_scene_groups_collapsed(true);
+    assert!(project.scene_groups.iter().all(|g| g.collapsed));
+
+    // 2. Group-level hide silences visual tracks in compositor
+    let visible_frame = render_frame(&project, &cache, &fonts, 2.0, 128, 72);
+    project.get_scene_group_mut(visual_gid).unwrap().hidden = true;
+    let hidden_frame = render_frame(&project, &cache, &fonts, 2.0, 128, 72);
+    let bg_only = RgbaFrame::new(128, 72, project.background_color);
+    assert_ne!(visible_frame.data, bg_only.data);
+    assert_eq!(hidden_frame.data, bg_only.data);
+    project.get_scene_group_mut(visual_gid).unwrap().hidden = false;
+
+    // 3. Group-level mute silences audio tracks in mixer
+    let audible = mix_audio_range(&project, &cache, 1.0, 4800, 48_000);
+    let peak_before = audible.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+    assert!(peak_before > 0.05);
+    project.get_scene_group_mut(audio_gid).unwrap().muted = true;
+    let muted = mix_audio_range(&project, &cache, 1.0, 4800, 48_000);
+    let peak_after = muted.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
+    assert!(peak_after < 1e-6);
+    project.get_scene_group_mut(audio_gid).unwrap().muted = false;
+
+    // 4. Shifting scene group moves all clips together and clamps >= 0.0
+    let applied = project.shift_scene_group_clips(visual_gid, 1.5);
+    assert!((applied - 1.5).abs() < 1e-6);
+    let (new_min, new_max, _) = project.scene_group_bounds(visual_gid).unwrap();
+    assert!((new_min - 1.5).abs() < 1e-6);
+    assert!((new_max - 9.5).abs() < 1e-6);
+
+    // Trying to shift past 0.0 clamps to -1.5
+    let clamped = project.shift_scene_group_clips(visual_gid, -5.0);
+    assert!((clamped - (-1.5)).abs() < 1e-6);
+    let (reset_min, _, _) = project.scene_group_bounds(visual_gid).unwrap();
+    assert!(reset_min.abs() < 1e-6);
+
+    // Locked scene group refuses shifts
+    project.get_scene_group_mut(visual_gid).unwrap().locked = true;
+    assert_eq!(project.shift_scene_group_clips(visual_gid, 2.0), 0.0);
+    project.get_scene_group_mut(visual_gid).unwrap().locked = false;
+
+    // 5. JSON round-trip preserves scene groups and transitions
+    let json = project.to_json_bytes().expect("serialize failed");
+    let reloaded = Project::from_json_bytes(&json).expect("deserialize failed");
+    assert_eq!(reloaded.scene_groups.len(), 2);
+    assert_eq!(reloaded.scene_groups[0].collapsed, true);
+    assert_eq!(
+        reloaded.tracks[0].clips[1].transition_in.kind,
+        TransitionKind::IrisCircle
+    );
+
+    // 6. Ungroup preserves tracks and removes scene group
+    let track_count_before = project.tracks.len();
+    assert!(project.ungroup_scene_group(visual_gid));
+    assert_eq!(project.tracks.len(), track_count_before);
+    assert_eq!(project.scene_groups.len(), 1);
+    assert!(project.tracks[0].scene_group_id.is_none());
 }

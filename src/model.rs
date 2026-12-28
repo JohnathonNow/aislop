@@ -4,6 +4,244 @@ use std::path::PathBuf;
 pub type ClipId = u64;
 pub type TrackId = u64;
 pub type AssetId = u64;
+pub type SceneGroupId = u64;
+
+/// Palette of pleasant accent colors for newly created scene groups.
+pub const SCENE_GROUP_PALETTE: &[[u8; 3]] = &[
+    [76, 154, 245],  // Sky Blue
+    [72, 198, 152],  // Emerald
+    [232, 152, 68],  // Amber
+    [176, 114, 236], // Violet
+    [232, 98, 128],  // Rose
+    [82, 196, 218],  // Cyan
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneGroup {
+    pub id: SceneGroupId,
+    pub name: String,
+    pub color: [u8; 3],
+    pub collapsed: bool,
+    pub muted: bool,
+    pub hidden: bool,
+    pub locked: bool,
+}
+
+impl SceneGroup {
+    pub fn new(id: SceneGroupId, name: impl Into<String>, color: [u8; 3]) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            color,
+            collapsed: false,
+            muted: false,
+            hidden: false,
+            locked: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum TransitionKind {
+    #[default]
+    None,
+    // Dissolves & Fades
+    CrossDissolve,
+    DipToBlack,
+    DipToWhite,
+    // Directional Wipes
+    WipeLeft,
+    WipeRight,
+    WipeUp,
+    WipeDown,
+    // Slides
+    SlideLeft,
+    SlideRight,
+    SlideUp,
+    SlideDown,
+    // Pushes
+    PushLeft,
+    PushRight,
+    // Zooms & Spin
+    ZoomIn,
+    ZoomOut,
+    SpinZoom,
+    // Geometric Reveals
+    IrisCircle,
+    ClockWipe,
+    BarnDoors,
+    Blinds,
+    // Stylized
+    Pixelate,
+    Glitch,
+}
+
+impl TransitionKind {
+    pub const ALL: &'static [TransitionKind] = &[
+        TransitionKind::None,
+        TransitionKind::CrossDissolve,
+        TransitionKind::DipToBlack,
+        TransitionKind::DipToWhite,
+        TransitionKind::WipeLeft,
+        TransitionKind::WipeRight,
+        TransitionKind::WipeUp,
+        TransitionKind::WipeDown,
+        TransitionKind::SlideLeft,
+        TransitionKind::SlideRight,
+        TransitionKind::SlideUp,
+        TransitionKind::SlideDown,
+        TransitionKind::PushLeft,
+        TransitionKind::PushRight,
+        TransitionKind::ZoomIn,
+        TransitionKind::ZoomOut,
+        TransitionKind::SpinZoom,
+        TransitionKind::IrisCircle,
+        TransitionKind::ClockWipe,
+        TransitionKind::BarnDoors,
+        TransitionKind::Blinds,
+        TransitionKind::Pixelate,
+        TransitionKind::Glitch,
+    ];
+
+    pub const ACTIVE_ALL: &'static [TransitionKind] = &[
+        TransitionKind::CrossDissolve,
+        TransitionKind::DipToBlack,
+        TransitionKind::DipToWhite,
+        TransitionKind::WipeLeft,
+        TransitionKind::WipeRight,
+        TransitionKind::WipeUp,
+        TransitionKind::WipeDown,
+        TransitionKind::SlideLeft,
+        TransitionKind::SlideRight,
+        TransitionKind::SlideUp,
+        TransitionKind::SlideDown,
+        TransitionKind::PushLeft,
+        TransitionKind::PushRight,
+        TransitionKind::ZoomIn,
+        TransitionKind::ZoomOut,
+        TransitionKind::SpinZoom,
+        TransitionKind::IrisCircle,
+        TransitionKind::ClockWipe,
+        TransitionKind::BarnDoors,
+        TransitionKind::Blinds,
+        TransitionKind::Pixelate,
+        TransitionKind::Glitch,
+    ];
+
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None (Cut)",
+            Self::CrossDissolve => "Cross Dissolve / Fade",
+            Self::DipToBlack => "Dip to Black",
+            Self::DipToWhite => "Dip to White",
+            Self::WipeLeft => "Wipe Left",
+            Self::WipeRight => "Wipe Right",
+            Self::WipeUp => "Wipe Up",
+            Self::WipeDown => "Wipe Down",
+            Self::SlideLeft => "Slide Left",
+            Self::SlideRight => "Slide Right",
+            Self::SlideUp => "Slide Up",
+            Self::SlideDown => "Slide Down",
+            Self::PushLeft => "Push Left",
+            Self::PushRight => "Push Right",
+            Self::ZoomIn => "Zoom In",
+            Self::ZoomOut => "Zoom Out",
+            Self::SpinZoom => "Spin & Zoom",
+            Self::IrisCircle => "Iris Circle",
+            Self::ClockWipe => "Clock Wipe",
+            Self::BarnDoors => "Barn Doors",
+            Self::Blinds => "Venetian Blinds",
+            Self::Pixelate => "Pixelate",
+            Self::Glitch => "Digital Glitch",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::None => "Cut",
+            Self::CrossDissolve => "Dissolve",
+            Self::DipToBlack => "Dip Blk",
+            Self::DipToWhite => "Dip Wht",
+            Self::WipeLeft => "Wipe L",
+            Self::WipeRight => "Wipe R",
+            Self::WipeUp => "Wipe U",
+            Self::WipeDown => "Wipe D",
+            Self::SlideLeft => "Slide L",
+            Self::SlideRight => "Slide R",
+            Self::SlideUp => "Slide U",
+            Self::SlideDown => "Slide D",
+            Self::PushLeft => "Push L",
+            Self::PushRight => "Push R",
+            Self::ZoomIn => "Zoom In",
+            Self::ZoomOut => "Zoom Out",
+            Self::SpinZoom => "Spin",
+            Self::IrisCircle => "Iris",
+            Self::ClockWipe => "Clock",
+            Self::BarnDoors => "Doors",
+            Self::Blinds => "Blinds",
+            Self::Pixelate => "Pixelate",
+            Self::Glitch => "Glitch",
+        }
+    }
+
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::None => "Cut",
+            Self::CrossDissolve | Self::DipToBlack | Self::DipToWhite => "Fade & Dip",
+            Self::WipeLeft | Self::WipeRight | Self::WipeUp | Self::WipeDown => "Wipe",
+            Self::SlideLeft
+            | Self::SlideRight
+            | Self::SlideUp
+            | Self::SlideDown
+            | Self::PushLeft
+            | Self::PushRight => "Slide & Push",
+            Self::ZoomIn | Self::ZoomOut | Self::SpinZoom => "Zoom & Spin",
+            Self::IrisCircle | Self::ClockWipe | Self::BarnDoors | Self::Blinds => "Geometric",
+            Self::Pixelate | Self::Glitch => "Stylized",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClipTransition {
+    pub kind: TransitionKind,
+    /// Transition duration in seconds
+    pub duration: f64,
+    pub easing: Easing,
+}
+
+impl Default for ClipTransition {
+    fn default() -> Self {
+        Self {
+            kind: TransitionKind::None,
+            duration: 0.75,
+            easing: Easing::EaseInOut,
+        }
+    }
+}
+
+impl ClipTransition {
+    pub fn new(kind: TransitionKind, duration: f64) -> Self {
+        Self {
+            kind,
+            duration: duration.max(0.05),
+            easing: Easing::EaseInOut,
+        }
+    }
+
+    pub fn with_easing(mut self, easing: Easing) -> Self {
+        self.easing = easing;
+        self
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.kind.is_active() && self.duration > 0.001
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolutionPreset {
@@ -213,6 +451,8 @@ pub struct Track {
     pub muted: bool,
     pub hidden: bool,
     pub locked: bool,
+    #[serde(default)]
+    pub scene_group_id: Option<SceneGroupId>,
     pub clips: Vec<Clip>,
 }
 
@@ -225,6 +465,7 @@ impl Track {
             muted: false,
             hidden: false,
             locked: false,
+            scene_group_id: None,
             clips: Vec::new(),
         }
     }
@@ -492,12 +733,36 @@ pub struct Clip {
     pub keyframes: Vec<MotionKeyframe>,
     /// Marks whether this clip is armed for mouse-tracking motion recording
     pub mouse_track_armed: bool,
+    #[serde(default)]
+    pub transition_in: ClipTransition,
+    #[serde(default)]
+    pub transition_out: ClipTransition,
     pub content: ClipContent,
 }
 
 impl Clip {
     pub fn end_time(&self) -> f64 {
         self.start_time + self.duration
+    }
+
+    pub fn effective_transition_durations(&self) -> (f64, f64) {
+        let mut in_d = if self.transition_in.is_active() {
+            self.transition_in.duration.max(0.0)
+        } else {
+            0.0
+        };
+        let mut out_d = if self.transition_out.is_active() {
+            self.transition_out.duration.max(0.0)
+        } else {
+            0.0
+        };
+        let total = in_d + out_d;
+        if total > self.duration && total > 1e-6 {
+            let scale = self.duration / total;
+            in_d *= scale;
+            out_d *= scale;
+        }
+        (in_d, out_d)
     }
 
     pub fn is_active_at(&self, time: f64) -> bool {
@@ -655,6 +920,8 @@ pub struct Project {
     pub background_color: [u8; 4],
     pub assets: Vec<MediaAsset>,
     pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub scene_groups: Vec<SceneGroup>,
     pub next_id: u64,
 }
 
@@ -669,6 +936,7 @@ impl Default for Project {
             background_color: [16, 18, 24, 255],
             assets: Vec::new(),
             tracks: Vec::new(),
+            scene_groups: Vec::new(),
             next_id: 1,
         };
         let v1 = p.alloc_id();
@@ -730,6 +998,189 @@ impl Project {
         let id = self.alloc_id();
         self.tracks.push(Track::new(id, name, kind));
         id
+    }
+
+    pub fn add_track_to_scene_group(
+        &mut self,
+        name: impl Into<String>,
+        kind: TrackKind,
+        group_id: Option<SceneGroupId>,
+    ) -> TrackId {
+        let id = self.alloc_id();
+        let mut track = Track::new(id, name, kind);
+        track.scene_group_id = group_id;
+        self.tracks.push(track);
+        id
+    }
+
+    pub fn add_scene_group(&mut self, name: impl Into<String>, color: Option<[u8; 3]>) -> SceneGroupId {
+        let id = self.alloc_id();
+        let col = color.unwrap_or_else(|| {
+            SCENE_GROUP_PALETTE[self.scene_groups.len() % SCENE_GROUP_PALETTE.len()]
+        });
+        self.scene_groups.push(SceneGroup::new(id, name, col));
+        id
+    }
+
+    pub fn get_scene_group(&self, id: SceneGroupId) -> Option<&SceneGroup> {
+        self.scene_groups.iter().find(|g| g.id == id)
+    }
+
+    pub fn get_scene_group_mut(&mut self, id: SceneGroupId) -> Option<&mut SceneGroup> {
+        self.scene_groups.iter_mut().find(|g| g.id == id)
+    }
+
+    pub fn assign_track_to_scene_group(
+        &mut self,
+        track_id: TrackId,
+        group_id: Option<SceneGroupId>,
+    ) -> bool {
+        if let Some(gid) = group_id {
+            if self.get_scene_group(gid).is_none() {
+                return false;
+            }
+        }
+        if let Some(track) = self.tracks.iter_mut().find(|t| t.id == track_id) {
+            track.scene_group_id = group_id;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn ungroup_scene_group(&mut self, group_id: SceneGroupId) -> bool {
+        let existed = self.scene_groups.iter().any(|g| g.id == group_id);
+        if !existed {
+            return false;
+        }
+        for track in &mut self.tracks {
+            if track.scene_group_id == Some(group_id) {
+                track.scene_group_id = None;
+            }
+        }
+        self.scene_groups.retain(|g| g.id != group_id);
+        true
+    }
+
+    pub fn delete_scene_group_and_tracks(&mut self, group_id: SceneGroupId) -> bool {
+        let existed = self.scene_groups.iter().any(|g| g.id == group_id);
+        if !existed {
+            return false;
+        }
+        let remaining_tracks = self
+            .tracks
+            .iter()
+            .filter(|t| t.scene_group_id != Some(group_id))
+            .count();
+        if remaining_tracks >= 1 {
+            self.tracks.retain(|t| t.scene_group_id != Some(group_id));
+        } else {
+            // Keep at least one track by ungrouping instead of emptying the project
+            for track in &mut self.tracks {
+                if track.scene_group_id == Some(group_id) {
+                    track.scene_group_id = None;
+                }
+            }
+        }
+        self.scene_groups.retain(|g| g.id != group_id);
+        true
+    }
+
+    pub fn toggle_scene_group_collapsed(&mut self, group_id: SceneGroupId) -> bool {
+        if let Some(g) = self.get_scene_group_mut(group_id) {
+            g.collapsed = !g.collapsed;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_all_scene_groups_collapsed(&mut self, collapsed: bool) {
+        for g in &mut self.scene_groups {
+            g.collapsed = collapsed;
+        }
+    }
+
+    pub fn is_track_effectively_hidden(&self, track: &Track) -> bool {
+        track.hidden
+            || track
+                .scene_group_id
+                .and_then(|gid| self.get_scene_group(gid))
+                .map(|g| g.hidden)
+                .unwrap_or(false)
+    }
+
+    pub fn is_track_effectively_muted(&self, track: &Track) -> bool {
+        track.muted
+            || track
+                .scene_group_id
+                .and_then(|gid| self.get_scene_group(gid))
+                .map(|g| g.muted)
+                .unwrap_or(false)
+    }
+
+    pub fn is_track_effectively_locked(&self, track: &Track) -> bool {
+        track.locked
+            || track
+                .scene_group_id
+                .and_then(|gid| self.get_scene_group(gid))
+                .map(|g| g.locked)
+                .unwrap_or(false)
+    }
+
+    /// Returns `(min_start, max_end, clip_count)` across all tracks belonging to `group_id`.
+    pub fn scene_group_bounds(&self, group_id: SceneGroupId) -> Option<(f64, f64, usize)> {
+        let mut min_start = f64::INFINITY;
+        let mut max_end = f64::NEG_INFINITY;
+        let mut count = 0usize;
+        for track in &self.tracks {
+            if track.scene_group_id == Some(group_id) {
+                for clip in &track.clips {
+                    min_start = min_start.min(clip.start_time);
+                    max_end = max_end.max(clip.end_time());
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            Some((min_start, max_end, count))
+        } else {
+            None
+        }
+    }
+
+    /// Shifts all unlocked clips inside `group_id` by `delta_secs`, clamped so no clip starts below 0.0.
+    pub fn shift_scene_group_clips(&mut self, group_id: SceneGroupId, delta_secs: f64) -> f64 {
+        if self
+            .get_scene_group(group_id)
+            .map(|g| g.locked)
+            .unwrap_or(true)
+        {
+            return 0.0;
+        }
+        let mut min_start = f64::INFINITY;
+        for track in &self.tracks {
+            if track.scene_group_id == Some(group_id) && !track.locked {
+                for clip in &track.clips {
+                    min_start = min_start.min(clip.start_time);
+                }
+            }
+        }
+        if !min_start.is_finite() {
+            return 0.0;
+        }
+        let applied = delta_secs.max(-min_start);
+        if applied.abs() < 1e-9 {
+            return 0.0;
+        }
+        for track in &mut self.tracks {
+            if track.scene_group_id == Some(group_id) && !track.locked {
+                for clip in &mut track.clips {
+                    clip.start_time = (clip.start_time + applied).max(0.0);
+                }
+            }
+        }
+        applied
     }
 
     pub fn first_track_of_kind(&self, kind: TrackKind) -> Option<TrackId> {
@@ -801,6 +1252,7 @@ impl Project {
 
         let mut left = orig.clone();
         left.duration = left_dur;
+        left.transition_out = ClipTransition::default();
         left.keyframes.retain(|kf| kf.time_offset <= left_dur + 1e-4);
         if !orig.keyframes.is_empty() {
             left.upsert_keyframe(left_dur, mid_transform, Easing::Linear);
@@ -812,6 +1264,7 @@ impl Project {
         right.start_time = split_time;
         right.duration = right_dur;
         right.source_in += left_dur;
+        right.transition_in = ClipTransition::default();
         let mut right_kfs: Vec<MotionKeyframe> = right
             .keyframes
             .into_iter()

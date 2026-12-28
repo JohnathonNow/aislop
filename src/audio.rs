@@ -24,7 +24,7 @@ pub fn mix_audio_range(
     let end_time = start_time + num_frames as f64 * dt;
 
     for track in &project.tracks {
-        if track.muted {
+        if project.is_track_effectively_muted(track) {
             continue;
         }
         for clip in &track.clips {

@@ -4,11 +4,15 @@ A cross-platform graphical non-linear video editor written in Rust for **Linux**
 
 ## Features
 
-- **Multi-Track Timeline (Video, Audio, Images, Text, Drawings)**
-  - Add, remove, mute, hide, and lock Video and Audio tracks.
+- **Multi-Track Timeline & Collapsible Scene Groups (Video, Audio, Images, Text, Drawings)**
+  - Organize tracks into color-coded **Collapsible Scene Groups** (`+ Scene Group`), fold/unfold scenes individually or all at once, drag scene summary bars to shift entire scenes in time, and mute/hide/lock scenes as a unit.
+  - Add, remove, mute, hide, and lock Video and Audio tracks, and assign tracks into or out of scene groups.
   - Drag clips horizontally to reposition, vertically across tracks, and drag left/right edges to trim.
   - Snap-to-playhead & clip edges, split clips at the playhead (`S`), delete (`Delete`), Undo/Redo (`Ctrl+Z` / `Ctrl+Y`).
-  - Live rendered audio waveforms on audio clips and keyframe diamond markers on animated clips.
+  - Live rendered audio waveforms on audio clips, keyframe diamond markers on animated clips, and visual transition wedges/badges.
+- **Visual Transitions (In / Out & Clip-to-Clip)**
+  - 22 built-in transitions across 6 categories: **Fade & Dip** (Cross Dissolve, Dip to Black, Dip to White), **Directional Wipes** (Left, Right, Up, Down), **Slides & Pushes** (Slide Left/Right/Up/Down, Push Left/Right), **Zoom & Spin** (Zoom In, Zoom Out, Spin & Zoom), **Geometric Reveals** (Iris Circle, Clock Wipe, Barn Doors, Venetian Blinds), and **Stylized** (Pixelate, Digital Glitch).
+  - Works seamlessly on standalone clip intros/outros and adjacent/overlapping same-track clips, with configurable duration, easing, quick presets, timeline right-click menu, and a categorized Transitions Library.
 - **Moving Images & Real-Time Mouse-Tracking Recording**
   - Keyframe animation for position, scale, rotation, and opacity with selectable easing (`Linear`, `Ease In`, `Ease Out`, `Ease In-Out`, `Hold`).
   - **Record Mouse Tracking (`R` or "Record Mouse Track" button)**: plays the timeline (at `1.0x`, `0.5x`, or `0.25x` slow-motion, with optional 3-second countdown) while the selected image/layer follows your mouse cursor live and records its motion trajectory as keyframes.

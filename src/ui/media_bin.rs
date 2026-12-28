@@ -1,4 +1,4 @@
-use crate::model::{DrawingTool, MediaKind};
+use crate::model::{ClipTransition, DrawingTool, MediaKind, TransitionKind};
 use crate::ui::{CanvasMode, EditorApp};
 use eframe::egui;
 #[cfg(not(target_arch = "wasm32"))]
@@ -117,6 +117,99 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
 
     ui.add_space(6.0);
+    ui.separator();
+
+    // Transitions Library browser
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Transitions Library")
+            .strong()
+            .color(egui::Color32::from_rgb(130, 230, 255)),
+    )
+    .default_open(false)
+    .show(ui, |ui| {
+        let selected_visual = app.selected_clip.filter(|&cid| {
+            app.project
+                .find_clip(cid)
+                .map(|(_, c)| c.is_visual())
+                .unwrap_or(false)
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Default Dur:").small());
+            ui.add(
+                egui::DragValue::new(&mut app.default_transition_duration)
+                    .speed(0.05)
+                    .range(0.1..=4.0)
+                    .suffix("s"),
+            );
+        });
+        if selected_visual.is_none() {
+            ui.label(
+                egui::RichText::new("Select a visual clip to apply a transition.")
+                    .small()
+                    .weak(),
+            );
+        }
+        let mut apply_req: Option<(TransitionKind, bool)> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("transitions_lib_scroll")
+            .max_height(190.0)
+            .show(ui, |ui| {
+                let mut last_cat = "";
+                for &kind in TransitionKind::ACTIVE_ALL {
+                    let cat = kind.category();
+                    if cat != last_cat {
+                        if !last_cat.is_empty() {
+                            ui.add_space(3.0);
+                        }
+                        ui.label(egui::RichText::new(cat).small().strong().weak());
+                        last_cat = cat;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(kind.label()).small());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    selected_visual.is_some(),
+                                    egui::Button::new("Out").small(),
+                                )
+                                .clicked()
+                            {
+                                apply_req = Some((kind, false));
+                            }
+                            if ui
+                                .add_enabled(
+                                    selected_visual.is_some(),
+                                    egui::Button::new("In").small(),
+                                )
+                                .clicked()
+                            {
+                                apply_req = Some((kind, true));
+                            }
+                        });
+                    });
+                }
+            });
+
+        if let (Some(cid), Some((kind, is_in))) = (selected_visual, apply_req) {
+            app.push_undo();
+            let dur = app.default_transition_duration;
+            if let Some((_, clip)) = app.project.find_clip_mut(cid) {
+                let tr = ClipTransition::new(kind, dur);
+                if is_in {
+                    clip.transition_in = tr;
+                } else {
+                    clip.transition_out = tr;
+                }
+            }
+            app.dirty_preview = true;
+            app.status_toast = format!(
+                "Applied {} transition ({}) to selected clip.",
+                kind.label(),
+                if is_in { "In" } else { "Out" }
+            );
+        }
+    });
+
     ui.separator();
 
     // Quick Drawing Palette when DrawOverlay mode is active

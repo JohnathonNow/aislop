@@ -12,9 +12,10 @@ use crate::export::{ExportedBytes, IncrementalExporter};
 use crate::export::ExportProgress;
 use crate::media::MediaCache;
 use crate::model::{
-    AssetId, AudioProperties, Clip, ClipContent, ClipId, DrawingProperties, DrawingStroke,
-    DrawingTool, Easing, ExportFormat, ExportSettings, MediaKind, MotionKeyframe, Project,
-    ResolutionPreset, TextProperties, TrackKind, Transform, UndoHistory,
+    AssetId, AudioProperties, Clip, ClipContent, ClipId, ClipTransition, DrawingProperties,
+    DrawingStroke, DrawingTool, Easing, ExportFormat, ExportSettings, MediaKind, MotionKeyframe,
+    Project, ResolutionPreset, SceneGroupId, TextProperties, TrackKind, Transform, TransitionKind,
+    UndoHistory,
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -124,6 +125,8 @@ pub struct EditorApp {
     pub last_frame_instant: Instant,
 
     pub selected_clip: Option<ClipId>,
+    pub selected_scene_group: Option<SceneGroupId>,
+    pub default_transition_duration: f64,
     pub canvas_mode: CanvasMode,
     pub auto_keyframe_on_drag: bool,
     pub default_easing: Easing,
@@ -215,6 +218,8 @@ impl EditorApp {
             master_volume: 0.85,
             last_frame_instant: Instant::now(),
             selected_clip: initial_selected,
+            selected_scene_group: None,
+            default_transition_duration: 0.75,
             canvas_mode: CanvasMode::SelectAndMove,
             auto_keyframe_on_drag: true,
             default_easing: Easing::EaseInOut,
@@ -441,6 +446,7 @@ impl EditorApp {
                 self.project = proj;
                 self.media_cache = Arc::new(cache);
                 self.selected_clip = None;
+                self.selected_scene_group = None;
                 self.playhead = 0.0;
                 self.dirty_preview = true;
                 self.status_toast = format!("Opened {label}");
@@ -517,10 +523,13 @@ impl EditorApp {
             transform,
             keyframes: Vec::new(),
             mouse_track_armed: matches!(content, ClipContent::Image { .. }),
+            transition_in: ClipTransition::default(),
+            transition_out: ClipTransition::default(),
             content,
         };
         self.project.add_clip_to_track(target_track, clip);
         self.selected_clip = Some(clip_id);
+        self.selected_scene_group = None;
         self.dirty_preview = true;
     }
 
@@ -545,10 +554,13 @@ impl EditorApp {
             },
             keyframes: Vec::new(),
             mouse_track_armed: false,
+            transition_in: ClipTransition::default(),
+            transition_out: ClipTransition::default(),
             content,
         };
         self.project.add_clip_to_track(track_id, clip);
         self.selected_clip = Some(id);
+        self.selected_scene_group = None;
         self.dirty_preview = true;
         self.status_toast = "Added new Text Layer.".into();
     }
@@ -570,10 +582,13 @@ impl EditorApp {
             transform: Transform::default(),
             keyframes: Vec::new(),
             mouse_track_armed: false,
+            transition_in: ClipTransition::default(),
+            transition_out: ClipTransition::default(),
             content,
         };
         self.project.add_clip_to_track(track_id, clip);
         self.selected_clip = Some(id);
+        self.selected_scene_group = None;
         self.canvas_mode = CanvasMode::DrawOverlay;
         self.dirty_preview = true;
         self.status_toast = "Added Drawing Overlay — draw directly on the preview canvas!".into();
@@ -899,6 +914,7 @@ impl EditorApp {
                         self.push_undo();
                         self.project = Project::default();
                         self.selected_clip = None;
+                        self.selected_scene_group = None;
                         self.playhead = 0.0;
                         self.dirty_preview = true;
                         self.status_toast = "Created new blank project.".into();
@@ -911,6 +927,7 @@ impl EditorApp {
                         self.project = proj;
                         self.media_cache = Arc::new(cache);
                         self.selected_clip = sel;
+                        self.selected_scene_group = None;
                         self.playhead = 0.0;
                         self.dirty_preview = true;
                         self.status_toast = "Loaded interactive demo project.".into();
@@ -1398,20 +1415,52 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
     let v2 = project.tracks[1].id;
     let v3 = project.tracks[2].id;
     let a1 = project.tracks[3].id;
+    let a2 = project.tracks[4].id;
 
-    // 1. Background video clip on Video 1
+    // Organize tracks into collapsible scene groups to showcase timeline grouping
+    let visual_scene_id = project.add_scene_group("Scene 1: Visual Showcase", Some([76, 154, 245]));
+    let audio_scene_id = project.add_scene_group("Scene 2: Audio & Soundtrack", Some([72, 198, 152]));
+    project.assign_track_to_scene_group(v1, Some(visual_scene_id));
+    project.assign_track_to_scene_group(v2, Some(visual_scene_id));
+    project.assign_track_to_scene_group(v3, Some(visual_scene_id));
+    project.assign_track_to_scene_group(a1, Some(audio_scene_id));
+    project.assign_track_to_scene_group(a2, Some(audio_scene_id));
+
+    // 1. Background video clips on Video 1 (split into two scenes with an Iris Circle transition!)
     let bg_clip_id = project.alloc_id();
     project.add_clip_to_track(
         v1,
         Clip {
             id: bg_clip_id,
-            name: "Demo Background Video".to_string(),
+            name: "Demo Background (Part 1)".to_string(),
             start_time: 0.0,
-            duration: 8.0,
+            duration: 4.0,
             source_in: 0.0,
             transform: Transform::default(),
             keyframes: Vec::new(),
             mouse_track_armed: false,
+            transition_in: ClipTransition::new(TransitionKind::CrossDissolve, 0.6),
+            transition_out: ClipTransition::default(),
+            content: ClipContent::Video {
+                asset_id: bg_asset_id,
+                audio: AudioProperties::default(),
+            },
+        },
+    );
+    let bg_clip_2_id = project.alloc_id();
+    project.add_clip_to_track(
+        v1,
+        Clip {
+            id: bg_clip_2_id,
+            name: "Demo Background (Part 2)".to_string(),
+            start_time: 4.0,
+            duration: 4.0,
+            source_in: 4.0,
+            transform: Transform::default(),
+            keyframes: Vec::new(),
+            mouse_track_armed: false,
+            transition_in: ClipTransition::new(TransitionKind::IrisCircle, 0.9),
+            transition_out: ClipTransition::new(TransitionKind::DipToBlack, 0.7),
             content: ClipContent::Video {
                 asset_id: bg_asset_id,
                 audio: AudioProperties::default(),
@@ -1488,6 +1537,8 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
                 },
             ],
             mouse_track_armed: true,
+            transition_in: ClipTransition::new(TransitionKind::ZoomIn, 0.5),
+            transition_out: ClipTransition::new(TransitionKind::ZoomOut, 0.5),
             content: ClipContent::Image {
                 asset_id: sticker_asset_id,
             },
@@ -1514,6 +1565,8 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             },
             keyframes: Vec::new(),
             mouse_track_armed: false,
+            transition_in: ClipTransition::new(TransitionKind::SlideDown, 0.6),
+            transition_out: ClipTransition::new(TransitionKind::CrossDissolve, 0.5),
             content: ClipContent::Text(TextProperties {
                 text: "Rust Graphical Video Editor\nPress 'Record Mouse' to trace live!".to_string(),
                 font_name: if cfg!(target_arch = "wasm32") {
@@ -1547,6 +1600,8 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             transform: Transform::default(),
             keyframes: Vec::new(),
             mouse_track_armed: false,
+            transition_in: ClipTransition::new(TransitionKind::WipeRight, 0.6),
+            transition_out: ClipTransition::default(),
             content: ClipContent::Drawing(DrawingProperties {
                 strokes: vec![
                     DrawingStroke {
@@ -1582,6 +1637,8 @@ pub fn build_demo_project(cache: &mut MediaCache) -> (Project, Option<ClipId>) {
             transform: Transform::default(),
             keyframes: Vec::new(),
             mouse_track_armed: false,
+            transition_in: ClipTransition::default(),
+            transition_out: ClipTransition::default(),
             content: ClipContent::Audio {
                 asset_id: audio_asset_id,
                 audio: AudioProperties {
