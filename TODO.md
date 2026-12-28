@@ -59,3 +59,33 @@
 
 20. [x] **Headless CLI Project Renderer, Batch Export Queue & WebCodecs Export**
     - Added `--render <project.rve.json|project.rve.zip> --out <output>` headless CLI rendering in `src/main.rs` (`render_project_file_headless`), an in-app multi-job `ExportQueue` (with `+ Add to Queue`, `+ 16:9 & 9:16`, and sequential `Run Queue`), and browser `MediaRecorder` / WebCodecs MP4 & WebM export in WebAssembly (`src/main.rs`, `src/export.rs`, `src/web.rs`, `src/model.rs`, `src/ui/mod.rs`).
+
+21. [x] **2D Point Motion Tracker & Pinning Overlays**
+    - Added pure-Rust coarse-to-fine SAD block-matching 2D point tracker (`track_point_in_video` + `MotionTrackConfig`) with on-canvas green target picking/preview box and one-click trajectory baking (`apply_tracked_path_to_clip`) to pin text, sticker, image, or drawing overlays (`src/compositor.rs`, `src/ui/preview.rs`, `src/ui/inspector.rs`).
+
+22. [x] **Keyframeable Polygon / Bezier Masks & Interactive Rotoscoping**
+    - Extended `ClipMask` with `MaskShape::Polygon`, exact signed-distance `polygon_sdf`, keyframeable `MaskKeyframe` snapshots (`evaluate_at`, `upsert_keyframe`, `remove_keyframe_near`), interactive on-canvas draggable vertex handles, and Inspector vertex/keyframe controls (`src/model.rs`, `src/compositor.rs`, `src/ui/preview.rs`, `src/ui/inspector.rs`).
+
+23. [x] **Keyframe Curve Editor (Cubic Bezier Easing & Value/Speed Graphs)**
+    - Added `Easing::CubicBezier` with exact Newton/bisection evaluation (`eval_cubic_bezier`), midpoint quadrature for speed-ramp integration, and an interactive 2D Value & Speed Curve Editor in the Inspector with draggable `P1`/`P2` tangent handles and presets (`src/model.rs`, `src/ui/inspector.rs`, `src/ui/timeline.rs`).
+
+24. [x] **Multi-Track Audio Mixer Console, Track Solo & Master Bus FX**
+    - Added per-track `solo`, `gain`, and `pan` (with timeline header `S` buttons), `MasterAudioBus` (3-band EQ, mid/side stereo width, soft-knee ceiling limiter), live per-track stereo VU meters (`compute_per_track_levels`), and a dockable Audio Mixer Console window (`src/model.rs`, `src/audio.rs`, `src/ui/mod.rs`, `src/ui/timeline.rs`).
+
+25. [x] **Creative Audio FX (Reverb, Delay, High/Low-Pass) & Pitch-Preserving Time Stretch**
+    - Expanded `AudioEffects` with biquad High-Pass/Low-Pass filters, ping-pong Stereo Delay, 4-comb Schroeder Reverb, granular WSOLA `apply_pitch_shift_inplace`, and optional `AudioProperties::preserve_pitch` time-stretch compensation (`src/model.rs`, `src/audio.rs`, `src/ui/inspector.rs`).
+
+26. [x] **Procedural Video Generators (Gradients, Shapes, Timers & Audio Visualizers)**
+    - Added `ClipContent::Generator(GeneratorKind)` supporting `SolidColor`, animated `LinearGradient`, vector `Shape`s, live `CountdownTimer`, and Goertzel-driven reactive `AudioVisualizer` (`Bars`, `MirrorBars`, `Waveform`) with Media Bin insertion and full Inspector controls (`src/model.rs`, `src/compositor.rs`, `src/ui/media_bin.rs`, `src/ui/inspector.rs`, `src/ui/timeline.rs`).
+
+27. [x] **Automatic Scene-Cut Detection & Smart Clip Splitting**
+    - Added 16-bin RGB histogram L1 scene-cut detector (`detect_scene_cuts`) and batch clip splitting (`Project::split_clip_at_times`) with one-click "Detect Scene Cuts -> Markers" and "Auto-Split Shots" actions in the Video Inspector (`src/media.rs`, `src/model.rs`, `src/ui/inspector.rs`).
+
+28. [x] **Preview Zoom/Pan & A/B Split-Screen Grade Comparison**
+    - Added zoomable/pannable preview canvas (`Fit`, `50%`–`300%`, `Ctrl`+scroll zoom, middle-drag pan), global `FX Bypass` toggle (`RenderOptions::bypass_effects`), and draggable A/B split-screen comparison wipe (`composite_ab_split`) (`src/compositor.rs`, `src/ui/preview.rs`, `src/ui/mod.rs`).
+
+29. [x] **Multi-Camera (Multicam) Audio Sync & Live Angle Switching**
+    - Added `ClipContent::Multicam(MulticamClipData)`, 20ms RMS-envelope cross-correlation audio sync (`estimate_audio_sync_offset`), 2x2 angle grid preview with active-angle highlight borders (`render_multicam_frame`), and live `1`–`4` key angle switching during playback (`src/model.rs`, `src/audio.rs`, `src/compositor.rs`, `src/ui/mod.rs`, `src/ui/inspector.rs`, `src/ui/timeline.rs`).
+
+30. [x] **Command Palette, Custom Keyboard Shortcuts & Workspace Layouts**
+    - Added searchable `Ctrl+K` Command Palette (`show_command_palette_window`), persistent remappable `ShortcutConfig` modal (`Keys`, supporting `A`–`Z`, `0`–`9`, `F1`–`F12`), and 4 switchable `WorkspaceLayout` presets (*Editing*, *Color*, *Audio*, *Compact*) (`src/ui/mod.rs`).

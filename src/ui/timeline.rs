@@ -209,6 +209,16 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
         }
         if ui
             .add_enabled(
+                app.selected_clips.len() >= 2,
+                egui::Button::new("Multicam").small(),
+            )
+            .on_hover_text("Combine 2+ selected video clips into an audio-synced Multicam Clip (switch with keys 1-4)")
+            .clicked()
+        {
+            app.create_multicam_from_selection();
+        }
+        if ui
+            .add_enabled(
                 !app.selected_clips.is_empty() || app.selected_clip.is_some(),
                 egui::Button::new("Delete").small(),
             )
@@ -1122,6 +1132,18 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 .clicked()
                             {
                                 track.muted = !track.muted;
+                            }
+                            if ui
+                                .selectable_label(
+                                    track.solo,
+                                    egui::RichText::new("S")
+                                        .small()
+                                        .color(egui::Color32::from_rgb(255, 215, 80)),
+                                )
+                                .on_hover_text("Solo Track Audio")
+                                .clicked()
+                            {
+                                track.solo = !track.solo;
                             }
                             if track.kind == TrackKind::Video
                                 && ui
@@ -2206,7 +2228,7 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                             }
                             kresp.context_menu(|ui| {
                                 ui.label(egui::RichText::new(&tip).small().strong());
-                                for &e in &[Easing::Linear, Easing::EaseIn, Easing::EaseOut, Easing::EaseInOut, Easing::Hold] {
+                                for &e in Easing::ALL {
                                     if ui.selectable_label(easing == e, e.label()).clicked() {
                                         app.push_undo();
                                         if let Some((_, c)) = app.project.find_clip_mut(sel_cid) {
@@ -2485,6 +2507,8 @@ fn clip_color(content: &ClipContent, selected: bool) -> egui::Color32 {
         ClipContent::Audio { .. } => [52, 152, 86],
         ClipContent::Adjustment => [196, 86, 152],
         ClipContent::Compound(_) => [42, 156, 198],
+        ClipContent::Generator(_) => [92, 116, 214],
+        ClipContent::Multicam(_) => [206, 110, 56],
     };
     if selected {
         egui::Color32::from_rgb(

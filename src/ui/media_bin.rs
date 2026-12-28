@@ -3,8 +3,8 @@ use crate::media::{
     SUPPORTED_MEDIA_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS,
 };
 use crate::model::{
-    ClipTransition, DrawingTool, EffectPreset, MediaKind, MotionGraphicTemplate, TransitionKind,
-    VideoEffectKind,
+    ClipTransition, DrawingTool, EffectPreset, GeneratorKind, MediaKind, MotionGraphicTemplate,
+    TransitionKind, VideoEffectKind,
 };
 use crate::subtitles::{
     apply_text_style_to_track, shift_track_clips, SubtitleStylePreset,
@@ -141,6 +141,30 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
     {
         app.add_sample_greenscreen_video();
     }
+
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Video Generators")
+            .strong()
+            .color(egui::Color32::from_rgb(130, 215, 255)),
+    )
+    .default_open(false)
+    .show(ui, |ui| {
+        for (lbl, kind) in [
+            ("+ Color Matte", GeneratorKind::default_solid()),
+            ("+ Animated Gradient", GeneratorKind::default_gradient()),
+            ("+ Vector Shape", GeneratorKind::default_shape()),
+            ("+ Countdown Timer", GeneratorKind::default_timer()),
+            ("+ Audio Visualizer", GeneratorKind::default_visualizer()),
+        ] {
+            if ui
+                .add_sized([ui.available_width(), 22.0], egui::Button::new(lbl).small())
+                .clicked()
+            {
+                app.add_generator(kind);
+            }
+        }
+    });
 
     ui.add_space(4.0);
     egui::CollapsingHeader::new(

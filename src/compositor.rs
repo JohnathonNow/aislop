@@ -1,8 +1,9 @@
-use crate::media::{MediaCache, RgbaFrame};
+use crate::media::{downscale_rgba_frame, MediaCache, RgbaFrame};
 use crate::model::{
     BlendMode, ChromaKeyFilter, Clip, ClipContent, ClipId, ClipMask, CropRect, DrawingProperties,
-    DrawingStroke, DrawingTool, MaskShape, Project, TextAlign, TextAnimationKind, TextProperties,
-    Track, TrackKind, Transform, TransitionKind,
+    DrawingStroke, DrawingTool, Easing, GeneratorKind, GeneratorShapeKind, MaskShape,
+    MulticamClipData, Project, TextAlign, TextAnimationKind, TextProperties, Track, TrackKind,
+    Transform, TransitionKind, VisualizerStyle,
 };
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use std::collections::HashMap;
@@ -126,6 +127,15 @@ impl FontRegistry {
     }
 }
 
+/// Options controlling preview/export compositing behavior.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderOptions {
+    pub use_proxy: bool,
+    pub bypass_effects: bool,
+    /// When true, renders active Multicam clips as a 2x2 angle preview grid with active highlight.
+    pub multicam_grid_preview: bool,
+}
+
 /// Renders a single composited RGBA8 frame at `timeline_time` in resolution `(out_w, out_h)`.
 /// Always uses full-resolution sources (for exports & crisp captures).
 pub fn render_frame(
@@ -136,7 +146,15 @@ pub fn render_frame(
     out_w: u32,
     out_h: u32,
 ) -> RgbaFrame {
-    render_frame_with_proxy(project, cache, fonts, timeline_time, out_w, out_h, false)
+    render_frame_with_options(
+        project,
+        cache,
+        fonts,
+        timeline_time,
+        out_w,
+        out_h,
+        RenderOptions::default(),
+    )
 }
 
 /// Renders a composited RGBA8 frame at `timeline_time`, optionally using lightweight proxy media for preview.
@@ -148,6 +166,30 @@ pub fn render_frame_with_proxy(
     out_w: u32,
     out_h: u32,
     use_proxy: bool,
+) -> RgbaFrame {
+    render_frame_with_options(
+        project,
+        cache,
+        fonts,
+        timeline_time,
+        out_w,
+        out_h,
+        RenderOptions {
+            use_proxy,
+            ..RenderOptions::default()
+        },
+    )
+}
+
+/// Renders a composited frame with explicit `RenderOptions` (proxy, FX bypass, multicam quad grid).
+pub fn render_frame_with_options(
+    project: &Project,
+    cache: &MediaCache,
+    fonts: &FontRegistry,
+    timeline_time: f64,
+    out_w: u32,
+    out_h: u32,
+    opts: RenderOptions,
 ) -> RgbaFrame {
     let out_w = out_w.max(2);
     let out_h = out_h.max(2);
@@ -161,10 +203,27 @@ pub fn render_frame_with_proxy(
         timeline_time,
         out_w,
         out_h,
-        use_proxy,
+        opts,
         0,
     );
     canvas
+}
+
+/// Composites an A/B split-screen comparison: left of `split_x_norm` shows `raw`, right shows `graded`.
+pub fn composite_ab_split(raw: &RgbaFrame, graded: &RgbaFrame, split_x_norm: f32) -> RgbaFrame {
+    if raw.width != graded.width || raw.height != graded.height {
+        return graded.clone();
+    }
+    let w = raw.width as usize;
+    let h = raw.height as usize;
+    let split_col = ((split_x_norm.clamp(0.0, 1.0) * w as f32).round() as usize).min(w);
+    let mut out = graded.clone();
+    for y in 0..h {
+        let row = y * w * 4;
+        let bytes = split_col * 4;
+        out.data[row..row + bytes].copy_from_slice(&raw.data[row..row + bytes]);
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -177,7 +236,7 @@ fn render_tracks_onto(
     timeline_time: f64,
     out_w: u32,
     out_h: u32,
-    use_proxy: bool,
+    opts: RenderOptions,
     depth: usize,
 ) {
     if depth > 6 {
@@ -190,7 +249,7 @@ fn render_tracks_onto(
             continue;
         }
 
-        let has_track_fx = track.has_active_effects();
+        let has_track_fx = !opts.bypass_effects && track.has_active_effects();
         let mut track_layer = if has_track_fx {
             Some(RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]))
         } else {
@@ -226,6 +285,9 @@ fn render_tracks_onto(
 
             // Adjustment layers grade/filter the current composited canvas directly
             if matches!(clip.content, ClipContent::Adjustment) {
+                if opts.bypass_effects {
+                    continue;
+                }
                 if let Some(tl) = track_layer.as_mut() {
                     crate::effects::apply_video_effects(tl, &track.effects, timeline_time);
                     composite_over_layer_mode(canvas, tl, BlendMode::Normal);
@@ -253,7 +315,7 @@ fn render_tracks_onto(
                     timeline_time,
                     out_w,
                     out_h,
-                    use_proxy,
+                    opts,
                     depth,
                 );
                 if let Some(prev) = find_transition_predecessor(&track.clips, clip) {
@@ -267,7 +329,7 @@ fn render_tracks_onto(
                         timeline_time,
                         out_w,
                         out_h,
-                        use_proxy,
+                        opts,
                         depth,
                     );
                     composite_transition(
@@ -300,7 +362,7 @@ fn render_tracks_onto(
                     timeline_time,
                     out_w,
                     out_h,
-                    use_proxy,
+                    opts,
                     depth,
                 );
                 composite_transition(
@@ -320,7 +382,7 @@ fn render_tracks_onto(
                     timeline_time,
                     out_w,
                     out_h,
-                    use_proxy,
+                    opts,
                     depth,
                 );
             }
@@ -357,19 +419,24 @@ fn apply_adjustment_clip(canvas: &mut RgbaFrame, clip: &Clip, timeline_time: f64
         return;
     }
 
+    let eff_mask = clip.mask.evaluate_at(local_time);
     let mut graded = canvas.clone();
     if clip.has_active_effects() {
         crate::effects::apply_video_effects(&mut graded, &clip.effects, local_time);
     }
-    if clip.crop.is_active() || clip.mask.is_active() {
-        graded = apply_crop_and_mask(&graded, &clip.crop, &clip.mask);
+    if clip.crop.is_active() || eff_mask.is_active() {
+        graded = apply_crop_and_mask(&graded, &clip.crop, &eff_mask);
     }
     if opacity < 0.999 {
         for px in graded.data.chunks_exact_mut(4) {
             px[3] = (px[3] as f32 * opacity).round().clamp(0.0, 255.0) as u8;
         }
     }
-    if clip.blend_mode == BlendMode::Normal && !clip.crop.is_active() && !clip.mask.is_active() && opacity >= 0.999 {
+    if clip.blend_mode == BlendMode::Normal
+        && !clip.crop.is_active()
+        && !eff_mask.is_active()
+        && opacity >= 0.999
+    {
         *canvas = graded;
     } else {
         composite_over_layer_mode(canvas, &graded, clip.blend_mode);
@@ -404,7 +471,7 @@ fn render_clip_onto(
     timeline_time: f64,
     out_w: u32,
     out_h: u32,
-    use_proxy: bool,
+    opts: RenderOptions,
     depth: usize,
 ) {
     let local_time = (timeline_time - clip.start_time).clamp(0.0, clip.duration.max(0.0));
@@ -412,20 +479,22 @@ fn render_clip_onto(
     if transform.opacity <= 0.001 {
         return;
     }
+    let eff_mask = clip.mask.evaluate_at(local_time);
+    let allow_fx = !opts.bypass_effects;
 
     match &clip.content {
         ClipContent::Video { asset_id, .. } | ClipContent::Image { asset_id } => {
             if let Some(asset) = project.get_asset(*asset_id) {
                 let source_time = clip.source_time_at(timeline_time, asset.duration);
                 let frame_opt = if clip.frame_blending && matches!(clip.content, ClipContent::Video { .. }) {
-                    cache.get_visual_frame_blended(asset, source_time, out_w, out_h, use_proxy)
+                    cache.get_visual_frame_blended(asset, source_time, out_w, out_h, opts.use_proxy)
                 } else {
-                    cache.get_visual_frame_with_proxy(asset, source_time, out_w, out_h, use_proxy)
+                    cache.get_visual_frame_with_proxy(asset, source_time, out_w, out_h, opts.use_proxy)
                 };
                 if let Some(src) = frame_opt {
-                    let has_chroma = clip.chroma_key.enabled;
-                    let has_effects = clip.has_active_effects();
-                    let has_crop_mask = clip.crop.is_active() || clip.mask.is_active();
+                    let has_chroma = allow_fx && clip.chroma_key.enabled;
+                    let has_effects = allow_fx && clip.has_active_effects();
+                    let has_crop_mask = clip.crop.is_active() || eff_mask.is_active();
                     if has_chroma || has_effects || has_crop_mask {
                         let mut processed = if has_chroma {
                             apply_chroma_key(&src, &clip.chroma_key)
@@ -440,7 +509,7 @@ fn render_clip_onto(
                             );
                         }
                         if has_crop_mask {
-                            processed = apply_crop_and_mask(&processed, &clip.crop, &clip.mask);
+                            processed = apply_crop_and_mask(&processed, &clip.crop, &eff_mask);
                         }
                         composite_transformed_frame(dst, &processed, &transform, clip.blend_mode);
                     } else {
@@ -462,19 +531,19 @@ fn render_clip_onto(
                 if eff_transform.opacity <= 0.001 {
                     return;
                 }
-                if clip.has_active_effects() {
+                if allow_fx && clip.has_active_effects() {
                     crate::effects::apply_video_effects(&mut text_frame, &clip.effects, local_time);
                 }
-                if clip.crop.is_active() || clip.mask.is_active() {
-                    text_frame = apply_crop_and_mask(&text_frame, &clip.crop, &clip.mask);
+                if clip.crop.is_active() || eff_mask.is_active() {
+                    text_frame = apply_crop_and_mask(&text_frame, &clip.crop, &eff_mask);
                 }
                 composite_text_or_overlay(dst, &text_frame, &eff_transform, clip.blend_mode);
             }
         }
         ClipContent::Drawing(props) => {
-            let needs_layer = clip.has_active_effects()
+            let needs_layer = (allow_fx && clip.has_active_effects())
                 || clip.crop.is_active()
-                || clip.mask.is_active()
+                || eff_mask.is_active()
                 || clip.blend_mode != BlendMode::Normal;
             if needs_layer {
                 let mut draw_layer = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
@@ -485,11 +554,11 @@ fn render_clip_onto(
                     clip.duration,
                     transform.opacity,
                 );
-                if clip.has_active_effects() {
+                if allow_fx && clip.has_active_effects() {
                     crate::effects::apply_video_effects(&mut draw_layer, &clip.effects, local_time);
                 }
-                if clip.crop.is_active() || clip.mask.is_active() {
-                    draw_layer = apply_crop_and_mask(&draw_layer, &clip.crop, &clip.mask);
+                if clip.crop.is_active() || eff_mask.is_active() {
+                    draw_layer = apply_crop_and_mask(&draw_layer, &clip.crop, &eff_mask);
                 }
                 composite_over_layer_mode(dst, &draw_layer, clip.blend_mode);
             } else {
@@ -508,19 +577,66 @@ fn render_clip_onto(
                 nested_t,
                 out_w,
                 out_h,
-                use_proxy,
+                opts,
                 depth + 1,
             );
-            if clip.chroma_key.enabled {
+            if allow_fx && clip.chroma_key.enabled {
                 nested_canvas = apply_chroma_key(&nested_canvas, &clip.chroma_key);
             }
-            if clip.has_active_effects() {
+            if allow_fx && clip.has_active_effects() {
                 crate::effects::apply_video_effects(&mut nested_canvas, &clip.effects, local_time);
             }
-            if clip.crop.is_active() || clip.mask.is_active() {
-                nested_canvas = apply_crop_and_mask(&nested_canvas, &clip.crop, &clip.mask);
+            if clip.crop.is_active() || eff_mask.is_active() {
+                nested_canvas = apply_crop_and_mask(&nested_canvas, &clip.crop, &eff_mask);
             }
             composite_transformed_frame(dst, &nested_canvas, &transform, clip.blend_mode);
+        }
+        ClipContent::Generator(gen_kind) => {
+            let mut gen_frame = rasterize_generator(
+                gen_kind,
+                project,
+                cache,
+                fonts,
+                timeline_time,
+                local_time,
+                out_w,
+                out_h,
+            );
+            if allow_fx && clip.chroma_key.enabled {
+                gen_frame = apply_chroma_key(&gen_frame, &clip.chroma_key);
+            }
+            if allow_fx && clip.has_active_effects() {
+                crate::effects::apply_video_effects(&mut gen_frame, &clip.effects, local_time);
+            }
+            if clip.crop.is_active() || eff_mask.is_active() {
+                gen_frame = apply_crop_and_mask(&gen_frame, &clip.crop, &eff_mask);
+            }
+            composite_transformed_frame(dst, &gen_frame, &transform, clip.blend_mode);
+        }
+        ClipContent::Multicam(mc_data) => {
+            if let Some(mut mc_frame) = render_multicam_frame(
+                mc_data,
+                project,
+                cache,
+                fonts,
+                clip,
+                timeline_time,
+                local_time,
+                out_w,
+                out_h,
+                opts,
+            ) {
+                if allow_fx && clip.chroma_key.enabled {
+                    mc_frame = apply_chroma_key(&mc_frame, &clip.chroma_key);
+                }
+                if allow_fx && clip.has_active_effects() {
+                    crate::effects::apply_video_effects(&mut mc_frame, &clip.effects, local_time);
+                }
+                if clip.crop.is_active() || eff_mask.is_active() {
+                    mc_frame = apply_crop_and_mask(&mc_frame, &clip.crop, &eff_mask);
+                }
+                composite_transformed_frame(dst, &mc_frame, &transform, clip.blend_mode);
+            }
         }
         ClipContent::Adjustment | ClipContent::Audio { .. } => {}
     }
@@ -596,6 +712,15 @@ pub fn apply_crop_and_mask(src: &RgbaFrame, crop: &CropRect, mask: &ClipMask) ->
                         let ny = (v - mcy) / mhh;
                         let r = (nx * nx + ny * ny).sqrt();
                         (r - 1.0) * mhw.min(mhh)
+                    }
+                    MaskShape::Polygon => {
+                        if mask.points.len() >= 3 {
+                            polygon_sdf(u, v, &mask.points)
+                        } else {
+                            let dx = (u - mcx).abs() - mhw;
+                            let dy = (v - mcy).abs() - mhh;
+                            dx.max(dy)
+                        }
                     }
                 };
                 let mut cov = if feather <= 1e-4 {
@@ -2256,4 +2381,589 @@ fn draw_ellipse(
             }
         }
     }
+}
+
+/// Exact signed distance to a closed polygon (`<= 0` inside, `> 0` outside) in normalized coordinates.
+fn polygon_sdf(px: f32, py: f32, pts: &[[f32; 2]]) -> f32 {
+    let n = pts.len();
+    if n < 3 {
+        return 1.0;
+    }
+    let mut min_d2 = f32::INFINITY;
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let a = pts[j];
+        let b = pts[i];
+        // Ray-casting even-odd interior test
+        if ((a[1] > py) != (b[1] > py))
+            && (px < (b[0] - a[0]) * (py - a[1]) / (b[1] - a[1] + 1e-9) + a[0])
+        {
+            inside = !inside;
+        }
+        // Squared distance to edge segment a..b
+        let ex = b[0] - a[0];
+        let ey = b[1] - a[1];
+        let wx = px - a[0];
+        let wy = py - a[1];
+        let len2 = ex * ex + ey * ey;
+        let t = if len2 > 1e-9 {
+            ((wx * ex + wy * ey) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dx = wx - ex * t;
+        let dy = wy - ey * t;
+        let d2 = dx * dx + dy * dy;
+        if d2 < min_d2 {
+            min_d2 = d2;
+        }
+        j = i;
+    }
+    let dist = min_d2.sqrt();
+    if inside { -dist } else { dist }
+}
+
+/// Rasterizes a procedural video generator (`SolidColor`, `LinearGradient`, `Shape`, `CountdownTimer`, `AudioVisualizer`).
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_generator(
+    kind: &GeneratorKind,
+    project: &Project,
+    cache: &MediaCache,
+    fonts: &FontRegistry,
+    timeline_time: f64,
+    local_time: f64,
+    out_w: u32,
+    out_h: u32,
+) -> RgbaFrame {
+    let w = out_w.max(2);
+    let h = out_h.max(2);
+    match kind {
+        GeneratorKind::SolidColor { color } => RgbaFrame::new(w, h, *color),
+        GeneratorKind::LinearGradient {
+            start_color,
+            end_color,
+            angle_deg,
+            animate_speed,
+        } => {
+            let mut frame = RgbaFrame::new(w, h, [0, 0, 0, 255]);
+            let rad = ((*angle_deg as f64 + local_time * (*animate_speed as f64))
+                .to_radians()) as f32;
+            let dx = rad.cos();
+            let dy = rad.sin();
+            let wf = w as f32;
+            let hf = h as f32;
+            for y in 0..h as usize {
+                let ny = (y as f32 + 0.5) / hf - 0.5;
+                let row = y * w as usize * 4;
+                for x in 0..w as usize {
+                    let nx = (x as f32 + 0.5) / wf - 0.5;
+                    let t = (nx * dx + ny * dy + 0.5).clamp(0.0, 1.0);
+                    let inv = 1.0 - t;
+                    let idx = row + x * 4;
+                    for c in 0..4 {
+                        frame.data[idx + c] =
+                            (start_color[c] as f32 * inv + end_color[c] as f32 * t)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            frame
+        }
+        GeneratorKind::Shape {
+            shape_kind,
+            fill_color,
+            stroke_color,
+            stroke_width_rel,
+            corner_radius,
+        } => {
+            let sz = w.min(h).clamp(64, 720);
+            let mut frame = RgbaFrame::new(sz, sz, [0, 0, 0, 0]);
+            let sw = stroke_width_rel.clamp(0.0, 0.15);
+            let cr = corner_radius.clamp(0.0, 0.45);
+            let star_pts: Vec<[f32; 2]> = if *shape_kind == GeneratorShapeKind::Star {
+                (0..10)
+                    .map(|i| {
+                        let a = -std::f32::consts::FRAC_PI_2
+                            + (i as f32) * std::f32::consts::TAU / 10.0;
+                        let r = if i % 2 == 0 { 0.44 } else { 0.19 };
+                        [0.5 + r * a.cos(), 0.5 + r * a.sin()]
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let tri_pts = [[0.5, 0.08], [0.92, 0.88], [0.08, 0.88]];
+            let sf = sz as f32;
+            for y in 0..sz as usize {
+                let v = (y as f32 + 0.5) / sf;
+                let row = y * sz as usize * 4;
+                for x in 0..sz as usize {
+                    let u = (x as f32 + 0.5) / sf;
+                    let sdf = match shape_kind {
+                        GeneratorShapeKind::Circle => {
+                            ((u - 0.5).hypot(v - 0.5)) - 0.44
+                        }
+                        GeneratorShapeKind::Rectangle => {
+                            let half = 0.42 - cr;
+                            let qx = (u - 0.5).abs() - half;
+                            let qy = (v - 0.5).abs() - half;
+                            qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - cr
+                        }
+                        GeneratorShapeKind::Triangle => polygon_sdf(u, v, &tri_pts),
+                        GeneratorShapeKind::Star => polygon_sdf(u, v, &star_pts),
+                    };
+                    let idx = row + x * 4;
+                    let aa = 1.5 / sf;
+                    if sdf <= aa {
+                        let fill_a = ((aa - sdf) / (2.0 * aa)).clamp(0.0, 1.0);
+                        blend_pixel(
+                            &mut frame.data[idx..idx + 4],
+                            fill_color[0],
+                            fill_color[1],
+                            fill_color[2],
+                            (fill_color[3] as f32 / 255.0) * fill_a,
+                        );
+                    }
+                    if sw > 1e-4 {
+                        let edge_d = sdf.abs() - sw * 0.5;
+                        if edge_d <= aa {
+                            let st_a = ((aa - edge_d) / (2.0 * aa)).clamp(0.0, 1.0);
+                            blend_pixel(
+                                &mut frame.data[idx..idx + 4],
+                                stroke_color[0],
+                                stroke_color[1],
+                                stroke_color[2],
+                                (stroke_color[3] as f32 / 255.0) * st_a,
+                            );
+                        }
+                    }
+                }
+            }
+            frame
+        }
+        GeneratorKind::CountdownTimer {
+            start_seconds,
+            count_up,
+            color,
+            bg_color,
+            font_size_rel,
+        } => {
+            let val = if *count_up {
+                (*start_seconds + local_time).max(0.0)
+            } else {
+                (*start_seconds - local_time).max(0.0)
+            };
+            let mins = (val / 60.0).floor() as u32;
+            let secs = (val % 60.0).floor() as u32;
+            let tenths = ((val - val.floor()) * 10.0).floor() as u32;
+            let label = format!("{mins:02}:{secs:02}.{tenths}");
+            let props = TextProperties {
+                text: label,
+                font_size_rel: font_size_rel.clamp(0.04, 0.35),
+                color: *color,
+                outline_enabled: true,
+                outline_color: [0, 0, 0, 210],
+                bg_enabled: bg_color[3] > 0,
+                bg_color: *bg_color,
+                bg_padding_rel: 0.024,
+                alignment: TextAlign::Center,
+                ..TextProperties::default()
+            };
+            rasterize_text(&props, fonts, w, h).unwrap_or_else(|| RgbaFrame::new(w, h, [0, 0, 0, 0]))
+        }
+        GeneratorKind::AudioVisualizer {
+            bar_count,
+            color_low,
+            color_high,
+            style,
+        } => {
+            let mut frame = RgbaFrame::new(w, h, [0, 0, 0, 0]);
+            let bars = (*bar_count).clamp(8, 64);
+            let sr = 16_000u32;
+            let win_frames = 512usize;
+            let samples = crate::audio::mix_audio_range(
+                project,
+                cache,
+                (timeline_time - 0.016).max(0.0),
+                win_frames,
+                sr,
+            );
+            let mono: Vec<f32> = samples
+                .chunks_exact(2)
+                .map(|c| 0.5 * (c[0] + c[1]))
+                .collect();
+
+            match style {
+                VisualizerStyle::Waveform => {
+                    let mid_y = h as f32 * 0.5;
+                    let amp_h = h as f32 * 0.42;
+                    let stroke_w = (h as f32 * 0.010).max(2.0);
+                    let n = mono.len().max(2);
+                    for i in 0..n - 1 {
+                        let x0 = (i as f32 / (n - 1) as f32) * w as f32;
+                        let x1 = ((i + 1) as f32 / (n - 1) as f32) * w as f32;
+                        let y0 = mid_y - mono[i].clamp(-1.0, 1.0) * amp_h;
+                        let y1 = mid_y - mono[i + 1].clamp(-1.0, 1.0) * amp_h;
+                        let frac = i as f32 / (n - 1) as f32;
+                        let col = lerp_rgba(*color_low, *color_high, frac);
+                        draw_capsule(&mut frame, x0, y0, x1, y1, stroke_w * 0.5, col);
+                    }
+                }
+                VisualizerStyle::Bars | VisualizerStyle::MirrorBars => {
+                    // Band-energy approximation via Goertzel magnitudes across log-spaced frequencies
+                    let mut mags = vec![0.0_f32; bars];
+                    let n = mono.len();
+                    for (bi, mag) in mags.iter_mut().enumerate() {
+                        let frac = bi as f32 / (bars.saturating_sub(1).max(1)) as f32;
+                        let freq = 60.0 * (4500.0_f32 / 60.0).powf(frac);
+                        let omega = std::f32::consts::TAU * freq / sr as f32;
+                        let coeff = 2.0 * omega.cos();
+                        let mut s1 = 0.0_f32;
+                        let mut s2 = 0.0_f32;
+                        for &x in &mono {
+                            let s0 = x + coeff * s1 - s2;
+                            s2 = s1;
+                            s1 = s0;
+                        }
+                        let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+                        let val = (power.sqrt() / (n.max(1) as f32 * 0.14)).powf(0.65);
+                        *mag = val.clamp(0.03, 1.0);
+                    }
+
+                    let pad_x = w as f32 * 0.06;
+                    let avail_w = (w as f32 - pad_x * 2.0).max(8.0);
+                    let slot_w = avail_w / bars as f32;
+                    let bar_w = (slot_w * 0.72).max(2.0);
+                    for (bi, &mag) in mags.iter().enumerate() {
+                        let frac = bi as f32 / (bars.saturating_sub(1).max(1)) as f32;
+                        let col = lerp_rgba(*color_low, *color_high, frac);
+                        let x0 = (pad_x + bi as f32 * slot_w).round() as u32;
+                        let x1 = ((x0 as f32 + bar_w).round() as u32).min(w);
+                        let (y0, y1) = if *style == VisualizerStyle::MirrorBars {
+                            let half = (mag * h as f32 * 0.42).max(2.0);
+                            let cy = h as f32 * 0.5;
+                            ((cy - half).max(0.0) as u32, (cy + half).min(h as f32) as u32)
+                        } else {
+                            let bh = (mag * h as f32 * 0.78).max(3.0);
+                            let bottom = (h as f32 * 0.90) as u32;
+                            (bottom.saturating_sub(bh as u32), bottom.min(h))
+                        };
+                        let a = col[3] as f32 / 255.0;
+                        for py in y0..y1 {
+                            let row = py as usize * w as usize * 4;
+                            for px in x0..x1 {
+                                let idx = row + px as usize * 4;
+                                blend_pixel(&mut frame.data[idx..idx + 4], col[0], col[1], col[2], a);
+                            }
+                        }
+                    }
+                }
+            }
+            frame
+        }
+    }
+}
+
+#[inline]
+fn lerp_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    [
+        (a[0] as f32 * inv + b[0] as f32 * t).round() as u8,
+        (a[1] as f32 * inv + b[1] as f32 * t).round() as u8,
+        (a[2] as f32 * inv + b[2] as f32 * t).round() as u8,
+        (a[3] as f32 * inv + b[3] as f32 * t).round() as u8,
+    ]
+}
+
+/// Renders either the active angle or a 2x2 angle preview grid for a Multicam Clip.
+#[allow(clippy::too_many_arguments)]
+fn render_multicam_frame(
+    mc: &MulticamClipData,
+    project: &Project,
+    cache: &MediaCache,
+    fonts: &FontRegistry,
+    clip: &Clip,
+    timeline_time: f64,
+    local_time: f64,
+    out_w: u32,
+    out_h: u32,
+    opts: RenderOptions,
+) -> Option<RgbaFrame> {
+    if mc.angles.is_empty() {
+        return None;
+    }
+    let active_idx = mc.angle_at(local_time);
+    if !opts.multicam_grid_preview || mc.angles.len() == 1 {
+        let angle = &mc.angles[active_idx];
+        let asset = project.get_asset(angle.asset_id)?;
+        let src_t = (clip.source_time_at(timeline_time, asset.duration) + angle.sync_offset_secs)
+            .max(0.0);
+        let frame = cache.get_visual_frame_with_proxy(asset, src_t, out_w, out_h, opts.use_proxy)?;
+        return Some((*frame).clone());
+    }
+
+    // 2x2 Multicam Angle Grid preview
+    let mut grid = RgbaFrame::new(out_w, out_h, [10, 12, 16, 255]);
+    let cell_w = (out_w / 2).max(2);
+    let cell_h = (out_h / 2).max(2);
+    for (i, angle) in mc.angles.iter().take(4).enumerate() {
+        let gx = (i % 2) as u32 * cell_w;
+        let gy = (i / 2) as u32 * cell_h;
+        if let Some(asset) = project.get_asset(angle.asset_id) {
+            let src_t =
+                (clip.source_time_at(timeline_time, asset.duration) + angle.sync_offset_secs)
+                    .max(0.0);
+            if let Some(src) =
+                cache.get_visual_frame_with_proxy(asset, src_t, cell_w, cell_h, opts.use_proxy)
+            {
+                let small = downscale_rgba_frame(&src, cell_w, cell_h);
+                for y in 0..cell_h {
+                    let srow = y as usize * cell_w as usize * 4;
+                    let drow = (gy + y) as usize * out_w as usize * 4 + gx as usize * 4;
+                    let len = (cell_w as usize * 4).min(grid.data.len().saturating_sub(drow));
+                    grid.data[drow..drow + len].copy_from_slice(&small.data[srow..srow + len]);
+                }
+            }
+        }
+        // Highlight active angle border in red/gold
+        let border_col = if i == active_idx {
+            [245, 70, 75, 255]
+        } else {
+            [60, 68, 86, 255]
+        };
+        let bw = if i == active_idx { 4u32 } else { 1u32 };
+        for y in gy..(gy + cell_h).min(out_h) {
+            for x in gx..(gx + cell_w).min(out_w) {
+                if x < gx + bw || x + bw >= gx + cell_w || y < gy + bw || y + bw >= gy + cell_h {
+                    grid.set_pixel(x, y, border_col);
+                }
+            }
+        }
+        // Small camera badge label
+        let badge_props = TextProperties {
+            text: format!("{} {}", i + 1, angle.label),
+            font_size_rel: 0.045,
+            color: [255, 255, 255, 240],
+            outline_enabled: false,
+            bg_enabled: true,
+            bg_color: if i == active_idx {
+                [210, 42, 48, 220]
+            } else {
+                [16, 20, 30, 180]
+            },
+            bg_padding_rel: 0.01,
+            alignment: TextAlign::Left,
+            ..TextProperties::default()
+        };
+        if let Some(badge) = rasterize_text(&badge_props, fonts, cell_w, cell_h) {
+            for by in 0..badge.height {
+                let dy = gy + 6 + by;
+                if dy >= out_h {
+                    break;
+                }
+                for bx in 0..badge.width {
+                    let dx = gx + 6 + bx;
+                    if dx >= out_w {
+                        break;
+                    }
+                    let s = badge.get_pixel(bx, by);
+                    if s[3] > 0 {
+                        let idx = (dy as usize * out_w as usize + dx as usize) * 4;
+                        blend_pixel(&mut grid.data[idx..idx + 4], s[0], s[1], s[2], s[3] as f32 / 255.0);
+                    }
+                }
+            }
+        }
+    }
+    Some(grid)
+}
+
+/// Configuration for the pure-Rust 2D SAD block-matching motion tracker.
+#[derive(Debug, Clone, Copy)]
+pub struct MotionTrackConfig {
+    /// Initial normalized target position `[x, y]` in `0.0..=1.0` at clip start (or `start_time`).
+    pub start_norm: [f32; 2],
+    /// Half-width of the tracked patch in pixels (on the 320x180 tracking proxy).
+    pub template_radius_px: usize,
+    /// Half-width of the per-frame search window in pixels.
+    pub search_radius_px: usize,
+    /// Tracking sample rate (e.g., `15.0` fps).
+    pub step_fps: f64,
+}
+
+impl Default for MotionTrackConfig {
+    fn default() -> Self {
+        Self {
+            start_norm: [0.5, 0.5],
+            template_radius_px: 10,
+            search_radius_px: 20,
+            step_fps: 15.0,
+        }
+    }
+}
+
+/// Tracks a 2D point across a video clip using SAD (Sum of Absolute Differences) block matching.
+/// Returns a sequence of `(timeline_time, [norm_x, norm_y])` samples.
+pub fn track_point_in_video(
+    project: &Project,
+    cache: &MediaCache,
+    source_clip_id: ClipId,
+    config: MotionTrackConfig,
+) -> Vec<(f64, [f32; 2])> {
+    let Some((_, clip)) = project.find_clip(source_clip_id) else {
+        return Vec::new();
+    };
+    let asset_id = match &clip.content {
+        ClipContent::Video { asset_id, .. } => *asset_id,
+        _ => return Vec::new(),
+    };
+    let Some(asset) = project.get_asset(asset_id) else {
+        return Vec::new();
+    };
+
+    let tw = 320u32;
+    let th = 180u32;
+    let step_fps = config.step_fps.clamp(4.0, 30.0);
+    let total_steps = ((clip.duration * step_fps).ceil() as usize).clamp(2, 600);
+    let r = config.template_radius_px.clamp(4, 24) as i32;
+    let sr = config.search_radius_px.clamp(6, 48) as i32;
+    let patch_side = (r * 2 + 1) as usize;
+
+    let frame_to_luma = |f: &RgbaFrame| -> Vec<u8> {
+        let small = downscale_rgba_frame(f, tw, th);
+        small
+            .data
+            .chunks_exact(4)
+            .map(|p| ((77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32) >> 8) as u8)
+            .collect()
+    };
+
+    let mut cur_x = (config.start_norm[0].clamp(0.02, 0.98) * tw as f32).round() as i32;
+    let mut cur_y = (config.start_norm[1].clamp(0.02, 0.98) * th as f32).round() as i32;
+    let mut template: Vec<f32> = Vec::new();
+    let mut results = Vec::with_capacity(total_steps);
+
+    for step in 0..total_steps {
+        let local_t = (step as f64 / step_fps).min(clip.duration);
+        let tl_t = clip.start_time + local_t;
+        let src_t = clip.source_time_at(tl_t, asset.duration);
+        let Some(frame) = cache.get_visual_frame_with_proxy(asset, src_t, tw, th, false) else {
+            continue;
+        };
+        let luma = frame_to_luma(&frame);
+
+        if template.is_empty() {
+            template = vec![0.0; patch_side * patch_side];
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let sx = (cur_x + dx).clamp(0, tw as i32 - 1) as usize;
+                    let sy = (cur_y + dy).clamp(0, th as i32 - 1) as usize;
+                    template[((dy + r) as usize) * patch_side + (dx + r) as usize] =
+                        luma[sy * tw as usize + sx] as f32;
+                }
+            }
+            results.push((tl_t, [cur_x as f32 / tw as f32, cur_y as f32 / th as f32]));
+            continue;
+        }
+
+        // Coarse-to-fine 2px then 1px SAD search within search window
+        let mut best_x = cur_x;
+        let mut best_y = cur_y;
+        let mut best_sad = f32::INFINITY;
+        let eval_sad = |cx: i32, cy: i32| -> f32 {
+            let mut sad = 0.0_f32;
+            for dy in (-r..=r).step_by(2) {
+                let sy = (cy + dy).clamp(0, th as i32 - 1) as usize;
+                let row = sy * tw as usize;
+                let trow = ((dy + r) as usize) * patch_side;
+                for dx in (-r..=r).step_by(2) {
+                    let sx = (cx + dx).clamp(0, tw as i32 - 1) as usize;
+                    let diff = luma[row + sx] as f32 - template[trow + (dx + r) as usize];
+                    sad += diff.abs();
+                }
+            }
+            sad
+        };
+
+        let min_x = (cur_x - sr).max(r);
+        let max_x = (cur_x + sr).min(tw as i32 - 1 - r);
+        let min_y = (cur_y - sr).max(r);
+        let max_y = (cur_y + sr).min(th as i32 - 1 - r);
+
+        for cy in (min_y..=max_y).step_by(2) {
+            for cx in (min_x..=max_x).step_by(2) {
+                let s = eval_sad(cx, cy);
+                if s < best_sad {
+                    best_sad = s;
+                    best_x = cx;
+                    best_y = cy;
+                }
+            }
+        }
+        // 1px local refinement around coarse best
+        let rx0 = (best_x - 2).max(r);
+        let rx1 = (best_x + 2).min(tw as i32 - 1 - r);
+        let ry0 = (best_y - 2).max(r);
+        let ry1 = (best_y + 2).min(th as i32 - 1 - r);
+        for cy in ry0..=ry1 {
+            for cx in rx0..=rx1 {
+                let s = eval_sad(cx, cy);
+                if s < best_sad {
+                    best_sad = s;
+                    best_x = cx;
+                    best_y = cy;
+                }
+            }
+        }
+
+        cur_x = best_x;
+        cur_y = best_y;
+        // Gentle exponential moving average template update to adapt to lighting without drifting
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let sx = (cur_x + dx).clamp(0, tw as i32 - 1) as usize;
+                let sy = (cur_y + dy).clamp(0, th as i32 - 1) as usize;
+                let tidx = ((dy + r) as usize) * patch_side + (dx + r) as usize;
+                template[tidx] = template[tidx] * 0.85 + luma[sy * tw as usize + sx] as f32 * 0.15;
+            }
+        }
+        results.push((tl_t, [cur_x as f32 / tw as f32, cur_y as f32 / th as f32]));
+    }
+    results
+}
+
+/// Bakes a tracked 2D trajectory `[(timeline_time, [norm_x, norm_y])]` into motion keyframes on `target_clip_id`.
+pub fn apply_tracked_path_to_clip(
+    project: &mut Project,
+    target_clip_id: ClipId,
+    samples: &[(f64, [f32; 2])],
+    preserve_initial_offset: bool,
+) -> usize {
+    if samples.is_empty() {
+        return 0;
+    }
+    let Some((_, clip)) = project.find_clip_mut(target_clip_id) else {
+        return 0;
+    };
+    let base_t = clip.transform;
+    let (off_x, off_y) = if preserve_initial_offset {
+        (base_t.x - samples[0].1[0], base_t.y - samples[0].1[1])
+    } else {
+        (0.0, 0.0)
+    };
+    clip.keyframes.clear();
+    for &(tl_t, pos) in samples {
+        let local_t = tl_t - clip.start_time;
+        if local_t >= -1e-3 && local_t <= clip.duration + 1e-3 {
+            let mut tr = base_t;
+            tr.x = (pos[0] + off_x).clamp(0.0, 1.0);
+            tr.y = (pos[1] + off_y).clamp(0.0, 1.0);
+            clip.upsert_keyframe(local_t.clamp(0.0, clip.duration), tr, Easing::Linear);
+        }
+    }
+    clip.smooth_keyframes(1);
+    clip.keyframes.len()
 }

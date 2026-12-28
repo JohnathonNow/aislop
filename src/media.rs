@@ -3208,3 +3208,77 @@ pub fn blend_rgba_frames(a: &RgbaFrame, b: &RgbaFrame, t: f32) -> RgbaFrame {
         data,
     }
 }
+
+/// Analyzes a video asset using frame-to-frame 16-bin RGB histogram + mean-luma difference scoring
+/// to detect editorial scene cuts automatically. Returns cut timestamps relative to `start_t`.
+pub fn detect_scene_cuts(
+    asset: &MediaAsset,
+    cache: &MediaCache,
+    start_t: f64,
+    duration: f64,
+    sensitivity: f32,
+) -> Vec<f64> {
+    let dur = duration.max(0.0);
+    if asset.kind == MediaKind::Audio || dur < 0.4 {
+        return Vec::new();
+    }
+    let sample_fps = 4.0_f64;
+    let total_steps = ((dur * sample_fps).ceil() as usize).clamp(2, 600);
+    let mut scores: Vec<(f64, f32)> = Vec::with_capacity(total_steps);
+    let mut prev_hist: Option<[f32; 48]> = None;
+
+    for i in 0..total_steps {
+        let local_t = (i as f64 / sample_fps).min(dur);
+        let src_t = (start_t + local_t).max(0.0);
+        let Some(frame) = cache.get_visual_frame_with_proxy(asset, src_t, 96, 54, true) else {
+            continue;
+        };
+        let mut hist = [0.0_f32; 48];
+        let mut count = 0.0_f32;
+        let stride = (frame.data.len() / 4 / 1200).max(1);
+        for px in frame.data.chunks_exact(4).step_by(stride) {
+            hist[(px[0] >> 4) as usize] += 1.0;
+            hist[16 + (px[1] >> 4) as usize] += 1.0;
+            hist[32 + (px[2] >> 4) as usize] += 1.0;
+            count += 1.0;
+        }
+        if count > 0.0 {
+            let inv = 1.0 / (count * 3.0);
+            for h in &mut hist {
+                *h *= inv;
+            }
+        }
+        if let Some(prev) = prev_hist {
+            // L1 histogram difference in [0.0, 2.0]
+            let diff: f32 = hist
+                .iter()
+                .zip(prev.iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum();
+            scores.push((local_t, diff));
+        }
+        prev_hist = Some(hist);
+    }
+
+    if scores.is_empty() {
+        return Vec::new();
+    }
+    let mean: f32 = scores.iter().map(|(_, s)| *s).sum::<f32>() / scores.len() as f32;
+    // Higher sensitivity => lower threshold
+    let base_thresh = 0.58 - sensitivity.clamp(0.1, 1.0) * 0.36;
+    let threshold = base_thresh.max(mean * 2.2);
+
+    let min_gap = 0.55_f64;
+    let mut cuts = Vec::new();
+    let mut last_cut = -10.0_f64;
+    for i in 0..scores.len() {
+        let (t, sc) = scores[i];
+        let prev_sc = if i > 0 { scores[i - 1].1 } else { 0.0 };
+        let next_sc = if i + 1 < scores.len() { scores[i + 1].1 } else { 0.0 };
+        if sc >= threshold && sc >= prev_sc && sc >= next_sc && (t - last_cut) >= min_gap {
+            cuts.push(t);
+            last_cut = t;
+        }
+    }
+    cuts
+}

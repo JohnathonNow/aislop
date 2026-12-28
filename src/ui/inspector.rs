@@ -2,14 +2,18 @@ use crate::audio::{
     analyze_audio_loudness, compute_normalize_gain, detect_audio_beats,
     generate_auto_ducking_keyframes, trim_silence_from_clip,
 };
+use crate::compositor::{
+    apply_tracked_path_to_clip, track_point_in_video, MotionTrackConfig,
+};
 use crate::effects::eval_five_point_curve;
+use crate::media::detect_scene_cuts;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::model::parse_cube_lut;
 use crate::model::{
-    BlendMode, ChromaKeyFilter, ClipContent, ClipTransition, DrawingTool, Easing, EffectPreset,
-    LutPreset, MaskShape, MirrorMode, SceneGroupId, TextAlign, TextAnimationKind, TrackId,
-    TrackKind, TransitionKind, VideoEffect, VideoEffectKind, VideoEffectParams,
-    SCENE_GROUP_PALETTE,
+    eval_cubic_bezier, BlendMode, ChromaKeyFilter, ClipContent, ClipId, ClipMask, ClipTransition,
+    DrawingTool, Easing, EffectPreset, GeneratorKind, GeneratorShapeKind, LutPreset, MaskShape,
+    MirrorMode, SceneGroupId, TextAlign, TextAnimationKind, TrackId, TrackKind, TransitionKind,
+    VideoEffect, VideoEffectKind, VideoEffectParams, VisualizerStyle, SCENE_GROUP_PALETTE,
 };
 use crate::ui::{CanvasMode, EditorApp};
 use eframe::egui;
@@ -78,6 +82,11 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut auto_duck_track_req: Option<TrackId> = None;
     let mut detect_beats_requested = false;
     let mut trim_silence_requested = false;
+    let mut run_motion_track_requested = false;
+    let mut bake_track_target_req: Option<ClipId> = None;
+    let mut detect_cuts_markers_req = false;
+    let mut auto_split_cuts_req = false;
+    let mut auto_sync_multicam_req = false;
     let mut start_mouse_track_requested = false;
     let mut stop_mouse_track_requested = false;
     let mut start_draw_record_requested = false;
@@ -413,35 +422,64 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         .selectable_value(&mut clip.mask.shape, sh, sh.label())
                                         .clicked()
                                     {
+                                        if sh == MaskShape::Polygon {
+                                            clip.mask.ensure_polygon_points();
+                                        }
                                         changed = true;
                                     }
                                 }
                             });
                     });
                     if clip.mask.is_active() {
-                        if ui
-                            .add(egui::Slider::new(&mut clip.mask.center_x, 0.0..=1.0).text("Center X"))
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .add(egui::Slider::new(&mut clip.mask.center_y, 0.0..=1.0).text("Center Y"))
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .add(egui::Slider::new(&mut clip.mask.width, 0.05..=1.5).text("Width"))
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .add(egui::Slider::new(&mut clip.mask.height, 0.05..=1.5).text("Height"))
-                            .changed()
-                        {
-                            changed = true;
+                        if clip.mask.shape == MaskShape::Polygon {
+                            ui.label(
+                                egui::RichText::new("Drag pink vertices directly on the preview canvas.")
+                                    .small()
+                                    .weak(),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.small_button("+ Add Vertex").clicked() {
+                                    clip.mask.ensure_polygon_points();
+                                    let n = clip.mask.points.len();
+                                    let a = clip.mask.points[n - 1];
+                                    let b = clip.mask.points[0];
+                                    clip.mask.points.push([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]);
+                                    changed = true;
+                                }
+                                if clip.mask.points.len() > 3 && ui.small_button("- Vertex").clicked() {
+                                    clip.mask.points.pop();
+                                    changed = true;
+                                }
+                                if ui.small_button("Reset Quad").clicked() {
+                                    clip.mask.points = ClipMask::default_polygon_points();
+                                    changed = true;
+                                }
+                            });
+                        } else {
+                            if ui
+                                .add(egui::Slider::new(&mut clip.mask.center_x, 0.0..=1.0).text("Center X"))
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .add(egui::Slider::new(&mut clip.mask.center_y, 0.0..=1.0).text("Center Y"))
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .add(egui::Slider::new(&mut clip.mask.width, 0.05..=1.5).text("Width"))
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .add(egui::Slider::new(&mut clip.mask.height, 0.05..=1.5).text("Height"))
+                                .changed()
+                            {
+                                changed = true;
+                            }
                         }
                         if ui
                             .add(egui::Slider::new(&mut clip.mask.feather, 0.0..=0.4).text("Feather"))
@@ -452,7 +490,100 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                         if ui.checkbox(&mut clip.mask.invert, "Invert Mask").changed() {
                             changed = true;
                         }
+                        // Animated Rotoscoping Mask Keyframes
+                        let mask_local_t = (playhead - clip.start_time).clamp(0.0, clip.duration);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("+ Mask KF").clicked() {
+                                clip.mask.upsert_keyframe(mask_local_t);
+                                changed = true;
+                            }
+                            if !clip.mask.keyframes.is_empty() {
+                                if ui.small_button("Del Mask KF").clicked() {
+                                    clip.mask.remove_keyframe_near(mask_local_t, 0.15);
+                                    changed = true;
+                                }
+                                if ui.small_button("Clear KF").clicked() {
+                                    clip.mask.keyframes.clear();
+                                    changed = true;
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("{} KF", clip.mask.keyframes.len()))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(245, 145, 255)),
+                                );
+                            }
+                        });
                     }
+                });
+            }
+
+            // 2D Point Motion Tracker & Scene-Cut Detection (Video clips)
+            if matches!(clip.content, ClipContent::Video { .. }) {
+                ui.separator();
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("2D Motion Tracker & Scene Cuts")
+                        .strong()
+                        .color(egui::Color32::from_rgb(100, 235, 165)),
+                )
+                .default_open(app.motion_track_pick_mode || !app.last_tracked_path.is_empty())
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .selectable_label(app.motion_track_pick_mode, "Pick Track Target")
+                            .on_hover_text("Click or drag the green target box on the preview canvas")
+                            .clicked()
+                        {
+                            app.motion_track_pick_mode = !app.motion_track_pick_mode;
+                        }
+                        if ui
+                            .small_button("Run 2D Track")
+                            .on_hover_text("Track target point across video frames using SAD block matching")
+                            .clicked()
+                        {
+                            run_motion_track_requested = true;
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Target: ({:.2}, {:.2})  |  Tracked: {} pts",
+                            app.motion_track_point[0],
+                            app.motion_track_point[1],
+                            app.last_tracked_path.len()
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                    if !app.last_tracked_path.is_empty() {
+                        ui.label(egui::RichText::new("Pin Tracked Path to Overlay:").small());
+                        ui.horizontal_wrapped(|ui| {
+                            for tr in &app.project.tracks {
+                                for other in &tr.clips {
+                                    if other.id != clip_id && other.is_visual() {
+                                        if ui.small_button(&other.name).clicked() {
+                                            bake_track_target_req = Some(other.id);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .small_button("Detect Scene Cuts -> Markers")
+                            .on_hover_text("Scan footage for editorial scene cuts and drop markers")
+                            .clicked()
+                        {
+                            detect_cuts_markers_req = true;
+                        }
+                        if ui
+                            .small_button("Auto-Split Shots")
+                            .on_hover_text("Automatically split this video clip at every detected scene cut")
+                            .clicked()
+                        {
+                            auto_split_cuts_req = true;
+                        }
+                    });
                 });
             }
 
@@ -1152,6 +1283,40 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 });
                         });
 
+                        // Interactive Cubic Bezier Curve Editor (Value & Speed Graph)
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new("Keyframe Curve Editor (Cubic Bezier)")
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(255, 200, 105)),
+                        )
+                        .default_open(matches!(app.default_easing, Easing::CubicBezier { .. }))
+                        .show(ui, |ui| {
+                            if draw_bezier_curve_editor(ui, clip_id, &mut app.default_easing) {
+                                // Also update nearest preceding keyframe on this clip if present
+                                let lt = (playhead - clip.start_time).clamp(0.0, clip.duration);
+                                if let Some(kf) = clip
+                                    .keyframes
+                                    .iter_mut()
+                                    .rev()
+                                    .find(|k| k.time_offset <= lt + 0.05)
+                                {
+                                    kf.easing = app.default_easing;
+                                    changed = true;
+                                }
+                            }
+                            if !clip.keyframes.is_empty()
+                                && ui
+                                    .small_button("Apply Curve to All KFs")
+                                    .clicked()
+                            {
+                                for kf in &mut clip.keyframes {
+                                    kf.easing = app.default_easing;
+                                }
+                                changed = true;
+                            }
+                        });
+
                         let local_t = (playhead - clip.start_time).clamp(0.0, clip.duration);
                         ui.horizontal(|ui| {
                             if ui.button("+ Keyframe Here").clicked() {
@@ -1787,6 +1952,13 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                     {
                         changed = true;
                     }
+                    if ui
+                        .checkbox(&mut audio.preserve_pitch, "Preserve Pitch on Speed Change")
+                        .on_hover_text("Uses WSOLA granular time-stretching to maintain natural vocal pitch when clip speed != 1.0x")
+                        .changed()
+                    {
+                        changed = true;
+                    }
 
                     // Audio Volume / Pan Envelope Keyframes (Ducking)
                     ui.horizontal(|ui| {
@@ -1882,6 +2054,92 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                             .changed()
                         {
                             changed = true;
+                        }
+                        ui.separator();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut audio.effects.high_pass_hz, 0.0..=800.0)
+                                    .text("High-Pass")
+                                    .suffix(" Hz"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut audio.effects.low_pass_hz, 0.0..=16000.0)
+                                    .text("Low-Pass")
+                                    .suffix(" Hz"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut audio.effects.pitch_semitones, -12.0..=12.0)
+                                    .text("Pitch Shift")
+                                    .suffix(" st")
+                                    .fixed_decimals(1),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut audio.effects.delay_mix, 0.0..=1.0)
+                                    .text("Delay Mix")
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if audio.effects.delay_mix > 0.01 {
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut audio.effects.delay_ms, 20.0..=1000.0)
+                                        .text("Delay Time")
+                                        .suffix(" ms"),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut audio.effects.delay_feedback, 0.0..=0.85)
+                                        .text("Feedback")
+                                        .fixed_decimals(2),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut audio.effects.reverb_mix, 0.0..=1.0)
+                                    .text("Reverb Mix")
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if audio.effects.reverb_mix > 0.01 {
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut audio.effects.reverb_room, 0.1..=1.0)
+                                        .text("Room Size")
+                                        .fixed_decimals(2),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
                         }
                         if audio.effects.is_active() && ui.small_button("Reset Audio FX").clicked() {
                             audio.effects.reset();
@@ -1991,6 +2249,205 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                         decompose_compound_requested = true;
                     }
                 }
+                ClipContent::Generator(gen_kind) => {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("Generator: {}", gen_kind.label()))
+                            .strong()
+                            .color(egui::Color32::from_rgb(130, 215, 255)),
+                    );
+                    match gen_kind {
+                        GeneratorKind::SolidColor { color } => {
+                            ui.horizontal(|ui| {
+                                ui.label("Color:");
+                                if ui.color_edit_button_srgba_unmultiplied(color).changed() {
+                                    changed = true;
+                                }
+                            });
+                        }
+                        GeneratorKind::LinearGradient {
+                            start_color,
+                            end_color,
+                            angle_deg,
+                            animate_speed,
+                        } => {
+                            ui.horizontal(|ui| {
+                                ui.label("Start:");
+                                if ui.color_edit_button_srgba_unmultiplied(start_color).changed() {
+                                    changed = true;
+                                }
+                                ui.label("End:");
+                                if ui.color_edit_button_srgba_unmultiplied(end_color).changed() {
+                                    changed = true;
+                                }
+                            });
+                            if ui.add(egui::Slider::new(angle_deg, 0.0..=360.0).text("Angle°")).changed() {
+                                changed = true;
+                            }
+                            if ui.add(egui::Slider::new(animate_speed, -120.0..=120.0).text("Spin °/s")).changed() {
+                                changed = true;
+                            }
+                        }
+                        GeneratorKind::Shape {
+                            shape_kind,
+                            fill_color,
+                            stroke_color,
+                            stroke_width_rel,
+                            corner_radius,
+                        } => {
+                            egui::ComboBox::from_id_salt("gen_shape_kind")
+                                .selected_text(shape_kind.label())
+                                .show_ui(ui, |ui| {
+                                    for &sk in GeneratorShapeKind::ALL {
+                                        if ui.selectable_value(shape_kind, sk, sk.label()).clicked() {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            ui.horizontal(|ui| {
+                                ui.label("Fill:");
+                                if ui.color_edit_button_srgba_unmultiplied(fill_color).changed() {
+                                    changed = true;
+                                }
+                                ui.label("Stroke:");
+                                if ui.color_edit_button_srgba_unmultiplied(stroke_color).changed() {
+                                    changed = true;
+                                }
+                            });
+                            if ui.add(egui::Slider::new(stroke_width_rel, 0.0..=0.08).text("Stroke W")).changed() {
+                                changed = true;
+                            }
+                            if *shape_kind == GeneratorShapeKind::Rectangle
+                                && ui.add(egui::Slider::new(corner_radius, 0.0..=0.4).text("Corners")).changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                        GeneratorKind::CountdownTimer {
+                            start_seconds,
+                            count_up,
+                            color,
+                            bg_color,
+                            font_size_rel,
+                        } => {
+                            if ui.add(egui::DragValue::new(start_seconds).speed(0.5).range(0.0..=3600.0).prefix("Start: ").suffix("s")).changed() {
+                                changed = true;
+                            }
+                            if ui.checkbox(count_up, "Count Up (Stopwatch)").changed() {
+                                changed = true;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("Text:");
+                                if ui.color_edit_button_srgba_unmultiplied(color).changed() {
+                                    changed = true;
+                                }
+                                ui.label("Box:");
+                                if ui.color_edit_button_srgba_unmultiplied(bg_color).changed() {
+                                    changed = true;
+                                }
+                            });
+                            if ui.add(egui::Slider::new(font_size_rel, 0.04..=0.30).text("Size")).changed() {
+                                changed = true;
+                            }
+                        }
+                        GeneratorKind::AudioVisualizer {
+                            bar_count,
+                            color_low,
+                            color_high,
+                            style,
+                        } => {
+                            egui::ComboBox::from_id_salt("gen_viz_style")
+                                .selected_text(style.label())
+                                .show_ui(ui, |ui| {
+                                    for &st in VisualizerStyle::ALL {
+                                        if ui.selectable_value(style, st, st.label()).clicked() {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            if ui.add(egui::Slider::new(bar_count, 8..=64).text("Bars")).changed() {
+                                changed = true;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("Low:");
+                                if ui.color_edit_button_srgba_unmultiplied(color_low).changed() {
+                                    changed = true;
+                                }
+                                ui.label("High:");
+                                if ui.color_edit_button_srgba_unmultiplied(color_high).changed() {
+                                    changed = true;
+                                }
+                            });
+                        }
+                    }
+                }
+                ClipContent::Multicam(mc) => {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Multicam Clip ({} angles, {} cuts)",
+                            mc.angles.len(),
+                            mc.cuts.len()
+                        ))
+                        .strong()
+                        .color(egui::Color32::from_rgb(255, 175, 110)),
+                    );
+                    ui.label(
+                        egui::RichText::new("Press keys 1–4 during playback to switch camera angles live!")
+                            .small()
+                            .weak(),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut app.multicam_grid_preview, "2×2 Angle Grid")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui.small_button("Auto-Sync Audio").clicked() {
+                            auto_sync_multicam_req = true;
+                        }
+                    });
+                    let local_t = (playhead - clip.start_time).clamp(0.0, clip.duration);
+                    let active_ang = mc.angle_at(local_t);
+                    let mut cut_to_angle: Option<usize> = None;
+                    for (ai, ang) in mc.angles.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(active_ang == ai, format!("[{}] {}", ai + 1, ang.label))
+                                .clicked()
+                            {
+                                cut_to_angle = Some(ai);
+                            }
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut ang.sync_offset_secs)
+                                        .speed(0.02)
+                                        .suffix("s"),
+                                )
+                                .on_hover_text("Camera sync offset in seconds")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                    }
+                    if let Some(ai) = cut_to_angle {
+                        mc.record_cut(local_t, ai);
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Audio Source:").small());
+                        for ai in 0..mc.angles.len() {
+                            if ui
+                                .selectable_value(&mut mc.active_audio_angle, ai, format!("Cam {}", ai + 1))
+                                .clicked()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                }
                 ClipContent::Image { .. } => {}
             }
         });
@@ -2078,6 +2535,62 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
         } else {
             "No silent gaps (< -38 dB for >= 0.45s) found.".into()
         };
+    }
+    if run_motion_track_requested {
+        let cfg = MotionTrackConfig {
+            start_norm: app.motion_track_point,
+            ..MotionTrackConfig::default()
+        };
+        let samples = track_point_in_video(&app.project, &app.media_cache, clip_id, cfg);
+        let n = samples.len();
+        app.last_tracked_path = samples;
+        app.motion_track_pick_mode = false;
+        app.status_toast = format!("2D Motion Tracker completed: {n} tracked samples ready to pin.");
+    }
+    if let Some(target_cid) = bake_track_target_req {
+        app.push_undo();
+        let path = app.last_tracked_path.clone();
+        let baked = apply_tracked_path_to_clip(&mut app.project, target_cid, &path, false);
+        app.mark_dirty();
+        app.status_toast = format!("Pinned overlay with {baked} tracked motion keyframe(s).");
+    }
+    if detect_cuts_markers_req || auto_split_cuts_req {
+        if let Some((c_start, c_src_in, c_dur, aid)) =
+            app.project.find_clip(clip_id).and_then(|(_, c)| {
+                if let ClipContent::Video { asset_id, .. } = &c.content {
+                    Some((c.start_time, c.source_in, c.duration, *asset_id))
+                } else {
+                    None
+                }
+            })
+        {
+            if let Some(asset) = app.project.get_asset(aid).cloned() {
+                let cuts = detect_scene_cuts(&asset, &app.media_cache, c_src_in, c_dur, 0.55);
+                if cuts.is_empty() {
+                    app.status_toast = "No strong scene cuts detected in clip.".into();
+                } else {
+                    app.push_undo();
+                    let abs_cuts: Vec<f64> = cuts.iter().map(|t| c_start + *t).collect();
+                    if auto_split_cuts_req {
+                        let created = app.project.split_clip_at_times(clip_id, &abs_cuts);
+                        app.mark_dirty();
+                        app.status_toast = format!(
+                            "Auto-split video at {} scene cut(s) into {} shot(s).",
+                            abs_cuts.len(),
+                            created.len() + 1
+                        );
+                    } else {
+                        for (idx, t) in abs_cuts.iter().enumerate() {
+                            app.project.add_marker(*t, format!("Cut {}", idx + 1), Some([240, 108, 128]));
+                        }
+                        app.status_toast = format!("Detected {} scene cut(s) and added markers.", abs_cuts.len());
+                    }
+                }
+            }
+        }
+    }
+    if auto_sync_multicam_req {
+        app.auto_sync_multicam(clip_id);
     }
     if delete_requested {
         app.push_undo();
@@ -3544,6 +4057,118 @@ fn draw_curve_editor(
         let ky = rect.max.y - vy.clamp(0.0, 1.0) * rect.height();
         p.circle_filled(egui::pos2(kx, ky), 4.0, stroke_col);
         p.circle_stroke(egui::pos2(kx, ky), 4.0, egui::Stroke::new(1.0_f32, egui::Color32::BLACK));
+    }
+
+    changed
+}
+
+/// Interactive 2D Cubic Bezier Keyframe Curve Editor (Value Curve + Speed Derivative Overlay).
+fn draw_bezier_curve_editor(ui: &mut egui::Ui, id_salt: u64, easing: &mut Easing) -> bool {
+    let mut changed = false;
+    let (mut x1, mut y1, mut x2, mut y2) = easing.to_bezier_controls();
+
+    ui.horizontal_wrapped(|ui| {
+        for (lbl, nx1, ny1, nx2, ny2) in [
+            ("Smooth", 0.42_f32, 0.0_f32, 0.58_f32, 1.0_f32),
+            ("Snap In", 0.12, 0.88, 0.25, 1.0),
+            ("Whip", 0.78, 0.0, 0.22, 1.0),
+            ("Overshoot", 0.34, 1.42, 0.64, 1.0),
+        ] {
+            if ui.small_button(lbl).clicked() {
+                *easing = Easing::from_bezier_controls(nx1, ny1, nx2, ny2);
+                changed = true;
+                (x1, y1, x2, y2) = easing.to_bezier_controls();
+            }
+        }
+    });
+
+    let size = egui::vec2(ui.available_width().min(220.0), 108.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let inner = rect.shrink(12.0);
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0, egui::Color32::from_rgb(15, 18, 25));
+    p.rect_stroke(
+        rect,
+        3.0,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(55, 62, 78)),
+        egui::StrokeKind::Inside,
+    );
+
+    let to_screen = |u: f32, v: f32| -> egui::Pos2 {
+        egui::pos2(
+            inner.min.x + u * inner.width(),
+            inner.max.y - v * inner.height(),
+        )
+    };
+
+    // Baseline 0..1 box & diagonal
+    p.rect_stroke(
+        inner,
+        0.0,
+        egui::Stroke::new(0.6_f32, egui::Color32::from_rgba_unmultiplied(90, 100, 120, 75)),
+        egui::StrokeKind::Inside,
+    );
+
+    // Draw Speed Graph (derivative dy/dt) faintly in cyan beneath Value Graph
+    let steps = 40usize;
+    let mut val_pts = Vec::with_capacity(steps + 1);
+    let mut spd_pts = Vec::with_capacity(steps);
+    let mut prev_y = 0.0_f32;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let y = eval_cubic_bezier(x1, y1, x2, y2, t);
+        val_pts.push(to_screen(t, y));
+        if i > 0 {
+            let dy = ((y - prev_y) * steps as f32 * 0.35).clamp(0.0, 1.0);
+            spd_pts.push(to_screen(t - 0.5 / steps as f32, dy));
+        }
+        prev_y = y;
+    }
+    if spd_pts.len() >= 2 {
+        p.add(egui::Shape::line(
+            spd_pts,
+            egui::Stroke::new(1.1_f32, egui::Color32::from_rgba_unmultiplied(85, 200, 240, 110)),
+        ));
+    }
+    p.add(egui::Shape::line(
+        val_pts,
+        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 205, 85)),
+    ));
+
+    // Tangent lines & draggable P1 / P2 control knobs
+    let p0_s = to_screen(0.0, 0.0);
+    let p3_s = to_screen(1.0, 1.0);
+    let p1_s = to_screen(x1, y1);
+    let p2_s = to_screen(x2, y2);
+    p.line_segment([p0_s, p1_s], egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 130, 175)));
+    p.line_segment([p3_s, p2_s], egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 225, 175)));
+
+    for (idx, (pt_s, col)) in [
+        (p1_s, egui::Color32::from_rgb(255, 130, 175)),
+        (p2_s, egui::Color32::from_rgb(120, 225, 175)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        p.circle_filled(pt_s, 5.0, col);
+        p.circle_stroke(pt_s, 5.0, egui::Stroke::new(1.0_f32, egui::Color32::BLACK));
+        let hrect = egui::Rect::from_center_size(pt_s, egui::vec2(14.0, 14.0));
+        let hresp = ui.interact(hrect, ui.id().with(("bezier_pt", id_salt, idx)), egui::Sense::drag());
+        if hresp.dragged() {
+            if let Some(pos) = hresp.interact_pointer_pos() {
+                let nu = ((pos.x - inner.min.x) / inner.width()).clamp(0.0, 1.0);
+                let nv = (1.0 - (pos.y - inner.min.y) / inner.height()).clamp(-0.5, 1.5);
+                if idx == 0 {
+                    x1 = nu;
+                    y1 = nv;
+                } else {
+                    x2 = nu;
+                    y2 = nv;
+                }
+                *easing = Easing::from_bezier_controls(x1, y1, x2, y2);
+                changed = true;
+            }
+        }
     }
 
     changed

@@ -1746,6 +1746,7 @@ fn test_crop_shape_masks_and_blend_modes() {
         height: 0.5,
         feather: 0.05,
         invert: false,
+        ..ClipMask::default()
     };
     let masked = apply_crop_and_mask(&solid, &CropRect::default(), &mask);
     assert_eq!(masked.get_pixel(50, 50)[3], 255);
@@ -1855,6 +1856,7 @@ fn test_audio_keyframes_effects_and_vu_meter() {
                 noise_gate_db: -90.0,
                 comp_threshold_db: -18.0,
                 comp_ratio: 3.0,
+                ..AudioEffects::default()
             };
         }
     }
@@ -2011,6 +2013,7 @@ fn test_adjustment_layers_and_track_level_effects() {
             height: 0.4,
             feather: 0.0,
             invert: false,
+            ..ClipMask::default()
         };
     }
     let masked = render_frame(&project, &cache, &fonts, 1.0, 64, 36);
@@ -2743,4 +2746,737 @@ fn test_extended_export_formats_presets_overlays_and_audio_mastering() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+// =========================================================================
+// Tests for TODO Items 21–30
+// =========================================================================
+
+#[test]
+fn test_2d_motion_tracker_and_pinning_overlay() {
+    use rust_video_editor::compositor::{
+        apply_tracked_path_to_clip, track_point_in_video, MotionTrackConfig,
+    };
+    use rust_video_editor::model::{AudioProperties, TextProperties};
+
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+    let w = 160u32;
+    let h = 90u32;
+    let fps = 15.0_f64;
+    let total_frames = 16usize; // ~1.0s
+
+    // Build synthetic video: a bright white 20x20 square moving horizontally from x=0.25 to x=0.65
+    let mut frames = Vec::with_capacity(total_frames);
+    for i in 0..total_frames {
+        let mut f = RgbaFrame::new(w, h, [18, 22, 30, 255]);
+        let frac = i as f32 / (total_frames - 1) as f32;
+        let cx = ((0.25 + 0.40 * frac) * w as f32).round() as i32;
+        let cy = (0.50 * h as f32).round() as i32;
+        for dy in -10..=10 {
+            for dx in -10..=10 {
+                let px = (cx + dx).clamp(0, w as i32 - 1) as u32;
+                let py = (cy + dy).clamp(0, h as i32 - 1) as u32;
+                f.set_pixel(px, py, [250, 250, 250, 255]);
+            }
+        }
+        frames.push(std::sync::Arc::new(f));
+    }
+
+    let aid = project.alloc_id();
+    let asset = cache
+        .insert_predecoded_video(aid, "moving_box.avi".into(), w, h, fps, 1.0, frames, None)
+        .expect("insert moving box video");
+    project.assets.push(asset);
+
+    let v1 = project.first_track_of_kind(TrackKind::Video).unwrap();
+    let vid_cid = project.alloc_id();
+    project.add_clip_to_track(
+        v1,
+        Clip::new(
+            vid_cid,
+            "Tracked Footage",
+            0.0,
+            1.0,
+            ClipContent::Video {
+                asset_id: aid,
+                audio: AudioProperties::default(),
+            },
+        ),
+    );
+
+    let samples = track_point_in_video(
+        &project,
+        &cache,
+        vid_cid,
+        MotionTrackConfig {
+            start_norm: [0.25, 0.50],
+            template_radius_px: 10,
+            search_radius_px: 20,
+            step_fps: 15.0,
+        },
+    );
+    assert!(samples.len() >= 10, "Expected >=10 tracked samples, got {}", samples.len());
+    let first = samples.first().unwrap().1;
+    let last = samples.last().unwrap().1;
+    assert!((first[0] - 0.25).abs() < 0.05, "Start X should be near 0.25, got {}", first[0]);
+    assert!(last[0] > 0.55, "Tracked end X should follow moving square >0.55, got {}", last[0]);
+    assert!((last[1] - 0.50).abs() < 0.08, "Tracked Y should stay near 0.50, got {}", last[1]);
+
+    // Pin tracked path onto a Text callout overlay
+    let text_cid = project.alloc_id();
+    project.add_clip_to_track(
+        v1,
+        Clip::new(
+            text_cid,
+            "Pinned Label",
+            0.0,
+            1.0,
+            ClipContent::Text(TextProperties::default()),
+        ),
+    );
+    let baked = apply_tracked_path_to_clip(&mut project, text_cid, &samples, false);
+    assert!(baked >= 10, "Expected >=10 baked motion keyframes, got {baked}");
+    let (_, pinned) = project.find_clip(text_cid).unwrap();
+    let tr_start = pinned.evaluate_transform(0.0);
+    let tr_end = pinned.evaluate_transform(1.0);
+    assert!(
+        tr_end.x > tr_start.x + 0.25,
+        "Pinned overlay should move right: start={} end={}",
+        tr_start.x,
+        tr_end.x
+    );
+}
+
+#[test]
+fn test_polygon_mask_and_mask_keyframes() {
+    use rust_video_editor::compositor::apply_crop_and_mask;
+    use rust_video_editor::model::{ClipMask, CropRect, MaskShape};
+
+    let solid = RgbaFrame::new(100, 100, [220, 120, 40, 255]);
+    let mut mask = ClipMask {
+        shape: MaskShape::Polygon,
+        points: vec![[0.5, 0.2], [0.8, 0.5], [0.5, 0.8], [0.2, 0.5]],
+        feather: 0.0,
+        invert: false,
+        ..ClipMask::default()
+    };
+
+    let masked = apply_crop_and_mask(&solid, &CropRect::default(), &mask);
+    assert_eq!(masked.get_pixel(50, 50)[3], 255, "Center inside diamond should be opaque");
+    assert_eq!(masked.get_pixel(5, 5)[3], 0, "Corner outside diamond should be transparent");
+    assert_eq!(masked.get_pixel(95, 95)[3], 0, "Opposite corner should be transparent");
+
+    // Keyframe polygon vertices across time and verify smooth interpolation
+    mask.points = vec![[0.1, 0.2], [0.3, 0.2], [0.3, 0.8], [0.1, 0.8]];
+    mask.center_x = 0.2;
+    mask.upsert_keyframe(0.0);
+
+    mask.points = vec![[0.7, 0.2], [0.9, 0.2], [0.9, 0.8], [0.7, 0.8]];
+    mask.center_x = 0.8;
+    mask.upsert_keyframe(2.0);
+    assert_eq!(mask.keyframes.len(), 2);
+
+    let mid = mask.evaluate_at(1.0);
+    assert!((mid.center_x - 0.5).abs() < 1e-3, "Midpoint center_x should be 0.5, got {}", mid.center_x);
+    assert!((mid.points[0][0] - 0.4).abs() < 1e-3, "Midpoint vertex 0 X should be 0.4, got {}", mid.points[0][0]);
+    let mid_frame = apply_crop_and_mask(&solid, &CropRect::default(), &mid);
+    assert_eq!(mid_frame.get_pixel(50, 50)[3], 255, "Midpoint polygon covers center (0.5, 0.5)");
+    assert_eq!(mid_frame.get_pixel(15, 50)[3], 0, "Left edge outside midpoint polygon");
+
+    assert!(mask.remove_keyframe_near(0.0, 0.05));
+    assert_eq!(mask.keyframes.len(), 1);
+}
+
+#[test]
+fn test_cubic_bezier_easing_and_speed_ramp_quadrature() {
+    let smooth = Easing::smooth_bezier();
+    assert!((smooth.apply(0.0) - 0.0).abs() < 1e-5);
+    assert!((smooth.apply(1.0) - 1.0).abs() < 1e-5);
+    let q1 = smooth.apply(0.25);
+    let q2 = smooth.apply(0.50);
+    let q3 = smooth.apply(0.75);
+    assert!(q1 > 0.0 && q1 < q2 && q2 < q3 && q3 < 1.0, "Smooth bezier should be monotonic: {q1}, {q2}, {q3}");
+
+    // Overshoot cubic-bezier (y1 > 1.0)
+    let overshoot = Easing::from_bezier_controls(0.3, 1.5, 0.7, 1.5);
+    let (x1, y1, x2, y2) = overshoot.to_bezier_controls();
+    assert!((x1 - 0.3).abs() < 0.01 && (y1 - 1.5).abs() < 0.01);
+    assert!((x2 - 0.7).abs() < 0.01 && (y2 - 1.5).abs() < 0.01);
+    assert!(overshoot.apply(0.5) > 1.0, "Overshoot bezier should exceed 1.0 at t=0.5");
+
+    // Speed ramp with CubicBezier easing integrates smoothly via quadrature
+    let mut clip = Clip::new(
+        1,
+        "Bezier Ramp",
+        0.0,
+        2.0,
+        ClipContent::Adjustment,
+    );
+    clip.upsert_speed_keyframe(0.0, 1.0, Easing::Linear);
+    clip.upsert_speed_keyframe(2.0, 3.0, Easing::smooth_bezier());
+    let integrated = clip.integrated_source_offset(2.0);
+    assert!(
+        (integrated - 4.0).abs() < 0.15,
+        "Symmetric S-curve ramp from 1x to 3x over 2s should integrate near 4.0s, got {integrated}"
+    );
+}
+
+#[test]
+fn test_audio_mixer_solo_gain_pan_and_master_bus() {
+    use rust_video_editor::audio::{compute_audio_levels, compute_per_track_levels};
+    use rust_video_editor::media::AudioBuffer;
+    use rust_video_editor::model::{AudioProperties, MasterAudioBus};
+
+    let sr = 24_000u32;
+    let frames = sr as usize; // 1.0s
+    let make_sine = |freq: f32, amp: f32| -> AudioBuffer {
+        let mut s = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = (std::f32::consts::TAU * freq * i as f32 / sr as f32).sin() * amp;
+            s.push(v);
+            s.push(v);
+        }
+        AudioBuffer::new(sr, 2, s)
+    };
+
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+    let a1 = project.alloc_id();
+    let a2 = project.alloc_id();
+    cache.audio.insert(a1, std::sync::Arc::new(make_sine(440.0, 0.4)));
+    cache.audio.insert(a2, std::sync::Arc::new(make_sine(880.0, 0.4)));
+    for (id, name) in [(a1, "tone1.wav"), (a2, "tone2.wav")] {
+        project.assets.push(MediaAsset {
+            id,
+            name: name.into(),
+            path: PathBuf::from(name),
+            kind: MediaKind::Audio,
+            duration: 1.0,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            has_audio: true,
+            procedural_tag: None,
+        });
+    }
+
+    let t1 = project.add_track("Audio A", TrackKind::Audio);
+    let t2 = project.add_track("Audio B", TrackKind::Audio);
+    let c1 = project.alloc_id();
+    let c2 = project.alloc_id();
+    project.add_clip_to_track(
+        t1,
+        Clip::new(c1, "Tone A", 0.0, 1.0, ClipContent::Audio { asset_id: a1, audio: AudioProperties::default() }),
+    );
+    project.add_clip_to_track(
+        t2,
+        Clip::new(c2, "Tone B", 0.0, 1.0, ClipContent::Audio { asset_id: a2, audio: AudioProperties::default() }),
+    );
+
+    // 1. Track Solo mutes non-soloed tracks
+    project.tracks.iter_mut().find(|t| t.id == t1).unwrap().solo = true;
+    assert!(project.any_track_soloed());
+    let levels = compute_per_track_levels(&project, &cache, 0.2);
+    assert!(levels[&t1].rms_l > 0.1, "Soloed track A should be audible");
+    assert!(levels[&t2].rms_l < 1e-4, "Non-soloed track B should be muted");
+
+    // 2. Track Pan hard-left
+    project.tracks.iter_mut().find(|t| t.id == t1).unwrap().pan = -1.0;
+    let panned = mix_audio_range(&project, &cache, 0.2, 2400, sr);
+    let panned_vu = compute_audio_levels(&panned);
+    assert!(panned_vu.rms_l > panned_vu.rms_r * 5.0, "Hard-left pan should isolate left channel");
+
+    // 3. Master Bus stereo_width = 0.0 collapses stereo to mono
+    project.master_bus = MasterAudioBus {
+        stereo_width: 0.0,
+        ..MasterAudioBus::default()
+    };
+    let mono_mix = mix_audio_range(&project, &cache, 0.2, 2400, sr);
+    let max_diff = mono_mix
+        .chunks_exact(2)
+        .map(|c| (c[0] - c[1]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_diff < 1e-3, "Master stereo_width=0.0 should collapse L/R to mono, diff={max_diff}");
+
+    // 4. Master Bus limiter clamps boosted signal near ceiling (-6 dB ~= 0.501)
+    project.tracks.iter_mut().find(|t| t.id == t1).unwrap().pan = 0.0;
+    project.tracks.iter_mut().find(|t| t.id == t1).unwrap().gain = 3.0;
+    project.master_bus = MasterAudioBus {
+        limiter_ceiling_db: -6.0,
+        ..MasterAudioBus::default()
+    };
+    let limited = mix_audio_range(&project, &cache, 0.2, 2400, sr);
+    let peak = limited.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    assert!(peak <= 0.52, "Master bus -6 dB limiter should clamp peak near 0.50, got {peak}");
+}
+
+#[test]
+fn test_creative_audio_fx_and_pitch_preserving_time_stretch() {
+    use rust_video_editor::audio::{apply_pitch_shift_inplace, compute_audio_levels};
+    use rust_video_editor::media::AudioBuffer;
+    use rust_video_editor::model::{AudioEffects, AudioProperties};
+
+    let sr = 24_000u32;
+    let frames = sr as usize; // 1.0s
+    let make_tone = |freq: f32| -> AudioBuffer {
+        let mut s = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = (std::f32::consts::TAU * freq * i as f32 / sr as f32).sin() * 0.5;
+            s.push(v);
+            s.push(v);
+        }
+        AudioBuffer::new(sr, 2, s)
+    };
+    let make_burst = || -> AudioBuffer {
+        let mut s = vec![0.0_f32; frames * 2];
+        for i in 0..(sr as usize / 10) {
+            let v = (std::f32::consts::TAU * 660.0 * i as f32 / sr as f32).sin() * 0.7;
+            s[i * 2] = v;
+            s[i * 2 + 1] = v;
+        }
+        AudioBuffer::new(sr, 2, s)
+    };
+
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+    let low_id = project.alloc_id();
+    let high_id = project.alloc_id();
+    let burst_id = project.alloc_id();
+    cache.audio.insert(low_id, std::sync::Arc::new(make_tone(120.0)));
+    cache.audio.insert(high_id, std::sync::Arc::new(make_tone(3500.0)));
+    cache.audio.insert(burst_id, std::sync::Arc::new(make_burst()));
+    for (id, name) in [(low_id, "low.wav"), (high_id, "high.wav"), (burst_id, "burst.wav")] {
+        project.assets.push(MediaAsset {
+            id,
+            name: name.into(),
+            path: PathBuf::from(name),
+            kind: MediaKind::Audio,
+            duration: 1.0,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            has_audio: true,
+            procedural_tag: None,
+        });
+    }
+
+    let tid = project.first_track_of_kind(TrackKind::Audio).unwrap();
+    let cid = project.alloc_id();
+    project.add_clip_to_track(
+        tid,
+        Clip::new(
+            cid,
+            "FX Test",
+            0.0,
+            1.0,
+            ClipContent::Audio {
+                asset_id: low_id,
+                audio: AudioProperties {
+                    effects: AudioEffects {
+                        high_pass_hz: 1500.0,
+                        ..AudioEffects::default()
+                    },
+                    ..AudioProperties::default()
+                },
+            },
+        ),
+    );
+    let hpf_low = compute_audio_levels(&mix_audio_range(&project, &cache, 0.2, 4800, sr));
+
+    // Switch same HPF clip to 3500 Hz tone -> should pass much louder
+    if let Some((_, c)) = project.find_clip_mut(cid) {
+        if let ClipContent::Audio { asset_id, .. } = &mut c.content {
+            *asset_id = high_id;
+        }
+    }
+    let hpf_high = compute_audio_levels(&mix_audio_range(&project, &cache, 0.2, 4800, sr));
+    assert!(
+        hpf_high.rms_l > hpf_low.rms_l * 3.0,
+        "1500Hz HPF should attenuate 120Hz ({}) vs 3500Hz ({})",
+        hpf_low.rms_l,
+        hpf_high.rms_l
+    );
+
+    // LPF @ 400Hz should attenuate 3500Hz
+    if let Some((_, c)) = project.find_clip_mut(cid) {
+        if let ClipContent::Audio { audio, .. } = &mut c.content {
+            audio.effects = AudioEffects {
+                low_pass_hz: 400.0,
+                ..AudioEffects::default()
+            };
+        }
+    }
+    let lpf_high = compute_audio_levels(&mix_audio_range(&project, &cache, 0.2, 4800, sr));
+    assert!(lpf_high.rms_l < hpf_high.rms_l * 0.35, "400Hz LPF should strongly attenuate 3500Hz");
+
+    // Stereo Delay + Schroeder Reverb add tail after a short 0.1s burst ends
+    if let Some((_, c)) = project.find_clip_mut(cid) {
+        if let ClipContent::Audio { asset_id, audio } = &mut c.content {
+            *asset_id = burst_id;
+            audio.effects = AudioEffects {
+                delay_ms: 150.0,
+                delay_feedback: 0.5,
+                delay_mix: 0.6,
+                reverb_room: 0.75,
+                reverb_mix: 0.5,
+                ..AudioEffects::default()
+            };
+        }
+    }
+    let full_wet = mix_audio_range(&project, &cache, 0.0, (sr as f64 * 0.6) as usize, sr);
+    let tail_start = (sr as f64 * 0.22) as usize * 2;
+    let tail_vu = compute_audio_levels(&full_wet[tail_start..]);
+    assert!(tail_vu.rms_l > 0.01, "Delay + Reverb should produce audible tail after burst, got {}", tail_vu.rms_l);
+
+    // Pitch-preserving time stretch (2x speed + preserve_pitch) & direct pitch shifter
+    if let Some((_, c)) = project.find_clip_mut(cid) {
+        c.playback_rate = 2.0;
+        if let ClipContent::Audio { asset_id, audio } = &mut c.content {
+            *asset_id = low_id;
+            audio.preserve_pitch = true;
+            audio.effects = AudioEffects::default();
+        }
+    }
+    let stretched = mix_audio_range(&project, &cache, 0.0, 4800, sr);
+    assert!(stretched.iter().all(|v| v.is_finite()));
+    assert!(compute_audio_levels(&stretched).rms_l > 0.05);
+
+    let mut pitch_buf = make_tone(440.0).samples;
+    apply_pitch_shift_inplace(&mut pitch_buf, sr, 5.0);
+    assert!(pitch_buf.iter().all(|v| v.is_finite()));
+    assert!(compute_audio_levels(&pitch_buf).rms_l > 0.05);
+}
+
+#[test]
+fn test_procedural_video_generators() {
+    use rust_video_editor::model::{GeneratorKind, GeneratorShapeKind, VisualizerStyle};
+
+    let mut cache = MediaCache::new();
+    let (mut project, _) = build_demo_project(&mut cache);
+    // Clear existing visual clips so we inspect each generator cleanly (keep audio for visualizer)
+    for t in &mut project.tracks {
+        if t.kind == TrackKind::Video {
+            t.clips.clear();
+        }
+    }
+    project.background_color = [10, 10, 10, 255];
+    let fonts = FontRegistry::new();
+
+    // 1. SolidColor
+    let c_solid = project.add_generator_clip(
+        GeneratorKind::SolidColor { color: [200, 50, 80, 255] },
+        0.0,
+        2.0,
+    );
+    let f_solid = render_frame(&project, &cache, &fonts, 0.5, 64, 36);
+    assert_eq!(f_solid.get_pixel(32, 18), [200, 50, 80, 255]);
+    project.delete_clip(c_solid);
+
+    // 2. LinearGradient
+    let c_grad = project.add_generator_clip(
+        GeneratorKind::LinearGradient {
+            start_color: [240, 20, 20, 255],
+            end_color: [20, 20, 240, 255],
+            angle_deg: 0.0,
+            animate_speed: 0.0,
+        },
+        0.0,
+        2.0,
+    );
+    let f_grad = render_frame(&project, &cache, &fonts, 0.5, 64, 36);
+    let left_px = f_grad.get_pixel(2, 18);
+    let right_px = f_grad.get_pixel(61, 18);
+    assert!(left_px[0] > right_px[0] + 100 && right_px[2] > left_px[2] + 100);
+    project.delete_clip(c_grad);
+
+    // 3. Vector Shape
+    let c_shape = project.add_generator_clip(
+        GeneratorKind::Shape {
+            shape_kind: GeneratorShapeKind::Circle,
+            fill_color: [40, 220, 100, 255],
+            stroke_color: [255, 255, 255, 255],
+            stroke_width_rel: 0.04,
+            corner_radius: 0.1,
+        },
+        0.0,
+        2.0,
+    );
+    let f_shape = render_frame(&project, &cache, &fonts, 0.5, 64, 64);
+    assert_eq!(f_shape.get_pixel(32, 32), [40, 220, 100, 255]);
+    assert_eq!(f_shape.get_pixel(2, 2), [10, 10, 10, 255]);
+    project.delete_clip(c_shape);
+
+    // 4. CountdownTimer
+    let c_timer = project.add_generator_clip(
+        GeneratorKind::CountdownTimer {
+            start_seconds: 10.0,
+            count_up: false,
+            color: [255, 255, 255, 255],
+            bg_color: [20, 20, 20, 220],
+            font_size_rel: 0.14,
+        },
+        0.0,
+        4.0,
+    );
+    let f_t0 = render_frame(&project, &cache, &fonts, 0.2, 160, 90);
+    let f_t1 = render_frame(&project, &cache, &fonts, 2.2, 160, 90);
+    assert_ne!(f_t0.data, f_t1.data, "Countdown timer frame should update over time");
+    project.delete_clip(c_timer);
+
+    // 5. AudioVisualizer (Bars & Waveform)
+    for style in [VisualizerStyle::Bars, VisualizerStyle::Waveform] {
+        let c_viz = project.add_generator_clip(
+            GeneratorKind::AudioVisualizer {
+                style,
+                bar_count: 16,
+                color_low: [40, 200, 255, 255],
+                color_high: [255, 80, 160, 255],
+            },
+            0.0,
+            3.0,
+        );
+        let f_viz = render_frame(&project, &cache, &fonts, 0.5, 160, 90);
+        let lit_pixels = f_viz
+            .data
+            .chunks_exact(4)
+            .filter(|p| p[0] > 30 || p[1] > 30 || p[2] > 30)
+            .count();
+        assert!(lit_pixels > 20, "AudioVisualizer {style:?} should draw reactive pixels, got {lit_pixels}");
+        project.delete_clip(c_viz);
+    }
+}
+
+#[test]
+fn test_scene_cut_detection_and_smart_split() {
+    use rust_video_editor::media::detect_scene_cuts;
+    use rust_video_editor::model::AudioProperties;
+
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+    let fps = 8.0_f64;
+    let mut frames = Vec::new();
+    // Shot 1 [0..1s]: dark blue, Shot 2 [1..2s]: bright red, Shot 3 [2..3s]: bright green
+    for i in 0..24 {
+        let col = if i < 8 {
+            [15, 25, 180, 255]
+        } else if i < 16 {
+            [240, 30, 20, 255]
+        } else {
+            [30, 235, 40, 255]
+        };
+        frames.push(std::sync::Arc::new(RgbaFrame::new(96, 54, col)));
+    }
+    let aid = project.alloc_id();
+    let asset = cache
+        .insert_predecoded_video(aid, "three_shots.avi".into(), 96, 54, fps, 3.0, frames, None)
+        .expect("insert 3-shot video");
+    project.assets.push(asset.clone());
+
+    let cuts = detect_scene_cuts(&asset, &cache, 0.0, 3.0, 0.5);
+    assert_eq!(cuts.len(), 2, "Should detect 2 scene cuts, got {cuts:?}");
+    assert!((cuts[0] - 1.0).abs() < 0.35, "First cut near 1.0s, got {}", cuts[0]);
+    assert!((cuts[1] - 2.0).abs() < 0.35, "Second cut near 2.0s, got {}", cuts[1]);
+
+    // Smart-split the clip at detected cut times
+    let v1 = project.first_track_of_kind(TrackKind::Video).unwrap();
+    let cid = project.alloc_id();
+    project.add_clip_to_track(
+        v1,
+        Clip::new(
+            cid,
+            "MultiShot",
+            0.0,
+            3.0,
+            ClipContent::Video {
+                asset_id: aid,
+                audio: AudioProperties::default(),
+            },
+        ),
+    );
+    let created = project.split_clip_at_times(cid, &cuts);
+    assert_eq!(created.len(), 2, "Splitting at 2 cuts should create 2 new clips");
+    let track = project.tracks.iter().find(|t| t.id == v1).unwrap();
+    assert_eq!(track.clips.len(), 3, "Track should now contain 3 shot clips");
+    let total_dur: f64 = track.clips.iter().map(|c| c.duration).sum();
+    assert!((total_dur - 3.0).abs() < 1e-3, "Split clips should preserve total duration 3.0s");
+}
+
+#[test]
+fn test_ab_split_screen_and_global_fx_bypass() {
+    use rust_video_editor::compositor::{composite_ab_split, render_frame_with_options, RenderOptions};
+    use rust_video_editor::model::{VideoEffect, VideoEffectKind};
+
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+    let fonts = FontRegistry::new();
+    let aid = project.alloc_id();
+    cache
+        .images
+        .insert(aid, std::sync::Arc::new(RgbaFrame::new(64, 64, [20, 40, 200, 255])));
+    project.assets.push(MediaAsset {
+        id: aid,
+        name: "blue.png".into(),
+        path: PathBuf::from("blue.png"),
+        kind: MediaKind::Image,
+        duration: 4.0,
+        width: 64,
+        height: 64,
+        fps: 0.0,
+        has_audio: false,
+        procedural_tag: None,
+    });
+    let v1 = project.first_track_of_kind(TrackKind::Video).unwrap();
+    let cid = project.alloc_id();
+    let mut clip = Clip::new(cid, "Graded", 0.0, 4.0, ClipContent::Image { asset_id: aid });
+    clip.effects.push(VideoEffect::new(project.alloc_id(), VideoEffectKind::Invert));
+    project.add_clip_to_track(v1, clip);
+
+    let raw = render_frame_with_options(
+        &project,
+        &cache,
+        &fonts,
+        1.0,
+        64,
+        64,
+        RenderOptions {
+            bypass_effects: true,
+            ..RenderOptions::default()
+        },
+    );
+    let graded = render_frame_with_options(
+        &project,
+        &cache,
+        &fonts,
+        1.0,
+        64,
+        64,
+        RenderOptions::default(),
+    );
+    assert_eq!(raw.get_pixel(32, 32), [20, 40, 200, 255]);
+    assert_eq!(graded.get_pixel(32, 32), [235, 215, 55, 255]);
+
+    let split = composite_ab_split(&raw, &graded, 0.5);
+    assert_eq!(split.get_pixel(10, 32), [20, 40, 200, 255], "Left of wipe should show raw frame");
+    assert_eq!(split.get_pixel(54, 32), [235, 215, 55, 255], "Right of wipe should show graded frame");
+}
+
+#[test]
+fn test_multicam_audio_sync_switching_and_quad_grid() {
+    use rust_video_editor::audio::estimate_audio_sync_offset;
+    use rust_video_editor::compositor::{render_frame_with_options, RenderOptions};
+    use rust_video_editor::media::AudioBuffer;
+    use rust_video_editor::model::AudioProperties;
+
+    // 1. Audio waveform cross-correlation sync recovers a known 0.40s offset
+    let sr = 16_000u32;
+    let total_s = 3.0_f64;
+    let n = (sr as f64 * total_s) as usize;
+    let make_claps = |shift_s: f64| -> AudioBuffer {
+        let mut s = vec![0.0_f32; n * 2];
+        for clap_t in [0.5_f64, 1.15, 1.85] {
+            let start = ((clap_t + shift_s) * sr as f64).round() as isize;
+            for k in 0..800 {
+                let idx = start + k;
+                if idx >= 0 && (idx as usize) < n {
+                    let v = (k as f32 * 0.2).sin() * 0.85;
+                    s[idx as usize * 2] = v;
+                    s[idx as usize * 2 + 1] = v;
+                }
+            }
+        }
+        AudioBuffer::new(sr, 2, s)
+    };
+    let ref_buf = make_claps(0.0);
+    let shifted_buf = make_claps(0.40);
+    let est = estimate_audio_sync_offset(&ref_buf, &shifted_buf, 1.5);
+    assert!(
+        (est - 0.40).abs() < 0.06,
+        "Expected multicam audio sync offset ~0.40s, got {est:.3}s"
+    );
+
+    // 2. Group 2 video clips into a Multicam Clip, record a live angle cut, and render both active + 2x2 grid
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+    let fonts = FontRegistry::new();
+
+    let cam1_id = project.alloc_id();
+    let cam2_id = project.alloc_id();
+    let red_frames: Vec<_> = (0..20)
+        .map(|_| std::sync::Arc::new(RgbaFrame::new(64, 36, [230, 30, 30, 255])))
+        .collect();
+    let green_frames: Vec<_> = (0..20)
+        .map(|_| std::sync::Arc::new(RgbaFrame::new(64, 36, [30, 220, 40, 255])))
+        .collect();
+    let a1 = cache
+        .insert_predecoded_video(cam1_id, "cam1.avi".into(), 64, 36, 10.0, 2.0, red_frames, Some(ref_buf))
+        .unwrap();
+    let a2 = cache
+        .insert_predecoded_video(cam2_id, "cam2.avi".into(), 64, 36, 10.0, 2.0, green_frames, Some(shifted_buf))
+        .unwrap();
+    project.assets.push(a1);
+    project.assets.push(a2);
+
+    let v1 = project.first_track_of_kind(TrackKind::Video).unwrap();
+    let c1 = project.alloc_id();
+    let c2 = project.alloc_id();
+    project.add_clip_to_track(
+        v1,
+        Clip::new(c1, "Cam 1", 0.0, 2.0, ClipContent::Video { asset_id: cam1_id, audio: AudioProperties::default() }),
+    );
+    project.add_clip_to_track(
+        v1,
+        Clip::new(c2, "Cam 2", 0.0, 2.0, ClipContent::Video { asset_id: cam2_id, audio: AudioProperties::default() }),
+    );
+
+    let mc_id = project
+        .create_multicam_clip(&[c1, c2], "Interview Multicam")
+        .expect("create multicam clip");
+    if let Some((_, mc_clip)) = project.find_clip_mut(mc_id) {
+        if let ClipContent::Multicam(mc) = &mut mc_clip.content {
+            mc.record_cut(1.0, 1);
+            assert_eq!(mc.angle_at(0.5), 0);
+            assert_eq!(mc.angle_at(1.5), 1);
+        }
+    }
+
+    let f_cam1 = render_frame(&project, &cache, &fonts, 0.5, 64, 36);
+    let f_cam2 = render_frame(&project, &cache, &fonts, 1.5, 64, 36);
+    assert!(f_cam1.get_pixel(32, 18)[0] > 200, "Before cut should render Cam 1 (red)");
+    assert!(f_cam2.get_pixel(32, 18)[1] > 190, "After cut should render Cam 2 (green)");
+
+    // 2x2 multicam grid preview shows Cam 1 top-left and Cam 2 top-right simultaneously
+    let f_grid = render_frame_with_options(
+        &project,
+        &cache,
+        &fonts,
+        0.5,
+        128,
+        72,
+        RenderOptions {
+            multicam_grid_preview: true,
+            ..RenderOptions::default()
+        },
+    );
+    assert!(f_grid.get_pixel(32, 28)[0] > 180, "Quad grid top-left should show Cam 1 (red)");
+    assert!(f_grid.get_pixel(96, 28)[1] > 180, "Quad grid top-right should show Cam 2 (green)");
+}
+
+#[test]
+fn test_shortcuts_config_and_workspace_layouts() {
+    use rust_video_editor::ui::{ShortcutConfig, WorkspaceLayout};
+
+    assert_eq!(WorkspaceLayout::ALL.len(), 4);
+    assert_eq!(ShortcutConfig::parse_egui_key("s"), Some(egui::Key::S));
+    assert_eq!(ShortcutConfig::parse_egui_key("B"), Some(egui::Key::B));
+    assert_eq!(ShortcutConfig::parse_egui_key("F5"), Some(egui::Key::F5));
+    assert_eq!(ShortcutConfig::parse_egui_key("invalid_key"), None);
+
+    let mut cfg = ShortcutConfig::default();
+    cfg.split_key = "Q".to_string();
+    cfg.bypass_fx_key = "F2".to_string();
+    let json = serde_json::to_string(&cfg).expect("serialize ShortcutConfig");
+    let loaded: ShortcutConfig = serde_json::from_str(&json).expect("deserialize ShortcutConfig");
+    assert_eq!(loaded.split_key, "Q");
+    assert_eq!(loaded.bypass_fx_key, "F2");
 }

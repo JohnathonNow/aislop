@@ -1,5 +1,5 @@
 use crate::compositor::sample_clip_source_color;
-use crate::model::{ClipContent, DrawingStroke, DrawingTool, Easing};
+use crate::model::{ClipContent, DrawingStroke, DrawingTool, Easing, MaskShape};
 use crate::ui::{CanvasMode, EditorApp, PreviewQuality, ScopeTab};
 use eframe::egui;
 
@@ -217,6 +217,39 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
             }
             if ui
+                .selectable_label(app.ab_split_enabled, "A/B")
+                .on_hover_text("Compare Raw (left) vs Graded/Filtered (right) with draggable split wipe")
+                .clicked()
+            {
+                app.ab_split_enabled = !app.ab_split_enabled;
+                app.dirty_preview = true;
+            }
+            if ui
+                .selectable_label(app.bypass_all_effects, "FX Off")
+                .on_hover_text("Temporarily bypass all video effects & color grading (B)")
+                .clicked()
+            {
+                app.bypass_all_effects = !app.bypass_all_effects;
+                app.mark_dirty();
+            }
+            egui::ComboBox::from_id_salt("preview_zoom_combo")
+                .selected_text(if (app.preview_zoom - 1.0).abs() < 0.01 && app.preview_pan == [0.0, 0.0] {
+                    "Fit".to_string()
+                } else {
+                    format!("{:.0}%", app.preview_zoom * 100.0)
+                })
+                .width(56.0)
+                .show_ui(ui, |ui| {
+                    for (lbl, z) in [("Fit", 1.0_f32), ("50%", 0.5), ("100%", 1.0), ("150%", 1.5), ("200%", 2.0), ("300%", 3.0)] {
+                        if ui.selectable_label((app.preview_zoom - z).abs() < 0.05 && lbl != "Fit", lbl).clicked() {
+                            app.preview_zoom = z;
+                            if lbl == "Fit" {
+                                app.preview_pan = [0.0, 0.0];
+                            }
+                        }
+                    }
+                });
+            if ui
                 .checkbox(&mut app.project.use_proxies, "Proxy")
                 .on_hover_text("Use lightweight proxy media during preview (exports always use full-res)")
                 .changed()
@@ -261,29 +294,171 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
     ui.painter()
         .rect_filled(viewport_rect, 4.0, egui::Color32::from_rgb(12, 14, 19));
 
-    // Compute aspect-fitted canvas rectangle inside viewport
+    // Compute aspect-fitted canvas rectangle inside viewport, honoring Preview Zoom & Pan
     let proj_aspect = (app.project.width.max(1) as f32) / (app.project.height.max(1) as f32);
     let pad = 10.0;
     let inner_w = (viewport_rect.width() - pad * 2.0).max(32.0);
     let inner_h = (viewport_rect.height() - pad * 2.0).max(32.0);
-    let (canvas_w, canvas_h) = if inner_w / inner_h > proj_aspect {
+    let (fit_w, fit_h) = if inner_w / inner_h > proj_aspect {
         (inner_h * proj_aspect, inner_h)
     } else {
         (inner_w, inner_w / proj_aspect)
     };
+    // Ctrl + scroll zooms preview; middle-button drag pans preview
+    if ui.rect_contains_pointer(viewport_rect) {
+        let scroll_y = ui.input(|i| if i.modifiers.ctrl || i.modifiers.command { i.smooth_scroll_delta.y } else { 0.0 });
+        if scroll_y.abs() > 0.5 {
+            let factor = (1.0 + scroll_y * 0.003).clamp(0.5, 2.0);
+            app.preview_zoom = (app.preview_zoom * factor).clamp(0.25, 4.0);
+        }
+        let mid_drag = ui.input(|i| if i.pointer.middle_down() { i.pointer.delta() } else { egui::Vec2::ZERO });
+        if mid_drag.length_sq() > 0.01 {
+            app.preview_pan[0] += mid_drag.x;
+            app.preview_pan[1] += mid_drag.y;
+        }
+    }
+    let zoom = app.preview_zoom.clamp(0.25, 4.0);
+    let canvas_w = fit_w * zoom;
+    let canvas_h = fit_h * zoom;
     let canvas_rect = egui::Rect::from_center_size(
-        viewport_rect.center(),
+        viewport_rect.center() + egui::vec2(app.preview_pan[0], app.preview_pan[1]),
         egui::vec2(canvas_w, canvas_h),
     );
 
-    // Draw the live composited frame texture
+    // Draw the live composited frame texture (clipped cleanly inside viewport)
     if let Some(tex) = &app.preview_texture {
-        ui.painter().image(
+        ui.painter().with_clip_rect(viewport_rect).image(
             tex.id(),
             canvas_rect,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
+    }
+
+    // Draggable A/B Split-Screen Wipe Divider ("RAW" | "GRADED")
+    if app.ab_split_enabled {
+        let split_x = canvas_rect.min.x + canvas_rect.width() * app.ab_split_pos.clamp(0.02, 0.98);
+        let p = ui.painter().with_clip_rect(viewport_rect);
+        p.line_segment(
+            [egui::pos2(split_x, canvas_rect.min.y), egui::pos2(split_x, canvas_rect.max.y)],
+            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(255, 220, 85)),
+        );
+        p.text(
+            egui::pos2(split_x - 8.0, canvas_rect.min.y + 8.0),
+            egui::Align2::RIGHT_TOP,
+            "RAW",
+            egui::FontId::proportional(11.0),
+            egui::Color32::from_rgb(255, 225, 115),
+        );
+        p.text(
+            egui::pos2(split_x + 8.0, canvas_rect.min.y + 8.0),
+            egui::Align2::LEFT_TOP,
+            "GRADED",
+            egui::FontId::proportional(11.0),
+            egui::Color32::from_rgb(130, 235, 185),
+        );
+        let handle = egui::Rect::from_center_size(
+            egui::pos2(split_x, canvas_rect.center().y),
+            egui::vec2(18.0, canvas_rect.height()),
+        );
+        let ab_resp = ui.interact(handle, ui.id().with("ab_split_wipe"), egui::Sense::drag());
+        if ab_resp.dragged() {
+            if let Some(pos) = ab_resp.interact_pointer_pos() {
+                app.ab_split_pos = ((pos.x - canvas_rect.min.x) / canvas_rect.width()).clamp(0.02, 0.98);
+                app.dirty_preview = true;
+            }
+        }
+    }
+
+    // Interactive 2D Motion Tracker Target Box when picking track point
+    if app.motion_track_pick_mode {
+        let tx = canvas_rect.min.x + app.motion_track_point[0] * canvas_rect.width();
+        let ty = canvas_rect.min.y + app.motion_track_point[1] * canvas_rect.height();
+        let box_rect = egui::Rect::from_center_size(egui::pos2(tx, ty), egui::vec2(36.0, 36.0));
+        let p = ui.painter().with_clip_rect(viewport_rect);
+        p.rect_stroke(
+            box_rect,
+            2.0,
+            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(80, 245, 140)),
+            egui::StrokeKind::Middle,
+        );
+        p.line_segment(
+            [egui::pos2(tx - 10.0, ty), egui::pos2(tx + 10.0, ty)],
+            egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(80, 245, 140)),
+        );
+        p.line_segment(
+            [egui::pos2(tx, ty - 10.0), egui::pos2(tx, ty + 10.0)],
+            egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(80, 245, 140)),
+        );
+        let pick_resp = ui.interact(
+            canvas_rect,
+            ui.id().with("motion_tracker_pick_overlay"),
+            egui::Sense::click_and_drag(),
+        );
+        if (pick_resp.clicked() || pick_resp.dragged()) && pick_resp.interact_pointer_pos().is_some() {
+            let pos = pick_resp.interact_pointer_pos().unwrap();
+            app.motion_track_point = [
+                ((pos.x - canvas_rect.min.x) / canvas_rect.width()).clamp(0.02, 0.98),
+                ((pos.y - canvas_rect.min.y) / canvas_rect.height()).clamp(0.02, 0.98),
+            ];
+        }
+    }
+
+    // Interactive Polygon Mask Vertex Handles on preview canvas
+    if let Some(sel_cid) = app.selected_clip {
+        let poly_pts = app.project.find_clip(sel_cid).and_then(|(_, c)| {
+            if c.mask.shape == MaskShape::Polygon && c.mask.points.len() >= 3 {
+                Some(c.mask.points.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(pts) = poly_pts {
+            let screen_pts: Vec<egui::Pos2> = pts
+                .iter()
+                .map(|p| {
+                    egui::pos2(
+                        canvas_rect.min.x + p[0] * canvas_rect.width(),
+                        canvas_rect.min.y + p[1] * canvas_rect.height(),
+                    )
+                })
+                .collect();
+            let p = ui.painter().with_clip_rect(viewport_rect);
+            p.add(egui::Shape::closed_line(
+                screen_pts.clone(),
+                egui::Stroke::new(1.6_f32, egui::Color32::from_rgb(245, 130, 255)),
+            ));
+            let mut moved_pt: Option<(usize, [f32; 2])> = None;
+            for (vi, &sp) in screen_pts.iter().enumerate() {
+                p.circle_filled(sp, 5.0, egui::Color32::from_rgb(245, 130, 255));
+                p.circle_stroke(sp, 5.0, egui::Stroke::new(1.2_f32, egui::Color32::BLACK));
+                let hrect = egui::Rect::from_center_size(sp, egui::vec2(14.0, 14.0));
+                let hresp = ui.interact(
+                    hrect,
+                    ui.id().with(("poly_mask_vtx", sel_cid, vi)),
+                    egui::Sense::drag(),
+                );
+                if hresp.dragged() {
+                    if let Some(pos) = hresp.interact_pointer_pos() {
+                        moved_pt = Some((
+                            vi,
+                            [
+                                ((pos.x - canvas_rect.min.x) / canvas_rect.width()).clamp(0.0, 1.0),
+                                ((pos.y - canvas_rect.min.y) / canvas_rect.height()).clamp(0.0, 1.0),
+                            ],
+                        ));
+                    }
+                }
+            }
+            if let Some((vi, new_norm)) = moved_pt {
+                if let Some((_, c)) = app.project.find_clip_mut(sel_cid) {
+                    if let Some(slot) = c.mask.points.get_mut(vi) {
+                        *slot = new_norm;
+                    }
+                }
+                app.mark_dirty();
+            }
+        }
     }
 
     // Border around canvas (pulsing/accented when recording mouse tracking, timed drawing, or picking chroma color!)

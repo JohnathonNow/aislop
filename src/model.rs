@@ -94,6 +94,7 @@ pub enum MaskShape {
     None,
     Rectangle,
     Ellipse,
+    Polygon,
 }
 
 impl MaskShape {
@@ -101,6 +102,7 @@ impl MaskShape {
         MaskShape::None,
         MaskShape::Rectangle,
         MaskShape::Ellipse,
+        MaskShape::Polygon,
     ];
 
     pub fn label(&self) -> &'static str {
@@ -108,12 +110,26 @@ impl MaskShape {
             Self::None => "None",
             Self::Rectangle => "Rectangle",
             Self::Ellipse => "Ellipse / Circle",
+            Self::Polygon => "Polygon / Freeform Mask",
         }
     }
 }
 
+/// Animated mask state keyframe in clip-local seconds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaskKeyframe {
+    pub time_offset: f64,
+    pub center_x: f32,
+    pub center_y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub feather: f32,
+    #[serde(default)]
+    pub points: Vec<[f32; 2]>,
+}
+
 /// Normalized geometric mask applied to a clip's source pixels before transform compositing.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClipMask {
     pub shape: MaskShape,
     /// Mask center in normalized source coordinates (`0.5, 0.5` = center).
@@ -126,6 +142,12 @@ pub struct ClipMask {
     pub feather: f32,
     /// When true, keeps pixels outside the shape and hides pixels inside.
     pub invert: bool,
+    /// Normalized polygon vertices `[x, y]` in `0.0..=1.0` when `shape == MaskShape::Polygon`.
+    #[serde(default)]
+    pub points: Vec<[f32; 2]>,
+    /// Optional keyframed mask shapes over clip-local time (rotoscoping / tracking masks).
+    #[serde(default)]
+    pub keyframes: Vec<MaskKeyframe>,
 }
 
 impl Default for ClipMask {
@@ -138,6 +160,8 @@ impl Default for ClipMask {
             height: 0.75,
             feather: 0.04,
             invert: false,
+            points: Vec::new(),
+            keyframes: Vec::new(),
         }
     }
 }
@@ -145,6 +169,106 @@ impl Default for ClipMask {
 impl ClipMask {
     pub fn is_active(&self) -> bool {
         self.shape != MaskShape::None
+    }
+
+    pub fn default_polygon_points() -> Vec<[f32; 2]> {
+        vec![[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]
+    }
+
+    pub fn ensure_polygon_points(&mut self) {
+        if self.points.len() < 3 {
+            self.points = Self::default_polygon_points();
+        }
+    }
+
+    /// Evaluates the mask at `local_time`, interpolating keyframed mask shapes if any exist.
+    pub fn evaluate_at(&self, local_time: f64) -> ClipMask {
+        if self.keyframes.is_empty() {
+            return self.clone();
+        }
+        let t = local_time.max(0.0);
+        let apply_kf = |kf: &MaskKeyframe| {
+            let mut m = self.clone();
+            m.center_x = kf.center_x;
+            m.center_y = kf.center_y;
+            m.width = kf.width;
+            m.height = kf.height;
+            m.feather = kf.feather;
+            if !kf.points.is_empty() {
+                m.points = kf.points.clone();
+            }
+            m
+        };
+        if t <= self.keyframes[0].time_offset {
+            return apply_kf(&self.keyframes[0]);
+        }
+        let last = &self.keyframes[self.keyframes.len() - 1];
+        if t >= last.time_offset {
+            return apply_kf(last);
+        }
+        let idx = self.keyframes.partition_point(|kf| kf.time_offset <= t);
+        let a = &self.keyframes[idx - 1];
+        let b = &self.keyframes[idx];
+        let span = (b.time_offset - a.time_offset).max(1e-6);
+        let u = ((t - a.time_offset) / span).clamp(0.0, 1.0) as f32;
+        let lerp = |x: f32, y: f32| x + (y - x) * u;
+        let mut out = self.clone();
+        out.center_x = lerp(a.center_x, b.center_x);
+        out.center_y = lerp(a.center_y, b.center_y);
+        out.width = lerp(a.width, b.width);
+        out.height = lerp(a.height, b.height);
+        out.feather = lerp(a.feather, b.feather);
+        if a.points.len() == b.points.len() && !a.points.is_empty() {
+            out.points = a
+                .points
+                .iter()
+                .zip(b.points.iter())
+                .map(|(pa, pb)| [lerp(pa[0], pb[0]), lerp(pa[1], pb[1])])
+                .collect();
+        } else if !a.points.is_empty() {
+            out.points = a.points.clone();
+        }
+        out
+    }
+
+    pub fn upsert_keyframe(&mut self, time_offset: f64) {
+        let t = time_offset.max(0.0);
+        let kf = MaskKeyframe {
+            time_offset: t,
+            center_x: self.center_x,
+            center_y: self.center_y,
+            width: self.width,
+            height: self.height,
+            feather: self.feather,
+            points: self.points.clone(),
+        };
+        if let Some(existing) = self
+            .keyframes
+            .iter_mut()
+            .find(|k| (k.time_offset - t).abs() < 0.015)
+        {
+            *existing = kf;
+        } else {
+            self.keyframes.push(kf);
+            self.keyframes.sort_by(|a, b| {
+                a.time_offset
+                    .partial_cmp(&b.time_offset)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+    }
+
+    pub fn remove_keyframe_near(&mut self, time_offset: f64, tolerance: f64) -> bool {
+        if let Some(idx) = self
+            .keyframes
+            .iter()
+            .position(|k| (k.time_offset - time_offset).abs() <= tolerance)
+        {
+            self.keyframes.remove(idx);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1038,12 +1162,25 @@ pub enum TrackKind {
     Audio,
 }
 
+fn default_track_gain() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub id: TrackId,
     pub name: String,
     pub kind: TrackKind,
     pub muted: bool,
+    /// When any track has `solo == true`, all non-solo tracks are muted during audio mixing.
+    #[serde(default)]
+    pub solo: bool,
+    /// Track-level mixer fader gain (`0.0..=2.0`, default `1.0`).
+    #[serde(default = "default_track_gain")]
+    pub gain: f32,
+    /// Track-level stereo pan (`-1.0..=1.0`, default `0.0`).
+    #[serde(default)]
+    pub pan: f32,
     pub hidden: bool,
     pub locked: bool,
     #[serde(default)]
@@ -1061,6 +1198,9 @@ impl Track {
             name: name.into(),
             kind,
             muted: false,
+            solo: false,
+            gain: 1.0,
+            pan: 0.0,
             hidden: false,
             locked: false,
             scene_group_id: None,
@@ -1131,13 +1271,20 @@ impl Transform {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Easing {
     Linear,
     EaseIn,
     EaseOut,
     EaseInOut,
     Hold,
+    /// Custom cubic-Bezier easing curve with control points `P1=(x1/100, y1/100)`, `P2=(x2/100, y2/100)`.
+    CubicBezier {
+        x1: i16,
+        y1: i16,
+        x2: i16,
+        y2: i16,
+    },
 }
 
 impl Easing {
@@ -1147,7 +1294,47 @@ impl Easing {
         Easing::EaseOut,
         Easing::EaseInOut,
         Easing::Hold,
+        Easing::CubicBezier {
+            x1: 42,
+            y1: 0,
+            x2: 58,
+            y2: 100,
+        },
     ];
+
+    pub fn smooth_bezier() -> Self {
+        Self::CubicBezier {
+            x1: 42,
+            y1: 0,
+            x2: 58,
+            y2: 100,
+        }
+    }
+
+    pub fn to_bezier_controls(self) -> (f32, f32, f32, f32) {
+        match self {
+            Self::Linear => (0.25, 0.25, 0.75, 0.75),
+            Self::EaseIn => (0.42, 0.0, 1.0, 1.0),
+            Self::EaseOut => (0.0, 0.0, 0.58, 1.0),
+            Self::EaseInOut => (0.42, 0.0, 0.58, 1.0),
+            Self::Hold => (0.0, 0.0, 0.0, 0.0),
+            Self::CubicBezier { x1, y1, x2, y2 } => (
+                (x1 as f32 / 100.0).clamp(0.0, 1.0),
+                (y1 as f32 / 100.0).clamp(-0.6, 1.6),
+                (x2 as f32 / 100.0).clamp(0.0, 1.0),
+                (y2 as f32 / 100.0).clamp(-0.6, 1.6),
+            ),
+        }
+    }
+
+    pub fn from_bezier_controls(x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
+        Self::CubicBezier {
+            x1: (x1.clamp(0.0, 1.0) * 100.0).round() as i16,
+            y1: (y1.clamp(-0.6, 1.6) * 100.0).round() as i16,
+            x2: (x2.clamp(0.0, 1.0) * 100.0).round() as i16,
+            y2: (y2.clamp(-0.6, 1.6) * 100.0).round() as i16,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -1156,6 +1343,7 @@ impl Easing {
             Self::EaseOut => "Ease Out",
             Self::EaseInOut => "Ease In-Out",
             Self::Hold => "Hold (Step)",
+            Self::CubicBezier { .. } => "Cubic Bezier",
         }
     }
 
@@ -1167,8 +1355,42 @@ impl Easing {
             Self::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
             Self::EaseInOut => t * t * (3.0 - 2.0 * t),
             Self::Hold => 0.0,
+            Self::CubicBezier { .. } => {
+                let (x1, y1, x2, y2) = self.to_bezier_controls();
+                eval_cubic_bezier(x1, y1, x2, y2, t)
+            }
         }
     }
+}
+
+/// Evaluates CSS/motion-graphics cubic-bezier `(x1, y1, x2, y2)` at normalized time `t`.
+pub fn eval_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    // Binary search for curve parameter u where x(u) == t (always monotonic for x1,x2 in [0,1])
+    let sample_x = |u: f32| {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u
+    };
+    let sample_y = |u: f32| {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u
+    };
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..14 {
+        let mid = 0.5 * (lo + hi);
+        if sample_x(mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    sample_y(0.5 * (lo + hi))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2816,6 +3038,56 @@ fn default_noise_gate_db() -> f32 {
     -90.0
 }
 
+fn default_master_vol() -> f32 {
+    1.0
+}
+
+fn default_stereo_width() -> f32 {
+    1.0
+}
+
+fn default_limiter_ceiling() -> f32 {
+    -0.3
+}
+
+/// Global Master Audio Bus processor (applied after all tracks are summed).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MasterAudioBus {
+    #[serde(default = "default_master_vol")]
+    pub volume: f32,
+    #[serde(default)]
+    pub eq_low_db: f32,
+    #[serde(default)]
+    pub eq_mid_db: f32,
+    #[serde(default)]
+    pub eq_high_db: f32,
+    /// Stereo width multiplier (`0.0` = mono, `1.0` = normal, `2.0` = extra wide).
+    #[serde(default = "default_stereo_width")]
+    pub stereo_width: f32,
+    /// Master output limiter ceiling in dBFS (`-12.0..=0.0`, default `-0.3`).
+    #[serde(default = "default_limiter_ceiling")]
+    pub limiter_ceiling_db: f32,
+}
+
+impl Default for MasterAudioBus {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            eq_low_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
+            stereo_width: 1.0,
+            limiter_ceiling_db: -0.3,
+        }
+    }
+}
+
+impl MasterAudioBus {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AudioEffects {
     /// Low shelf gain in dB (`-12.0..=+12.0`) around 200 Hz
@@ -2827,6 +3099,12 @@ pub struct AudioEffects {
     /// High shelf gain in dB (`-12.0..=+12.0`) around 4000 Hz
     #[serde(default)]
     pub eq_high_db: f32,
+    /// High-pass filter cutoff in Hz (`0.0` = off, `20.0..=1000.0` Hz to remove rumble)
+    #[serde(default)]
+    pub high_pass_hz: f32,
+    /// Low-pass filter cutoff in Hz (`0.0` = off, `800.0..=18000.0` Hz for muffled/telephone effect)
+    #[serde(default)]
+    pub low_pass_hz: f32,
     /// Noise gate threshold in dBFS (`-90.0` = off, up to `-10.0`)
     #[serde(default = "default_noise_gate_db")]
     pub noise_gate_db: f32,
@@ -2836,6 +3114,24 @@ pub struct AudioEffects {
     /// Compressor ratio (`1.0` = off, up to `12.0`)
     #[serde(default = "default_comp_ratio")]
     pub comp_ratio: f32,
+    /// Stereo delay time in ms (`0.0..=1000.0`)
+    #[serde(default)]
+    pub delay_ms: f32,
+    /// Delay feedback (`0.0..=0.85`)
+    #[serde(default)]
+    pub delay_feedback: f32,
+    /// Delay wet/dry mix (`0.0..=1.0`)
+    #[serde(default)]
+    pub delay_mix: f32,
+    /// Algorithmic Schroeder reverb room size (`0.1..=1.0`)
+    #[serde(default)]
+    pub reverb_room: f32,
+    /// Reverb wet/dry mix (`0.0..=1.0`)
+    #[serde(default)]
+    pub reverb_mix: f32,
+    /// Pitch shift in semitones (`-12.0..=+12.0`)
+    #[serde(default)]
+    pub pitch_semitones: f32,
 }
 
 impl Default for AudioEffects {
@@ -2844,9 +3140,17 @@ impl Default for AudioEffects {
             eq_low_db: 0.0,
             eq_mid_db: 0.0,
             eq_high_db: 0.0,
+            high_pass_hz: 0.0,
+            low_pass_hz: 0.0,
             noise_gate_db: -90.0,
             comp_threshold_db: -12.0,
             comp_ratio: 1.0,
+            delay_ms: 240.0,
+            delay_feedback: 0.35,
+            delay_mix: 0.0,
+            reverb_room: 0.55,
+            reverb_mix: 0.0,
+            pitch_semitones: 0.0,
         }
     }
 }
@@ -2856,8 +3160,13 @@ impl AudioEffects {
         self.eq_low_db.abs() > 0.05
             || self.eq_mid_db.abs() > 0.05
             || self.eq_high_db.abs() > 0.05
+            || self.high_pass_hz > 15.0
+            || self.low_pass_hz > 200.0
             || self.noise_gate_db > -85.0
             || self.comp_ratio > 1.05
+            || (self.delay_mix > 0.01 && self.delay_ms >= 5.0)
+            || self.reverb_mix > 0.01
+            || self.pitch_semitones.abs() > 0.05
     }
 
     pub fn reset(&mut self) {
@@ -2887,6 +3196,9 @@ pub struct AudioProperties {
     /// When true, overlapping same-track audio clips blend with an equal-power crossfade.
     #[serde(default = "default_auto_crossfade")]
     pub auto_crossfade: bool,
+    /// When true, uses WSOLA granular time-stretching to preserve vocal pitch during speed changes.
+    #[serde(default)]
+    pub preserve_pitch: bool,
 }
 
 impl Default for AudioProperties {
@@ -2900,6 +3212,7 @@ impl Default for AudioProperties {
             keyframes: Vec::new(),
             effects: AudioEffects::default(),
             auto_crossfade: true,
+            preserve_pitch: false,
         }
     }
 }
@@ -2991,6 +3304,222 @@ pub struct SpeedKeyframe {
     pub easing: Easing,
 }
 
+/// Geometric vector shape types for Procedural Generators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GeneratorShapeKind {
+    #[default]
+    Rectangle,
+    Circle,
+    Triangle,
+    Star,
+}
+
+impl GeneratorShapeKind {
+    pub const ALL: &'static [GeneratorShapeKind] = &[
+        GeneratorShapeKind::Rectangle,
+        GeneratorShapeKind::Circle,
+        GeneratorShapeKind::Triangle,
+        GeneratorShapeKind::Star,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rectangle => "Rounded Rectangle",
+            Self::Circle => "Circle / Ellipse",
+            Self::Triangle => "Triangle",
+            Self::Star => "5-Point Star",
+        }
+    }
+}
+
+/// Visual style for the reactive Audio Visualizer generator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VisualizerStyle {
+    #[default]
+    Bars,
+    MirrorBars,
+    Waveform,
+}
+
+impl VisualizerStyle {
+    pub const ALL: &'static [VisualizerStyle] = &[
+        VisualizerStyle::Bars,
+        VisualizerStyle::MirrorBars,
+        VisualizerStyle::Waveform,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bars => "Spectrum Bars",
+            Self::MirrorBars => "Mirrored EQ Bars",
+            Self::Waveform => "Oscilloscope Wave",
+        }
+    }
+}
+
+/// Built-in procedural video generators (zero external media required).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum GeneratorKind {
+    SolidColor {
+        color: [u8; 4],
+    },
+    LinearGradient {
+        start_color: [u8; 4],
+        end_color: [u8; 4],
+        angle_deg: f32,
+        animate_speed: f32,
+    },
+    Shape {
+        shape_kind: GeneratorShapeKind,
+        fill_color: [u8; 4],
+        stroke_color: [u8; 4],
+        stroke_width_rel: f32,
+        corner_radius: f32,
+    },
+    CountdownTimer {
+        start_seconds: f64,
+        count_up: bool,
+        color: [u8; 4],
+        bg_color: [u8; 4],
+        font_size_rel: f32,
+    },
+    AudioVisualizer {
+        bar_count: usize,
+        color_low: [u8; 4],
+        color_high: [u8; 4],
+        style: VisualizerStyle,
+    },
+}
+
+impl GeneratorKind {
+    pub fn default_solid() -> Self {
+        Self::SolidColor {
+            color: [32, 86, 178, 255],
+        }
+    }
+
+    pub fn default_gradient() -> Self {
+        Self::LinearGradient {
+            start_color: [28, 36, 98, 255],
+            end_color: [224, 72, 138, 255],
+            angle_deg: 35.0,
+            animate_speed: 18.0,
+        }
+    }
+
+    pub fn default_shape() -> Self {
+        Self::Shape {
+            shape_kind: GeneratorShapeKind::Rectangle,
+            fill_color: [62, 165, 255, 220],
+            stroke_color: [255, 255, 255, 240],
+            stroke_width_rel: 0.012,
+            corner_radius: 0.12,
+        }
+    }
+
+    pub fn default_timer() -> Self {
+        Self::CountdownTimer {
+            start_seconds: 10.0,
+            count_up: false,
+            color: [255, 255, 255, 255],
+            bg_color: [14, 18, 28, 200],
+            font_size_rel: 0.14,
+        }
+    }
+
+    pub fn default_visualizer() -> Self {
+        Self::AudioVisualizer {
+            bar_count: 28,
+            color_low: [65, 225, 165, 240],
+            color_high: [255, 95, 145, 240],
+            style: VisualizerStyle::MirrorBars,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::SolidColor { .. } => "Color Matte",
+            Self::LinearGradient { .. } => "Animated Gradient",
+            Self::Shape { .. } => "Vector Shape",
+            Self::CountdownTimer { .. } => "Countdown Timer",
+            Self::AudioVisualizer { .. } => "Audio Visualizer",
+        }
+    }
+}
+
+/// One synchronized camera source inside a Multicam Clip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MulticamAngle {
+    pub label: String,
+    pub asset_id: AssetId,
+    /// Time offset (seconds) added to clip-local time to align this camera with Angle 1.
+    pub sync_offset_secs: f64,
+    #[serde(default)]
+    pub audio: AudioProperties,
+}
+
+/// Recorded camera angle switch at `time_offset` (seconds from clip start).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MulticamCut {
+    pub time_offset: f64,
+    pub angle_index: usize,
+}
+
+/// Multi-camera synchronized clip with live angle switching.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MulticamClipData {
+    pub angles: Vec<MulticamAngle>,
+    pub cuts: Vec<MulticamCut>,
+    /// Index of the primary audio angle (usually the best microphone source).
+    #[serde(default)]
+    pub active_audio_angle: usize,
+}
+
+impl MulticamClipData {
+    /// Returns the active camera angle index at clip-local time `local_t`.
+    pub fn angle_at(&self, local_t: f64) -> usize {
+        if self.angles.is_empty() {
+            return 0;
+        }
+        let t = local_t.max(0.0);
+        let mut active = 0usize;
+        for cut in &self.cuts {
+            if cut.time_offset <= t + 1e-4 {
+                active = cut.angle_index.min(self.angles.len() - 1);
+            } else {
+                break;
+            }
+        }
+        active
+    }
+
+    /// Inserts or replaces a camera angle switch at `local_t`.
+    pub fn record_cut(&mut self, local_t: f64, angle_index: usize) {
+        if self.angles.is_empty() {
+            return;
+        }
+        let idx = angle_index.min(self.angles.len() - 1);
+        let t = local_t.max(0.0);
+        if let Some(existing) = self
+            .cuts
+            .iter_mut()
+            .find(|c| (c.time_offset - t).abs() < 0.05)
+        {
+            existing.angle_index = idx;
+        } else {
+            self.cuts.push(MulticamCut {
+                time_offset: t,
+                angle_index: idx,
+            });
+            self.cuts.sort_by(|a, b| {
+                a.time_offset
+                    .partial_cmp(&b.time_offset)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+    }
+}
+
 /// Nested multi-track sequence inside a Compound Clip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompoundClipData {
@@ -3017,6 +3546,10 @@ pub enum ClipContent {
     Adjustment,
     /// Nested multi-track sequence rendered and mixed as a single clip.
     Compound(CompoundClipData),
+    /// Procedural video generator (matte, gradient, vector shape, timer, reactive audio visualizer).
+    Generator(GeneratorKind),
+    /// Synchronized multi-camera clip supporting 2x2 angle preview and live 1-4 angle switching.
+    Multicam(MulticamClipData),
 }
 
 fn default_playback_rate() -> f64 {
@@ -3161,6 +3694,17 @@ impl Clip {
                 Easing::EaseOut => u * u - (u * u * u) / 3.0,
                 Easing::EaseInOut => u * u * u - 0.5 * u * u * u * u,
                 Easing::Hold => 0.0,
+                Easing::CubicBezier { .. } => {
+                    // 16-step midpoint numerical quadrature over [0, u]
+                    let steps = 16usize;
+                    let du = u / steps as f64;
+                    let mut sum = 0.0_f64;
+                    for k in 0..steps {
+                        let mid = (k as f64 + 0.5) * du;
+                        sum += a.easing.apply(mid as f32) as f64;
+                    }
+                    sum * du
+                }
             };
             total += sa * dt + (sb - sa) * span * ease_integral;
             if t <= b.time_offset {
@@ -3236,15 +3780,22 @@ impl Clip {
     pub fn supports_speed_control(&self) -> bool {
         matches!(
             self.content,
-            ClipContent::Video { .. } | ClipContent::Audio { .. } | ClipContent::Compound(_)
+            ClipContent::Video { .. }
+                | ClipContent::Audio { .. }
+                | ClipContent::Compound(_)
+                | ClipContent::Multicam(_)
         )
     }
 
-    /// Returns true if this clip supports chromakey filtering (Video, Image, and Compound clips).
+    /// Returns true if this clip supports chromakey filtering (Video, Image, Compound, Generator, Multicam).
     pub fn supports_chroma_key(&self) -> bool {
         matches!(
             self.content,
-            ClipContent::Video { .. } | ClipContent::Image { .. } | ClipContent::Compound(_)
+            ClipContent::Video { .. }
+                | ClipContent::Image { .. }
+                | ClipContent::Compound(_)
+                | ClipContent::Generator(_)
+                | ClipContent::Multicam(_)
         )
     }
 
@@ -3293,7 +3844,10 @@ impl Clip {
     pub fn has_audio(&self) -> bool {
         matches!(
             self.content,
-            ClipContent::Audio { .. } | ClipContent::Video { .. } | ClipContent::Compound(_)
+            ClipContent::Audio { .. }
+                | ClipContent::Video { .. }
+                | ClipContent::Compound(_)
+                | ClipContent::Multicam(_)
         )
     }
 
@@ -3448,6 +4002,9 @@ pub struct Project {
     /// When true, timeline preview prefers lightweight proxy media when available (exports always use full-res).
     #[serde(default)]
     pub use_proxies: bool,
+    /// Global master audio bus (volume, 3-band EQ, stereo width, ceiling limiter).
+    #[serde(default)]
+    pub master_bus: MasterAudioBus,
     pub next_id: u64,
 }
 
@@ -3467,6 +4024,7 @@ impl Default for Project {
             work_area_in: None,
             work_area_out: None,
             use_proxies: false,
+            master_bus: MasterAudioBus::default(),
             next_id: 1,
         };
         let v1 = p.alloc_id();
@@ -3640,7 +4198,14 @@ impl Project {
                 .unwrap_or(false)
     }
 
+    pub fn any_track_soloed(&self) -> bool {
+        self.tracks.iter().any(|t| t.solo)
+    }
+
     pub fn is_track_effectively_muted(&self, track: &Track) -> bool {
+        if self.any_track_soloed() && !track.solo {
+            return true;
+        }
         track.muted
             || track
                 .scene_group_id
@@ -3728,13 +4293,115 @@ impl Project {
             return None;
         }
         match content {
-            ClipContent::Video { .. } | ClipContent::Compound(_) => Some(video_tracks[0]),
-            ClipContent::Image { .. } => Some(*video_tracks.get(1).unwrap_or(&video_tracks[0])),
+            ClipContent::Video { .. }
+            | ClipContent::Compound(_)
+            | ClipContent::Multicam(_) => Some(video_tracks[0]),
+            ClipContent::Image { .. } | ClipContent::Generator(_) => {
+                Some(*video_tracks.get(1).unwrap_or(&video_tracks[0]))
+            }
             ClipContent::Text(_) | ClipContent::Drawing(_) | ClipContent::Adjustment => {
                 Some(*video_tracks.last().unwrap_or(&video_tracks[0]))
             }
             ClipContent::Audio { .. } => self.first_track_of_kind(TrackKind::Audio),
         }
+    }
+
+    /// Creates and inserts a procedural video generator clip (matte, gradient, shape, timer, visualizer).
+    pub fn add_generator_clip(
+        &mut self,
+        kind: GeneratorKind,
+        start_time: f64,
+        duration: f64,
+    ) -> ClipId {
+        let name = kind.label().to_string();
+        let content = ClipContent::Generator(kind);
+        let track_id = self
+            .preferred_video_track_for(&content)
+            .unwrap_or_else(|| self.add_track("Generators", TrackKind::Video));
+        let id = self.alloc_id();
+        let mut clip = Clip::new(id, name, start_time.max(0.0), duration.max(0.25), content);
+        if matches!(
+            clip.content,
+            ClipContent::Generator(GeneratorKind::Shape { .. })
+        ) {
+            clip.transform = Transform::for_image_overlay();
+        }
+        self.add_clip_to_track(track_id, clip);
+        id
+    }
+
+    /// Splits a single clip sequentially at multiple absolute timeline timestamps (used by auto scene-cut detection).
+    pub fn split_clip_at_times(&mut self, clip_id: ClipId, abs_times: &[f64]) -> Vec<ClipId> {
+        let mut sorted: Vec<f64> = abs_times.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut created = Vec::new();
+        let mut current_id = clip_id;
+        for t in sorted {
+            if let Some(new_id) = self.split_clip(current_id, t) {
+                created.push(new_id);
+                current_id = new_id;
+            }
+        }
+        created
+    }
+
+    /// Combines 2+ selected Video clips into a synchronized Multicam Clip with live angle switching.
+    pub fn create_multicam_clip(
+        &mut self,
+        clip_ids: &[ClipId],
+        name: impl Into<String>,
+    ) -> Option<ClipId> {
+        let mut sources: Vec<(TrackId, Clip, AssetId, AudioProperties)> = Vec::new();
+        for &cid in clip_ids {
+            if let Some((tid, c)) = self.find_clip(cid) {
+                if let ClipContent::Video { asset_id, audio } = &c.content {
+                    sources.push((tid, c.clone(), *asset_id, audio.clone()));
+                }
+            }
+        }
+        if sources.len() < 2 {
+            return None;
+        }
+        let min_start = sources
+            .iter()
+            .map(|(_, c, _, _)| c.start_time)
+            .fold(f64::INFINITY, f64::min);
+        let max_end = sources
+            .iter()
+            .map(|(_, c, _, _)| c.end_time())
+            .fold(0.0_f64, f64::max);
+        let dest_track = sources[0].0;
+
+        let mut angles = Vec::with_capacity(sources.len());
+        for (i, (_, c, asset_id, audio)) in sources.iter().enumerate() {
+            angles.push(MulticamAngle {
+                label: format!("Cam {} ({})", i + 1, c.name),
+                asset_id: *asset_id,
+                sync_offset_secs: c.source_in - (c.start_time - min_start),
+                audio: audio.clone(),
+            });
+        }
+        for (_, c, _, _) in &sources {
+            self.delete_clip(c.id);
+        }
+        let mc_id = self.alloc_id();
+        let data = MulticamClipData {
+            angles,
+            cuts: vec![MulticamCut {
+                time_offset: 0.0,
+                angle_index: 0,
+            }],
+            active_audio_angle: 0,
+        };
+        let clip = Clip::new(
+            mc_id,
+            name,
+            min_start,
+            (max_end - min_start).max(0.5),
+            ClipContent::Multicam(data),
+        );
+        self.add_clip_to_track(dest_track, clip);
+        Some(mc_id)
     }
 
     /// Creates and adds an Adjustment Layer clip at `start_time` with `duration` on the top video track.

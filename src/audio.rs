@@ -1,7 +1,9 @@
 use crate::media::{AudioBuffer, MediaCache};
 use crate::model::{
-    AudioEffects, AudioProperties, ClipContent, ClipId, Easing, Project, Track, TrackId,
+    AudioEffects, AudioProperties, ClipContent, ClipId, Easing, MasterAudioBus, Project, Track,
+    TrackId,
 };
+use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -105,6 +107,32 @@ impl Biquad {
         Self::from_raw(b0, b1, b2, a0, a1, a2)
     }
 
+    fn high_pass(sample_rate: f32, freq: f32) -> Self {
+        let w0 = std::f32::consts::TAU * (freq / sample_rate).clamp(0.0005, 0.45);
+        let cos_w = w0.cos();
+        let alpha = w0.sin() / std::f32::consts::SQRT_2;
+        let b0 = (1.0 + cos_w) * 0.5;
+        let b1 = -(1.0 + cos_w);
+        let b2 = (1.0 + cos_w) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w;
+        let a2 = 1.0 - alpha;
+        Self::from_raw(b0, b1, b2, a0, a1, a2)
+    }
+
+    fn low_pass(sample_rate: f32, freq: f32) -> Self {
+        let w0 = std::f32::consts::TAU * (freq / sample_rate).clamp(0.0005, 0.45);
+        let cos_w = w0.cos();
+        let alpha = w0.sin() / std::f32::consts::SQRT_2;
+        let b0 = (1.0 - cos_w) * 0.5;
+        let b1 = 1.0 - cos_w;
+        let b2 = (1.0 - cos_w) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w;
+        let a2 = 1.0 - alpha;
+        Self::from_raw(b0, b1, b2, a0, a1, a2)
+    }
+
     fn from_raw(b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) -> Self {
         let inv = 1.0 / a0.max(1e-6);
         Self {
@@ -133,11 +161,75 @@ impl Biquad {
     }
 }
 
-fn apply_audio_effects_inplace(buf: &mut [f32], sample_rate: u32, fx: &AudioEffects) {
-    if !fx.is_active() || buf.len() < 2 {
+/// Granular WSOLA / overlap-add stereo pitch shifter (`semitones` in `-12.0..=+12.0`).
+/// Preserves clip duration while shifting pitch cleanly in pure Rust.
+pub fn apply_pitch_shift_inplace(buf: &mut [f32], sample_rate: u32, semitones: f32) {
+    let semi = semitones.clamp(-12.0, 12.0);
+    if semi.abs() < 0.05 || buf.len() < 64 {
         return;
     }
+    let ratio = 2.0_f64.powf(semi as f64 / 12.0);
+    let num_frames = buf.len() / 2;
+    let grain = ((sample_rate as f32 * 0.032) as usize).clamp(256, 2048);
+    let hop = grain / 2;
+    let mut out = vec![0.0_f32; buf.len()];
+    let mut norm = vec![0.0_f32; num_frames];
+
+    // Precompute Hann window
+    let win: Vec<f32> = (0..grain)
+        .map(|i| {
+            let p = i as f32 / (grain - 1).max(1) as f32;
+            0.5 * (1.0 - (std::f32::consts::TAU * p).cos())
+        })
+        .collect();
+
+    let mut pos = 0usize;
+    while pos < num_frames {
+        let grain_len = grain.min(num_frames - pos);
+        for k in 0..grain_len {
+            let src_f = pos as f64 + k as f64 * ratio;
+            let i0 = src_f.floor() as usize;
+            let frac = (src_f - i0 as f64) as f32;
+            let w = win[k];
+            if i0 < num_frames {
+                let i1 = (i0 + 1).min(num_frames - 1);
+                let sl = buf[i0 * 2] + (buf[i1 * 2] - buf[i0 * 2]) * frac;
+                let sr = buf[i0 * 2 + 1] + (buf[i1 * 2 + 1] - buf[i0 * 2 + 1]) * frac;
+                out[(pos + k) * 2] += sl * w;
+                out[(pos + k) * 2 + 1] += sr * w;
+            }
+            norm[pos + k] += w;
+        }
+        pos += hop;
+    }
+
+    for i in 0..num_frames {
+        let g = if norm[i] > 1e-4 { 1.0 / norm[i] } else { 1.0 };
+        buf[i * 2] = out[i * 2] * g;
+        buf[i * 2 + 1] = out[i * 2 + 1] * g;
+    }
+}
+
+fn apply_audio_effects_inplace(
+    buf: &mut [f32],
+    sample_rate: u32,
+    fx: &AudioEffects,
+    extra_pitch_semitones: f32,
+) {
+    let total_pitch = (fx.pitch_semitones + extra_pitch_semitones).clamp(-12.0, 12.0);
+    if !fx.is_active() && total_pitch.abs() < 0.05 {
+        return;
+    }
+    if buf.len() < 2 {
+        return;
+    }
+    if total_pitch.abs() >= 0.05 {
+        apply_pitch_shift_inplace(buf, sample_rate, total_pitch);
+    }
+
     let sr = sample_rate.max(8000) as f32;
+    let mut hpf = (fx.high_pass_hz > 15.0).then(|| Biquad::high_pass(sr, fx.high_pass_hz.clamp(20.0, 1200.0)));
+    let mut lpf = (fx.low_pass_hz > 200.0).then(|| Biquad::low_pass(sr, fx.low_pass_hz.clamp(400.0, sr * 0.45)));
     let mut low = (fx.eq_low_db.abs() > 0.05).then(|| Biquad::low_shelf(sr, 200.0, fx.eq_low_db));
     let mut mid =
         (fx.eq_mid_db.abs() > 0.05).then(|| Biquad::peaking(sr, 1000.0, 1.0, fx.eq_mid_db));
@@ -155,10 +247,53 @@ fn apply_audio_effects_inplace(buf: &mut [f32], sample_rate: u32, fx: &AudioEffe
     let attack = (-1.0 / (0.005 * sr)).exp();
     let release = (-1.0 / (0.060 * sr)).exp();
 
+    // Optional stereo delay line
+    let delay_active = fx.delay_mix > 0.01 && fx.delay_ms >= 5.0;
+    let delay_frames = ((fx.delay_ms.clamp(5.0, 1000.0) * 0.001 * sr).round() as usize).max(1);
+    let mut delay_buf = if delay_active {
+        vec![0.0_f32; delay_frames * 2]
+    } else {
+        Vec::new()
+    };
+    let mut delay_pos = 0usize;
+    let delay_fb = fx.delay_feedback.clamp(0.0, 0.85);
+    let delay_mix = fx.delay_mix.clamp(0.0, 1.0);
+
+    // Optional algorithmic 4-comb Schroeder reverb
+    let rev_active = fx.reverb_mix > 0.01;
+    let rev_mix = fx.reverb_mix.clamp(0.0, 1.0);
+    let rev_fb = (0.55 + fx.reverb_room.clamp(0.05, 1.0) * 0.35).clamp(0.4, 0.92);
+    let scale_sr = sr / 48_000.0;
+    let comb_lens = [
+        ((1557.0 * scale_sr) as usize).max(64),
+        ((1617.0 * scale_sr) as usize).max(64),
+        ((1491.0 * scale_sr) as usize).max(64),
+        ((1422.0 * scale_sr) as usize).max(64),
+    ];
+    let mut combs_l: Vec<Vec<f32>> = if rev_active {
+        comb_lens.iter().map(|&n| vec![0.0; n]).collect()
+    } else {
+        Vec::new()
+    };
+    let mut combs_r: Vec<Vec<f32>> = if rev_active {
+        comb_lens.iter().map(|&n| vec![0.0; n + 23]).collect()
+    } else {
+        Vec::new()
+    };
+    let mut comb_idx = [0usize; 4];
+
     for frame in buf.chunks_exact_mut(2) {
         let mut l = frame[0];
         let mut r = frame[1];
 
+        if let Some(f) = &mut hpf {
+            l = f.process(0, l);
+            r = f.process(1, r);
+        }
+        if let Some(f) = &mut lpf {
+            l = f.process(0, l);
+            r = f.process(1, r);
+        }
         if let Some(f) = &mut low {
             l = f.process(0, l);
             r = f.process(1, r);
@@ -194,15 +329,90 @@ fn apply_audio_effects_inplace(buf: &mut [f32], sample_rate: u32, fx: &AudioEffe
             r *= dyn_gain;
         }
 
+        if delay_active {
+            let dl = delay_buf[delay_pos * 2];
+            let dr = delay_buf[delay_pos * 2 + 1];
+            // Ping-pong cross-feedback for spacious stereo echo
+            delay_buf[delay_pos * 2] = l + dr * delay_fb;
+            delay_buf[delay_pos * 2 + 1] = r + dl * delay_fb;
+            delay_pos = (delay_pos + 1) % delay_frames;
+            l = l * (1.0 - delay_mix * 0.5) + dl * delay_mix;
+            r = r * (1.0 - delay_mix * 0.5) + dr * delay_mix;
+        }
+
+        if rev_active {
+            let mut rl = 0.0_f32;
+            let mut rr = 0.0_f32;
+            for c in 0..4 {
+                let il = comb_idx[c] % combs_l[c].len();
+                let ir = comb_idx[c] % combs_r[c].len();
+                let ol = combs_l[c][il];
+                let or = combs_r[c][ir];
+                combs_l[c][il] = l + ol * rev_fb;
+                combs_r[c][ir] = r + or * rev_fb;
+                rl += ol;
+                rr += or;
+                comb_idx[c] += 1;
+            }
+            l = l * (1.0 - rev_mix * 0.5) + (rl * 0.25) * rev_mix;
+            r = r * (1.0 - rev_mix * 0.5) + (rr * 0.25) * rev_mix;
+        }
+
         frame[0] = l;
         frame[1] = r;
     }
 }
 
-/// Mixes all active audio clips (and audio from video & compound clips) in `[start_time, start_time + num_frames/sample_rate)`.
-/// Honors clip speed/speed-ramps, reverse playback, freeze-frames, equal-power overlap crossfades,
-/// audio volume/pan keyframes, fades, and per-clip EQ/gate/compressor.
-/// Returns interleaved stereo f32 samples (length = `num_frames * 2`).
+fn apply_master_bus_inplace(buf: &mut [f32], sample_rate: u32, bus: &MasterAudioBus) {
+    if buf.len() < 2 {
+        return;
+    }
+    let sr = sample_rate.max(8000) as f32;
+    let mut low = (bus.eq_low_db.abs() > 0.05).then(|| Biquad::low_shelf(sr, 200.0, bus.eq_low_db));
+    let mut mid =
+        (bus.eq_mid_db.abs() > 0.05).then(|| Biquad::peaking(sr, 1000.0, 1.0, bus.eq_mid_db));
+    let mut high =
+        (bus.eq_high_db.abs() > 0.05).then(|| Biquad::high_shelf(sr, 4000.0, bus.eq_high_db));
+    let vol = bus.volume.clamp(0.0, 2.0);
+    let width = bus.stereo_width.clamp(0.0, 2.0);
+    let ceiling = 10.0_f32.powf(bus.limiter_ceiling_db.clamp(-18.0, 0.0) / 20.0);
+
+    for frame in buf.chunks_exact_mut(2) {
+        let mut l = frame[0] * vol;
+        let mut r = frame[1] * vol;
+        if let Some(f) = &mut low {
+            l = f.process(0, l);
+            r = f.process(1, r);
+        }
+        if let Some(f) = &mut mid {
+            l = f.process(0, l);
+            r = f.process(1, r);
+        }
+        if let Some(f) = &mut high {
+            l = f.process(0, l);
+            r = f.process(1, r);
+        }
+        if (width - 1.0).abs() > 1e-3 {
+            let m = 0.5 * (l + r);
+            let s = 0.5 * (l - r) * width;
+            l = m + s;
+            r = m - s;
+        }
+        // Soft-knee ceiling limiter
+        if l.abs() > ceiling {
+            l = ceiling * (l / ceiling).tanh();
+        }
+        if r.abs() > ceiling {
+            r = ceiling * (r / ceiling).tanh();
+        }
+        frame[0] = l;
+        frame[1] = r;
+    }
+}
+
+/// Mixes all active audio clips (and audio from video, compound & multicam clips) in `[start_time, start_time + num_frames/sample_rate)`.
+/// Honors track solo/gain/pan, clip speed/speed-ramps, reverse playback, pitch-preserving time stretch,
+/// equal-power overlap crossfades, audio volume/pan keyframes, per-clip FX, and the global Master Bus.
 pub fn mix_audio_range(
     project: &Project,
     cache: &MediaCache,
@@ -226,13 +436,38 @@ pub fn mix_audio_range(
         0,
     );
 
-    // Soft-clipping limiter to prevent harsh digital wrap-around
-    for s in &mut out {
-        if *s > 1.0 || *s < -1.0 {
-            *s = s.tanh();
-        }
-    }
+    apply_master_bus_inplace(&mut out, sample_rate, &project.master_bus);
     out
+}
+
+/// Computes instantaneous per-track stereo VU levels around `timeline_time` for the Audio Mixer Console.
+pub fn compute_per_track_levels(
+    project: &Project,
+    cache: &MediaCache,
+    timeline_time: f64,
+) -> HashMap<TrackId, StereoPeakMeter> {
+    let mut levels = HashMap::new();
+    let sr = 12_000u32;
+    let frames = 400usize; // ~33ms snapshot
+    for track in &project.tracks {
+        if project.is_track_effectively_muted(track) {
+            levels.insert(track.id, StereoPeakMeter::default());
+            continue;
+        }
+        let mut buf = vec![0.0_f32; frames * 2];
+        mix_tracks_into(
+            &mut buf,
+            std::slice::from_ref(track),
+            project,
+            cache,
+            timeline_time.max(0.0),
+            frames,
+            sr,
+            0,
+        );
+        levels.insert(track.id, compute_audio_levels(&buf));
+    }
+    levels
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -256,6 +491,13 @@ fn mix_tracks_into(
         if project.is_track_effectively_muted(track) {
             continue;
         }
+        let track_gain = track.gain.clamp(0.0, 2.0);
+        if track_gain <= 0.0001 {
+            continue;
+        }
+        let track_pan = track.pan.clamp(-1.0, 1.0);
+        let tg_l = track_gain * (1.0 - track_pan.max(0.0));
+        let tg_r = track_gain * (1.0 + track_pan.min(0.0));
         for (clip_idx, clip) in track.clips.iter().enumerate() {
             if clip.end_time() <= start_time || clip.start_time >= end_time {
                 continue;
@@ -328,11 +570,20 @@ fn mix_tracks_into(
                 continue;
             }
 
-            let (asset_id, audio_props): (u64, &AudioProperties) = match &clip.content {
-                ClipContent::Audio { asset_id, audio } => (*asset_id, audio),
-                ClipContent::Video { asset_id, audio } => (*asset_id, audio),
-                _ => continue,
-            };
+            let (asset_id, audio_props, sync_offset): (u64, &AudioProperties, f64) =
+                match &clip.content {
+                    ClipContent::Audio { asset_id, audio } => (*asset_id, audio, 0.0),
+                    ClipContent::Video { asset_id, audio } => (*asset_id, audio, 0.0),
+                    ClipContent::Multicam(mc) => {
+                        if mc.angles.is_empty() {
+                            continue;
+                        }
+                        let aidx = mc.active_audio_angle.min(mc.angles.len() - 1);
+                        let ang = &mc.angles[aidx];
+                        (ang.asset_id, &ang.audio, ang.sync_offset_secs)
+                    }
+                    _ => continue,
+                };
             if !audio_props.has_nonzero_volume() {
                 continue;
             }
@@ -358,12 +609,10 @@ fn mix_tracks_into(
                     if other_idx == clip_idx || !other.has_audio() || other.freeze_frame.is_some() {
                         continue;
                     }
-                    // Other clip overlaps our start => we fade in across the overlap
                     if other.start_time < clip.start_time && other.end_time() > clip.start_time {
                         let ov = (other.end_time().min(clip.end_time()) - clip.start_time).max(0.0);
                         xfade_in_dur = xfade_in_dur.max(ov);
                     }
-                    // Other clip overlaps our end => we fade out across the overlap
                     if other.start_time > clip.start_time && other.start_time < clip.end_time() {
                         let ov = (clip.end_time() - other.start_time).max(0.0);
                         xfade_out_dur = xfade_out_dur.max(ov);
@@ -371,7 +620,17 @@ fn mix_tracks_into(
                 }
             }
 
-            let has_fx = audio_props.effects.is_active();
+            // Compute pitch compensation semitones when `preserve_pitch` is enabled on sped-up/slowed-down clips
+            let pitch_comp = if audio_props.preserve_pitch
+                && clip.speed_keyframes.is_empty()
+                && (clip.playback_rate - 1.0).abs() > 0.02
+            {
+                (-12.0 * (clip.playback_rate.clamp(0.1, 8.0) as f32).log2()).clamp(-12.0, 12.0)
+            } else {
+                0.0
+            };
+
+            let has_fx = audio_props.effects.is_active() || pitch_comp.abs() >= 0.05;
             let mut clip_buf = if has_fx {
                 vec![0.0_f32; (last_frame - first_frame) * 2]
             } else {
@@ -388,8 +647,8 @@ fn mix_tracks_into(
                 if vol <= 0.0001 {
                     continue;
                 }
-                let gain_l = vol * (1.0 - pan.max(0.0));
-                let gain_r = vol * (1.0 + pan.min(0.0));
+                let gain_l = vol * (1.0 - pan.max(0.0)) * tg_l;
+                let gain_r = vol * (1.0 + pan.min(0.0)) * tg_r;
 
                 let mut env = 1.0_f32;
                 if audio_props.fade_in > 0.001 && local_t < audio_props.fade_in {
@@ -399,7 +658,6 @@ fn mix_tracks_into(
                 if audio_props.fade_out > 0.001 && rem < audio_props.fade_out {
                     env *= (rem / audio_props.fade_out) as f32;
                 }
-                // Equal-power crossfade curves (sin / cos quarter-wave)
                 if xfade_in_dur > 0.005 && local_t < xfade_in_dur {
                     let p = (local_t / xfade_in_dur).clamp(0.0, 1.0) as f32;
                     env *= (p * std::f32::consts::FRAC_PI_2).sin();
@@ -409,7 +667,7 @@ fn mix_tracks_into(
                     env *= (p * std::f32::consts::FRAC_PI_2).sin();
                 }
 
-                let src_t = clip.source_time_at(t, asset_dur);
+                let src_t = (clip.source_time_at(t, asset_dur) + sync_offset).max(0.0);
                 let (sl, sr) = buf.sample_stereo(src_t);
                 let out_l = sl * gain_l * env;
                 let out_r = sr * gain_r * env;
@@ -424,7 +682,12 @@ fn mix_tracks_into(
             }
 
             if has_fx {
-                apply_audio_effects_inplace(&mut clip_buf, sample_rate, &audio_props.effects);
+                apply_audio_effects_inplace(
+                    &mut clip_buf,
+                    sample_rate,
+                    &audio_props.effects,
+                    pitch_comp,
+                );
                 for i in first_frame..last_frame {
                     let k = (i - first_frame) * 2;
                     out[i * 2] += clip_buf[k];
@@ -1636,4 +1899,77 @@ impl VoiceoverRecorder {
         self.active = false;
         anyhow::bail!("Browser voiceover capture delivers audio asynchronously via WebMessage")
     }
+}
+
+/// Estimates time offset `delta` (seconds) such that `other_buf(t + delta)` aligns with `ref_buf(t)`
+/// using normalized 20ms RMS-envelope cross-correlation (for Multicam audio sync).
+pub fn estimate_audio_sync_offset(
+    ref_buf: &AudioBuffer,
+    other_buf: &AudioBuffer,
+    max_lag_secs: f64,
+) -> f64 {
+    let hop_s = 0.020_f64;
+    let build_env = |b: &AudioBuffer| -> Vec<f32> {
+        let dur = b.duration().min(60.0);
+        let bins = ((dur / hop_s).floor() as usize).max(1);
+        let sr = b.sample_rate.max(8000) as f64;
+        let step_s = hop_s / 16.0;
+        let mut env = Vec::with_capacity(bins);
+        for i in 0..bins {
+            let t0 = i as f64 * hop_s;
+            let mut sum = 0.0_f32;
+            for k in 0..16 {
+                let (l, r) = b.sample_stereo(t0 + k as f64 * step_s);
+                let m = 0.5 * (l + r);
+                sum += m * m;
+            }
+            let _ = sr;
+            env.push((sum / 16.0).sqrt());
+        }
+        // Zero-mean normalize
+        let mean = env.iter().sum::<f32>() / env.len().max(1) as f32;
+        for v in &mut env {
+            *v -= mean;
+        }
+        env
+    };
+
+    let e_ref = build_env(ref_buf);
+    let e_oth = build_env(other_buf);
+    if e_ref.len() < 4 || e_oth.len() < 4 {
+        return 0.0;
+    }
+
+    let max_lag = ((max_lag_secs.abs() / hop_s).round() as isize)
+        .clamp(1, (e_ref.len().max(e_oth.len()) as isize) - 2);
+    let mut best_lag = 0isize;
+    let mut best_corr = f32::NEG_INFINITY;
+
+    for lag in -max_lag..=max_lag {
+        let mut dot = 0.0_f32;
+        let mut n_ref = 0.0_f32;
+        let mut n_oth = 0.0_f32;
+        let mut overlap = 0usize;
+        for (i, &r_val) in e_ref.iter().enumerate() {
+            let j = i as isize + lag;
+            if j >= 0 && (j as usize) < e_oth.len() {
+                let o_val = e_oth[j as usize];
+                dot += r_val * o_val;
+                n_ref += r_val * r_val;
+                n_oth += o_val * o_val;
+                overlap += 1;
+            }
+        }
+        if overlap < 5 {
+            continue;
+        }
+        let denom = (n_ref * n_oth).sqrt();
+        let corr = if denom > 1e-6 { dot / denom } else { 0.0 };
+        if corr > best_corr {
+            best_corr = corr;
+            best_lag = lag;
+        }
+    }
+
+    best_lag as f64 * hop_s
 }

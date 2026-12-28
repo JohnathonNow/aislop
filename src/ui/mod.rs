@@ -3,8 +3,12 @@ pub mod media_bin;
 pub mod preview;
 pub mod timeline;
 
-use crate::audio::{LiveAudioPlayer, VoiceoverRecorder};
-use crate::compositor::{render_frame_with_proxy, FontRegistry};
+use crate::audio::{
+    compute_per_track_levels, estimate_audio_sync_offset, LiveAudioPlayer, VoiceoverRecorder,
+};
+use crate::compositor::{
+    composite_ab_split, render_frame_with_options, FontRegistry, RenderOptions,
+};
 use crate::effects::{compute_video_scopes, VideoScopes};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::export::export_project_sync;
@@ -19,7 +23,7 @@ use crate::media::{
 use crate::model::{
     AssetId, AudioChannelLayout, AudioProperties, BlendMode, ChromaKeyFilter, Clip, ClipContent,
     ClipId, ClipMask, ClipTransition, CropRect, DrawingProperties, DrawingStroke, DrawingTool,
-    Easing, EffectPreset, ExportDeliveryPreset, ExportFormat, ExportSettings,
+    Easing, EffectPreset, ExportDeliveryPreset, ExportFormat, ExportSettings, GeneratorKind,
     MediaKind, MotionGraphicTemplate, MotionKeyframe, Project, ProjectTemplate,
     ProjectTemplateKind, RateControlMode, ResolutionPreset, SceneGroupId, TextProperties, TrackId,
     TrackKind, Transform, TransitionKind, UndoHistory, VideoEffect, VideoEffectKind,
@@ -43,6 +47,137 @@ pub enum ScopeTab {
     Histogram,
     Waveform,
     Vectorscope,
+}
+
+/// Switchable workspace layout presets tailored to editing, color grading, audio mixing, or compact screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceLayout {
+    Editing,
+    Color,
+    Audio,
+    Compact,
+}
+
+impl WorkspaceLayout {
+    pub const ALL: &'static [WorkspaceLayout] = &[
+        WorkspaceLayout::Editing,
+        WorkspaceLayout::Color,
+        WorkspaceLayout::Audio,
+        WorkspaceLayout::Compact,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Editing => "Editing",
+            Self::Color => "Color",
+            Self::Audio => "Audio",
+            Self::Compact => "Compact",
+        }
+    }
+}
+
+/// Customizable keyboard shortcut actions persisted to config.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShortcutConfig {
+    pub split_key: String,
+    pub marker_key: String,
+    pub work_in_key: String,
+    pub work_out_key: String,
+    pub mouse_rec_key: String,
+    pub draw_rec_key: String,
+    pub bypass_fx_key: String,
+}
+
+impl Default for ShortcutConfig {
+    fn default() -> Self {
+        Self {
+            split_key: "S".into(),
+            marker_key: "M".into(),
+            work_in_key: "I".into(),
+            work_out_key: "O".into(),
+            mouse_rec_key: "R".into(),
+            draw_rec_key: "D".into(),
+            bypass_fx_key: "B".into(),
+        }
+    }
+}
+
+impl ShortcutConfig {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn config_path() -> PathBuf {
+        std::env::temp_dir().join("rust_video_editor_shortcuts.json")
+    }
+
+    pub fn load_or_default() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(text) = std::fs::read_to_string(Self::config_path()) {
+            if let Ok(cfg) = serde_json::from_str::<Self>(&text) {
+                return cfg;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(Self::config_path(), json);
+        }
+    }
+
+    pub fn parse_egui_key(name: &str) -> Option<egui::Key> {
+        match name.trim().to_ascii_uppercase().as_str() {
+            "A" => Some(egui::Key::A),
+            "B" => Some(egui::Key::B),
+            "C" => Some(egui::Key::C),
+            "D" => Some(egui::Key::D),
+            "E" => Some(egui::Key::E),
+            "F" => Some(egui::Key::F),
+            "G" => Some(egui::Key::G),
+            "H" => Some(egui::Key::H),
+            "I" => Some(egui::Key::I),
+            "J" => Some(egui::Key::J),
+            "K" => Some(egui::Key::K),
+            "L" => Some(egui::Key::L),
+            "M" => Some(egui::Key::M),
+            "N" => Some(egui::Key::N),
+            "O" => Some(egui::Key::O),
+            "P" => Some(egui::Key::P),
+            "Q" => Some(egui::Key::Q),
+            "R" => Some(egui::Key::R),
+            "S" => Some(egui::Key::S),
+            "T" => Some(egui::Key::T),
+            "U" => Some(egui::Key::U),
+            "V" => Some(egui::Key::V),
+            "W" => Some(egui::Key::W),
+            "X" => Some(egui::Key::X),
+            "Y" => Some(egui::Key::Y),
+            "Z" => Some(egui::Key::Z),
+            "0" => Some(egui::Key::Num0),
+            "1" => Some(egui::Key::Num1),
+            "2" => Some(egui::Key::Num2),
+            "3" => Some(egui::Key::Num3),
+            "4" => Some(egui::Key::Num4),
+            "5" => Some(egui::Key::Num5),
+            "6" => Some(egui::Key::Num6),
+            "7" => Some(egui::Key::Num7),
+            "8" => Some(egui::Key::Num8),
+            "9" => Some(egui::Key::Num9),
+            "F1" => Some(egui::Key::F1),
+            "F2" => Some(egui::Key::F2),
+            "F3" => Some(egui::Key::F3),
+            "F4" => Some(egui::Key::F4),
+            "F5" => Some(egui::Key::F5),
+            "F6" => Some(egui::Key::F6),
+            "F7" => Some(egui::Key::F7),
+            "F8" => Some(egui::Key::F8),
+            "F9" => Some(egui::Key::F9),
+            "F10" => Some(egui::Key::F10),
+            "F11" => Some(egui::Key::F11),
+            "F12" => Some(egui::Key::F12),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -262,6 +397,23 @@ pub struct EditorApp {
     pub subtitle_style_preset: SubtitleStylePreset,
     pub subtitle_time_offset: f64,
 
+    // Items 21, 24, 28, 29, 30 interactive state
+    pub motion_track_pick_mode: bool,
+    pub motion_track_point: [f32; 2],
+    pub last_tracked_path: Vec<(f64, [f32; 2])>,
+    pub show_audio_mixer: bool,
+    pub preview_zoom: f32,
+    pub preview_pan: [f32; 2],
+    pub bypass_all_effects: bool,
+    pub ab_split_enabled: bool,
+    pub ab_split_pos: f32,
+    pub multicam_grid_preview: bool,
+    pub workspace_layout: WorkspaceLayout,
+    pub show_command_palette: bool,
+    pub command_palette_query: String,
+    pub show_shortcuts_modal: bool,
+    pub shortcuts: ShortcutConfig,
+
     pub mouse_recorder: MouseTrackRecorder,
     pub drawing_recorder: DrawingRecorder,
     pub drawing: DrawingToolState,
@@ -403,6 +555,21 @@ impl EditorApp {
             thumbnail_textures: HashMap::new(),
             subtitle_style_preset: SubtitleStylePreset::ClassicBottomThird,
             subtitle_time_offset: 0.0,
+            motion_track_pick_mode: false,
+            motion_track_point: [0.5, 0.5],
+            last_tracked_path: Vec::new(),
+            show_audio_mixer: false,
+            preview_zoom: 1.0,
+            preview_pan: [0.0, 0.0],
+            bypass_all_effects: false,
+            ab_split_enabled: false,
+            ab_split_pos: 0.5,
+            multicam_grid_preview: false,
+            workspace_layout: WorkspaceLayout::Editing,
+            show_command_palette: false,
+            command_palette_query: String::new(),
+            show_shortcuts_modal: false,
+            shortcuts: ShortcutConfig::load_or_default(),
             mouse_recorder: MouseTrackRecorder::default(),
             drawing_recorder: DrawingRecorder::default(),
             drawing: DrawingToolState::default(),
@@ -485,6 +652,148 @@ impl EditorApp {
         self.select_single_clip(cid);
         self.mark_dirty();
         self.status_toast = "Added Adjustment Layer at playhead — add effects in Inspector!".into();
+    }
+
+    pub fn add_generator(&mut self, kind: GeneratorKind) {
+        self.push_undo();
+        let lbl = kind.label();
+        let cid = self.project.add_generator_clip(kind, self.playhead, 5.0);
+        self.select_single_clip(cid);
+        self.mark_dirty();
+        self.status_toast = format!("Added '{lbl}' procedural generator clip.");
+    }
+
+    pub fn create_multicam_from_selection(&mut self) {
+        let ids = self.active_selected_clip_ids();
+        if ids.len() < 2 {
+            self.status_toast = "Select 2 or more Video clips to create a Multicam Clip.".into();
+            return;
+        }
+        self.push_undo();
+        if let Some(mc_id) = self
+            .project
+            .create_multicam_clip(&ids, format!("Multicam ({} cams)", ids.len()))
+        {
+            self.auto_sync_multicam(mc_id);
+            self.select_single_clip(mc_id);
+            self.multicam_grid_preview = true;
+            self.mark_dirty();
+            self.status_toast = "Created Multicam Clip! Press 1-4 during playback to switch camera angles.".into();
+        } else {
+            self.status_toast = "Multicam requires at least 2 Video clips selected.".into();
+        }
+    }
+
+    pub fn auto_sync_multicam(&mut self, clip_id: ClipId) -> usize {
+        let Some((ref_aid, other_aids)) = self.project.find_clip(clip_id).and_then(|(_, c)| {
+            let ClipContent::Multicam(mc) = &c.content else {
+                return None;
+            };
+            if mc.angles.len() < 2 {
+                return None;
+            }
+            let r = mc.angles[0].asset_id;
+            let others: Vec<(usize, AssetId)> = mc
+                .angles
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(i, a)| (i, a.asset_id))
+                .collect();
+            Some((r, others))
+        }) else {
+            return 0;
+        };
+        let Some(ref_buf) = self.media_cache.audio.get(&ref_aid).cloned() else {
+            return 0;
+        };
+        let mut offsets = Vec::new();
+        for (idx, aid) in other_aids {
+            if let Some(obuf) = self.media_cache.audio.get(&aid) {
+                let lag = estimate_audio_sync_offset(&ref_buf, obuf, 8.0);
+                offsets.push((idx, lag));
+            }
+        }
+        let synced = offsets.len();
+        if let Some((_, c)) = self.project.find_clip_mut(clip_id) {
+            if let ClipContent::Multicam(mc) = &mut c.content {
+                for (idx, lag) in offsets {
+                    if let Some(ang) = mc.angles.get_mut(idx) {
+                        ang.sync_offset_secs = lag;
+                    }
+                }
+            }
+        }
+        if synced > 0 {
+            self.mark_dirty();
+            self.status_toast = format!("Auto-synced {synced} multicam angle(s) via audio waveform correlation.");
+        }
+        synced
+    }
+
+    pub fn switch_multicam_angle(&mut self, angle_index: usize) {
+        let target_cid = self
+            .selected_clip
+            .filter(|&cid| {
+                self.project
+                    .find_clip(cid)
+                    .map(|(_, c)| matches!(c.content, ClipContent::Multicam(_)))
+                    .unwrap_or(false)
+            })
+            .or_else(|| {
+                self.project.tracks.iter().find_map(|t| {
+                    t.clips
+                        .iter()
+                        .find(|c| {
+                            matches!(c.content, ClipContent::Multicam(_))
+                                && c.is_active_at(self.playhead)
+                        })
+                        .map(|c| c.id)
+                })
+            });
+        let Some(cid) = target_cid else {
+            return;
+        };
+        self.push_undo();
+        let ph = self.playhead;
+        let mut switched_label = None;
+        if let Some((_, c)) = self.project.find_clip_mut(cid) {
+            let local_t = (ph - c.start_time).clamp(0.0, c.duration);
+            if let ClipContent::Multicam(mc) = &mut c.content {
+                if angle_index < mc.angles.len() {
+                    mc.record_cut(local_t, angle_index);
+                    switched_label = Some(mc.angles[angle_index].label.clone());
+                }
+            }
+        }
+        if let Some(lbl) = switched_label {
+            self.mark_dirty();
+            self.status_toast = format!("Multicam cut -> {lbl} at {:.2}s.", ph);
+        }
+    }
+
+    pub fn apply_workspace_layout(&mut self, layout: WorkspaceLayout) {
+        self.workspace_layout = layout;
+        match layout {
+            WorkspaceLayout::Editing => {
+                self.show_video_scopes = false;
+                self.show_audio_mixer = false;
+            }
+            WorkspaceLayout::Color => {
+                self.show_video_scopes = true;
+                self.show_audio_mixer = false;
+                self.dirty_preview = true;
+            }
+            WorkspaceLayout::Audio => {
+                self.show_audio_mixer = true;
+                self.show_video_scopes = false;
+            }
+            WorkspaceLayout::Compact => {
+                self.show_video_scopes = false;
+                self.show_audio_mixer = false;
+            }
+        }
+        self.status_toast = format!("Workspace layout: {}", layout.label());
     }
 
     pub fn add_motion_graphic(&mut self, template: MotionGraphicTemplate) {
@@ -2063,18 +2372,31 @@ impl EditorApp {
                 self.selected_clip = self.selected_clips.iter().next().copied();
                 self.status_toast = format!("Selected all {} clip(s).", self.selected_clips.len());
             }
-            if i.key_pressed(egui::Key::M) && !i.modifiers.command && !i.modifiers.alt {
+            let marker_key = ShortcutConfig::parse_egui_key(&self.shortcuts.marker_key)
+                .unwrap_or(egui::Key::M);
+            let work_in_key = ShortcutConfig::parse_egui_key(&self.shortcuts.work_in_key)
+                .unwrap_or(egui::Key::I);
+            let work_out_key = ShortcutConfig::parse_egui_key(&self.shortcuts.work_out_key)
+                .unwrap_or(egui::Key::O);
+            let split_key = ShortcutConfig::parse_egui_key(&self.shortcuts.split_key)
+                .unwrap_or(egui::Key::S);
+            let mouse_rec_key = ShortcutConfig::parse_egui_key(&self.shortcuts.mouse_rec_key)
+                .unwrap_or(egui::Key::R);
+            let draw_rec_key = ShortcutConfig::parse_egui_key(&self.shortcuts.draw_rec_key)
+                .unwrap_or(egui::Key::D);
+
+            if i.key_pressed(marker_key) && !i.modifiers.command && !i.modifiers.alt {
                 self.push_undo();
                 let n = self.project.markers.len() + 1;
                 self.project.add_marker(self.playhead, format!("Marker {n}"), None);
                 self.status_toast = format!("Added Marker {n} at {:.2}s.", self.playhead);
             }
-            if i.key_pressed(egui::Key::I) && !i.modifiers.command && !i.modifiers.alt {
+            if i.key_pressed(work_in_key) && !i.modifiers.command && !i.modifiers.alt {
                 self.push_undo();
                 self.project.set_work_area_in(self.playhead);
                 self.status_toast = format!("Set Work Area In to {:.2}s.", self.playhead);
             }
-            if i.key_pressed(egui::Key::O) && !i.modifiers.command && !i.modifiers.alt {
+            if i.key_pressed(work_out_key) && !i.modifiers.command && !i.modifiers.alt {
                 self.push_undo();
                 self.project.set_work_area_out(self.playhead);
                 self.status_toast = format!("Set Work Area Out to {:.2}s.", self.playhead);
@@ -2084,7 +2406,7 @@ impl EditorApp {
                 self.project.clear_work_area();
                 self.status_toast = "Cleared In/Out work area.".into();
             }
-            if i.key_pressed(egui::Key::S) && !i.modifiers.command {
+            if i.key_pressed(split_key) && !i.modifiers.command && !i.modifiers.alt {
                 if let Some(cid) = self.selected_clip {
                     self.push_undo();
                     if let Some(new_id) = self.project.split_clip(cid, self.playhead) {
@@ -2094,14 +2416,14 @@ impl EditorApp {
                     }
                 }
             }
-            if i.key_pressed(egui::Key::R) && !i.modifiers.command {
+            if i.key_pressed(mouse_rec_key) && !i.modifiers.command && !i.modifiers.alt {
                 if self.mouse_recorder.active {
                     self.stop_mouse_tracking();
                 } else if let Some(cid) = self.selected_clip {
                     self.start_mouse_tracking(cid);
                 }
             }
-            if i.key_pressed(egui::Key::D) && !i.modifiers.command {
+            if i.key_pressed(draw_rec_key) && !i.modifiers.command && !i.modifiers.alt {
                 if self.drawing_recorder.active {
                     self.stop_drawing_recording();
                 } else {
@@ -2125,8 +2447,37 @@ impl EditorApp {
             if i.modifiers.command && i.key_pressed(egui::Key::E) {
                 self.show_export_dialog = true;
             }
+            if i.modifiers.command && i.key_pressed(egui::Key::K) {
+                self.show_command_palette = !self.show_command_palette;
+                self.command_palette_query.clear();
+            }
             if i.modifiers.command && i.key_pressed(egui::Key::G) {
                 self.create_compound_from_selection();
+            }
+            if !i.modifiers.command && !i.modifiers.alt {
+                if i.key_pressed(egui::Key::Num1) {
+                    self.switch_multicam_angle(0);
+                }
+                if i.key_pressed(egui::Key::Num2) {
+                    self.switch_multicam_angle(1);
+                }
+                if i.key_pressed(egui::Key::Num3) {
+                    self.switch_multicam_angle(2);
+                }
+                if i.key_pressed(egui::Key::Num4) {
+                    self.switch_multicam_angle(3);
+                }
+                if let Some(bk) = ShortcutConfig::parse_egui_key(&self.shortcuts.bypass_fx_key) {
+                    if i.key_pressed(bk) {
+                        self.bypass_all_effects = !self.bypass_all_effects;
+                        self.mark_dirty();
+                        self.status_toast = if self.bypass_all_effects {
+                            "Global FX Bypass: ON (Raw view)".into()
+                        } else {
+                            "Global FX Bypass: OFF".into()
+                        };
+                    }
+                }
             }
             if i.key_pressed(egui::Key::J) && !i.modifiers.command && !i.modifiers.alt {
                 self.shuttle_step(-1);
@@ -2259,39 +2610,68 @@ impl EditorApp {
             return;
         }
 
-        let use_proxy = self.project.use_proxies;
+        let opts = RenderOptions {
+            use_proxy: self.project.use_proxies,
+            bypass_effects: self.bypass_all_effects,
+            multicam_grid_preview: self.multicam_grid_preview,
+        };
+        let render_current = |app: &EditorApp| -> Arc<RgbaFrame> {
+            if app.ab_split_enabled {
+                let raw = render_frame_with_options(
+                    &app.project,
+                    &app.media_cache,
+                    &app.fonts,
+                    app.playhead,
+                    out_w,
+                    out_h,
+                    RenderOptions {
+                        bypass_effects: true,
+                        ..opts
+                    },
+                );
+                let graded = render_frame_with_options(
+                    &app.project,
+                    &app.media_cache,
+                    &app.fonts,
+                    app.playhead,
+                    out_w,
+                    out_h,
+                    RenderOptions {
+                        bypass_effects: false,
+                        ..opts
+                    },
+                );
+                Arc::new(composite_ab_split(&raw, &graded, app.ab_split_pos))
+            } else {
+                Arc::new(render_frame_with_options(
+                    &app.project,
+                    &app.media_cache,
+                    &app.fonts,
+                    app.playhead,
+                    out_w,
+                    out_h,
+                    opts,
+                ))
+            }
+        };
+
         let frame_idx = (self.playhead * self.project.fps.max(1.0)).round() as i64;
         let cache_key = (self.project_revision, frame_idx, out_w, out_h);
-        let frame = if !self.dirty_preview {
+        let frame = if !self.dirty_preview && !self.ab_split_enabled {
             if let Some(cached) = self.preview_cache.get(cache_key) {
                 cached
             } else {
-                let rendered = Arc::new(render_frame_with_proxy(
-                    &self.project,
-                    &self.media_cache,
-                    &self.fonts,
-                    self.playhead,
-                    out_w,
-                    out_h,
-                    use_proxy,
-                ));
+                let rendered = render_current(self);
                 self.preview_cache.insert(cache_key, rendered.clone());
                 rendered
             }
         } else {
-            // Project was modified since last render: bump revision so stale cached frames are bypassed
             self.project_revision = self.project_revision.wrapping_add(1);
             let new_key = (self.project_revision, frame_idx, out_w, out_h);
-            let rendered = Arc::new(render_frame_with_proxy(
-                &self.project,
-                &self.media_cache,
-                &self.fonts,
-                self.playhead,
-                out_w,
-                out_h,
-                use_proxy,
-            ));
-            self.preview_cache.insert(new_key, rendered.clone());
+            let rendered = render_current(self);
+            if !self.ab_split_enabled {
+                self.preview_cache.insert(new_key, rendered.clone());
+            }
             rendered
         };
         if self.show_video_scopes {
@@ -2649,6 +3029,42 @@ impl EditorApp {
                                 }
                             }
                         });
+
+                    // Workspace layout switcher, Audio Mixer, Command Palette, and Shortcuts
+                    ui.separator();
+                    ui.menu_button(format!("Layout: {}", self.workspace_layout.label()), |ui| {
+                        for &lay in WorkspaceLayout::ALL {
+                            if ui
+                                .selectable_label(self.workspace_layout == lay, lay.label())
+                                .clicked()
+                            {
+                                self.apply_workspace_layout(lay);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    if ui
+                        .selectable_label(self.show_audio_mixer, "Mixer")
+                        .on_hover_text("Toggle Multi-Track Audio Mixer Console & Master Bus")
+                        .clicked()
+                    {
+                        self.show_audio_mixer = !self.show_audio_mixer;
+                    }
+                    if ui
+                        .button("Cmd (Ctrl+K)")
+                        .on_hover_text("Open searchable Command Palette")
+                        .clicked()
+                    {
+                        self.show_command_palette = true;
+                        self.command_palette_query.clear();
+                    }
+                    if ui
+                        .small_button("Keys")
+                        .on_hover_text("Customize keyboard shortcuts")
+                        .clicked()
+                    {
+                        self.show_shortcuts_modal = true;
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let export_btn = egui::Button::new(
@@ -3562,19 +3978,26 @@ impl eframe::App for EditorApp {
                 timeline::show_timeline(self, ui);
             });
 
-        // Left Media Bin & Tools Panel
-        egui::SidePanel::left("media_bin_panel")
-            .resizable(true)
-            .default_width(245.0)
-            .min_width(190.0)
-            .show(ctx, |ui| {
-                media_bin::show_media_bin(self, ui);
-            });
+        // Left Media Bin & Tools Panel (hidden in Compact layout for maximum canvas space)
+        if self.workspace_layout != WorkspaceLayout::Compact {
+            egui::SidePanel::left("media_bin_panel")
+                .resizable(true)
+                .default_width(245.0)
+                .min_width(190.0)
+                .show(ctx, |ui| {
+                    media_bin::show_media_bin(self, ui);
+                });
+        }
 
-        // Right Property Inspector Panel
+        // Right Property Inspector Panel (wider in Color layout)
+        let insp_default_w = if self.workspace_layout == WorkspaceLayout::Color {
+            350.0
+        } else {
+            295.0
+        };
         egui::SidePanel::right("inspector_panel")
             .resizable(true)
-            .default_width(295.0)
+            .default_width(insp_default_w)
             .min_width(230.0)
             .show(ctx, |ui| {
                 inspector::show_inspector(self, ui);
@@ -3585,8 +4008,414 @@ impl eframe::App for EditorApp {
             preview::show_preview(self, ui);
         });
 
+        self.show_audio_mixer_window(ctx);
+        self.show_command_palette_window(ctx);
+        self.show_shortcuts_window(ctx);
         self.show_export_dialog(ctx);
         self.show_relink_dialog(ctx);
+    }
+}
+
+impl EditorApp {
+    /// Multi-track Audio Mixer Console with per-track faders, pan, Solo/Mute, VU meters & Master Bus FX.
+    fn show_audio_mixer_window(&mut self, ctx: &egui::Context) {
+        if !self.show_audio_mixer {
+            return;
+        }
+        let mut open = self.show_audio_mixer;
+        let track_levels = compute_per_track_levels(&self.project, &self.media_cache, self.playhead);
+        let master_meter = self.audio_player.levels();
+
+        egui::Window::new("Audio Mixer Console & Master Bus")
+            .open(&mut open)
+            .resizable(true)
+            .default_width(640.0)
+            .default_height(290.0)
+            .show(ctx, |ui| {
+                let mut changed = false;
+                egui::ScrollArea::horizontal()
+                    .id_salt("audio_mixer_strips")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for track in &mut self.project.tracks {
+                                let meter = track_levels
+                                    .get(&track.id)
+                                    .copied()
+                                    .unwrap_or_default();
+                                egui::Frame::group(ui.style())
+                                    .fill(egui::Color32::from_rgb(24, 28, 36))
+                                    .show(ui, |ui| {
+                                        ui.set_width(92.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(&track.name)
+                                                    .small()
+                                                    .strong(),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        track.muted,
+                                                        egui::RichText::new("M")
+                                                            .small()
+                                                            .color(egui::Color32::from_rgb(255, 115, 115)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    track.muted = !track.muted;
+                                                    changed = true;
+                                                }
+                                                if ui
+                                                    .selectable_label(
+                                                        track.solo,
+                                                        egui::RichText::new("S")
+                                                            .small()
+                                                            .color(egui::Color32::from_rgb(255, 215, 75)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    track.solo = !track.solo;
+                                                    changed = true;
+                                                }
+                                            });
+                                            // Vertical fader + dual L/R VU bar
+                                            ui.horizontal(|ui| {
+                                                let mut pct = track.gain * 100.0;
+                                                if ui
+                                                    .add(
+                                                        egui::Slider::new(&mut pct, 0.0..=200.0)
+                                                            .vertical()
+                                                            .show_value(false),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    track.gain = pct / 100.0;
+                                                    changed = true;
+                                                }
+                                                draw_vertical_vu(ui, meter.peak_l, meter.peak_r, 110.0);
+                                            });
+                                            ui.label(
+                                                egui::RichText::new(format!("{:.0}%", track.gain * 100.0))
+                                                    .small(),
+                                            );
+                                            ui.spacing_mut().slider_width = 76.0;
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(&mut track.pan, -1.0..=1.0)
+                                                        .show_value(false),
+                                                )
+                                                .on_hover_text("Track Stereo Pan")
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(format!("Pan {:+.2}", track.pan))
+                                                    .small()
+                                                    .weak(),
+                                            );
+                                        });
+                                    });
+                            }
+
+                            // Master Audio Bus strip
+                            egui::Frame::group(ui.style())
+                                .fill(egui::Color32::from_rgb(30, 34, 48))
+                                .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(95, 165, 255)))
+                                .show(ui, |ui| {
+                                    ui.set_width(185.0);
+                                    ui.label(
+                                        egui::RichText::new("MASTER BUS")
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(130, 210, 255)),
+                                    );
+                                    let bus = &mut self.project.master_bus;
+                                    ui.horizontal(|ui| {
+                                        let mut mv = bus.volume * 100.0;
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut mv, 0.0..=200.0)
+                                                    .vertical()
+                                                    .show_value(false),
+                                            )
+                                            .changed()
+                                        {
+                                            bus.volume = mv / 100.0;
+                                            changed = true;
+                                        }
+                                        draw_vertical_vu(ui, master_meter.peak_l, master_meter.peak_r, 110.0);
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().slider_width = 75.0;
+                                            if ui.add(egui::Slider::new(&mut bus.eq_low_db, -12.0..=12.0).text("Low")).changed() {
+                                                changed = true;
+                                            }
+                                            if ui.add(egui::Slider::new(&mut bus.eq_mid_db, -12.0..=12.0).text("Mid")).changed() {
+                                                changed = true;
+                                            }
+                                            if ui.add(egui::Slider::new(&mut bus.eq_high_db, -12.0..=12.0).text("High")).changed() {
+                                                changed = true;
+                                            }
+                                            if ui.add(egui::Slider::new(&mut bus.stereo_width, 0.0..=2.0).text("Width")).changed() {
+                                                changed = true;
+                                            }
+                                            if ui.add(egui::Slider::new(&mut bus.limiter_ceiling_db, -12.0..=0.0).text("Ceil")).changed() {
+                                                changed = true;
+                                            }
+                                        });
+                                    });
+                                    if ui.small_button("Reset Master Bus").clicked() {
+                                        bus.reset();
+                                        changed = true;
+                                    }
+                                });
+                        });
+                    });
+                if changed {
+                    self.mark_dirty();
+                }
+            });
+        self.show_audio_mixer = open;
+    }
+
+    /// Searchable Ctrl+K Command Palette for instant keyboard-first workflow.
+    fn show_command_palette_window(&mut self, ctx: &egui::Context) {
+        if !self.show_command_palette {
+            return;
+        }
+        let mut open = self.show_command_palette;
+        let mut close_now = false;
+        let mut chosen_cmd: Option<&'static str> = None;
+
+        egui::Window::new("Command Palette (Ctrl+K)")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+            .default_width(420.0)
+            .max_width(420.0)
+            .show(ctx, |ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.command_palette_query)
+                        .hint_text("Type a command (e.g. adjustment, scopes, mixer, multicam, export, lut)...")
+                        .desired_width(ui.available_width()),
+                );
+                edit.request_focus();
+                let q = self.command_palette_query.trim().to_ascii_lowercase();
+
+                let commands: &[(&str, &str)] = &[
+                    ("add_adjustment", "Add Adjustment Layer at Playhead"),
+                    ("add_text", "Add Text Overlay"),
+                    ("add_drawing", "Add Drawing Overlay"),
+                    ("gen_matte", "Generator: Add Solid Color Matte"),
+                    ("gen_gradient", "Generator: Add Animated Gradient"),
+                    ("gen_shape", "Generator: Add Vector Shape"),
+                    ("gen_timer", "Generator: Add Countdown Timer"),
+                    ("gen_viz", "Generator: Add Audio Visualizer"),
+                    ("tpl_lower3", "Motion Graphic: Lower Third (Modern)"),
+                    ("tpl_title", "Motion Graphic: Cinema Title Card"),
+                    ("compound", "Create Compound Clip from Selection (Ctrl+G)"),
+                    ("multicam", "Create Multicam Clip from Selected Videos"),
+                    ("toggle_scopes", "Toggle Video Scopes (Histogram / Waveform / Vectorscope)"),
+                    ("toggle_mixer", "Toggle Audio Mixer Console & Master Bus"),
+                    ("toggle_ab", "Toggle A/B Split-Screen Grade Comparison"),
+                    ("toggle_bypass", "Toggle Global FX Bypass"),
+                    ("toggle_proxy", "Toggle Proxy Preview Mode"),
+                    ("gen_proxies", "Generate Lightweight Proxies for All Media"),
+                    ("layout_edit", "Workspace Layout: Editing"),
+                    ("layout_color", "Workspace Layout: Color Grading"),
+                    ("layout_audio", "Workspace Layout: Audio Mixing"),
+                    ("layout_compact", "Workspace Layout: Compact"),
+                    ("open_export", "Open Export Video & Audio Dialog (Ctrl+E)"),
+                    ("open_shortcuts", "Customize Keyboard Shortcuts"),
+                    ("add_marker", "Add Timeline Marker at Playhead (M)"),
+                    ("split", "Split Selected Clip at Playhead (S)"),
+                ];
+
+                let filtered: Vec<(&str, &str)> = commands
+                    .iter()
+                    .copied()
+                    .filter(|(_, label)| q.is_empty() || label.to_ascii_lowercase().contains(&q))
+                    .collect();
+
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if let Some((id, _)) = filtered.first() {
+                        chosen_cmd = Some(*id);
+                    }
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close_now = true;
+                }
+
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("cmd_palette_list")
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        for (id, label) in filtered {
+                            if ui
+                                .add_sized([ui.available_width(), 24.0], egui::Button::new(label))
+                                .clicked()
+                            {
+                                chosen_cmd = Some(id);
+                            }
+                        }
+                    });
+            });
+
+        if close_now {
+            open = false;
+        }
+
+        if let Some(cmd) = chosen_cmd {
+            open = false;
+            match cmd {
+                "add_adjustment" => self.add_adjustment_layer(),
+                "add_text" => self.add_text_layer(),
+                "add_drawing" => {
+                    self.add_drawing_overlay();
+                }
+                "gen_matte" => self.add_generator(GeneratorKind::default_solid()),
+                "gen_gradient" => self.add_generator(GeneratorKind::default_gradient()),
+                "gen_shape" => self.add_generator(GeneratorKind::default_shape()),
+                "gen_timer" => self.add_generator(GeneratorKind::default_timer()),
+                "gen_viz" => self.add_generator(GeneratorKind::default_visualizer()),
+                "tpl_lower3" => self.add_motion_graphic(MotionGraphicTemplate::LowerThirdModern),
+                "tpl_title" => self.add_motion_graphic(MotionGraphicTemplate::TitleCardCinema),
+                "compound" => self.create_compound_from_selection(),
+                "multicam" => self.create_multicam_from_selection(),
+                "toggle_scopes" => {
+                    self.show_video_scopes = !self.show_video_scopes;
+                    self.dirty_preview = true;
+                }
+                "toggle_mixer" => self.show_audio_mixer = !self.show_audio_mixer,
+                "toggle_ab" => {
+                    self.ab_split_enabled = !self.ab_split_enabled;
+                    self.dirty_preview = true;
+                }
+                "toggle_bypass" => {
+                    self.bypass_all_effects = !self.bypass_all_effects;
+                    self.mark_dirty();
+                }
+                "toggle_proxy" => {
+                    self.project.use_proxies = !self.project.use_proxies;
+                    self.mark_dirty();
+                }
+                "gen_proxies" => self.generate_all_proxies(),
+                "layout_edit" => self.apply_workspace_layout(WorkspaceLayout::Editing),
+                "layout_color" => self.apply_workspace_layout(WorkspaceLayout::Color),
+                "layout_audio" => self.apply_workspace_layout(WorkspaceLayout::Audio),
+                "layout_compact" => self.apply_workspace_layout(WorkspaceLayout::Compact),
+                "open_export" => self.show_export_dialog = true,
+                "open_shortcuts" => self.show_shortcuts_modal = true,
+                "add_marker" => {
+                    self.push_undo();
+                    let n = self.project.markers.len() + 1;
+                    self.project.add_marker(self.playhead, format!("Marker {n}"), None);
+                }
+                "split" => {
+                    if let Some(cid) = self.selected_clip {
+                        self.push_undo();
+                        if let Some(nid) = self.project.split_clip(cid, self.playhead) {
+                            self.select_single_clip(nid);
+                            self.mark_dirty();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.show_command_palette = open;
+    }
+
+    /// Customizable Keyboard Shortcuts configuration modal.
+    fn show_shortcuts_window(&mut self, ctx: &egui::Context) {
+        if !self.show_shortcuts_modal {
+            return;
+        }
+        let mut open = self.show_shortcuts_modal;
+        egui::Window::new("Keyboard Shortcuts")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .min_width(360.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("Customize single-letter editor hotkeys (A–Z):")
+                        .small()
+                        .weak(),
+                );
+                ui.add_space(6.0);
+                let mut changed = false;
+                egui::Grid::new("shortcuts_cfg_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        for (lbl, val) in [
+                            ("Split Clip at Playhead:", &mut self.shortcuts.split_key),
+                            ("Add Marker:", &mut self.shortcuts.marker_key),
+                            ("Set Work Area In:", &mut self.shortcuts.work_in_key),
+                            ("Set Work Area Out:", &mut self.shortcuts.work_out_key),
+                            ("Record Mouse Track:", &mut self.shortcuts.mouse_rec_key),
+                            ("Record Drawing:", &mut self.shortcuts.draw_rec_key),
+                            ("Toggle FX Bypass:", &mut self.shortcuts.bypass_fx_key),
+                        ] {
+                            ui.label(lbl);
+                            if ui
+                                .add(egui::TextEdit::singleline(val).desired_width(48.0))
+                                .changed()
+                            {
+                                *val = val.trim().chars().next().map(|c| c.to_ascii_uppercase().to_string()).unwrap_or_default();
+                                changed = true;
+                            }
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Built-in: Space (Play), J/K/L (Shuttle), 1-4 (Multicam), Ctrl+K (Palette), Ctrl+G (Compound), Ctrl+Z/Y (Undo/Redo)")
+                        .small()
+                        .weak(),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Reset Defaults").clicked() {
+                        self.shortcuts = ShortcutConfig::default();
+                        changed = true;
+                    }
+                    if changed {
+                        self.shortcuts.save();
+                        self.status_toast = "Saved keyboard shortcut bindings.".into();
+                    }
+                });
+            });
+        self.show_shortcuts_modal = open;
+    }
+}
+
+fn draw_vertical_vu(ui: &mut egui::Ui, peak_l: f32, peak_r: f32, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, height), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 2.0, egui::Color32::from_rgb(12, 14, 20));
+    for (ch, lvl) in [(0usize, peak_l), (1usize, peak_r)] {
+        let x0 = rect.min.x + 2.0 + ch as f32 * 8.0;
+        let bh = (rect.height() - 4.0) * lvl.clamp(0.0, 1.0);
+        let col = if lvl > 0.90 {
+            egui::Color32::from_rgb(245, 70, 70)
+        } else if lvl > 0.65 {
+            egui::Color32::from_rgb(245, 205, 65)
+        } else {
+            egui::Color32::from_rgb(72, 220, 130)
+        };
+        if bh > 1.0 {
+            p.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x0, rect.max.y - 2.0 - bh),
+                    egui::pos2(x0 + 6.0, rect.max.y - 2.0),
+                ),
+                1.0,
+                col,
+            );
+        }
     }
 }
 
