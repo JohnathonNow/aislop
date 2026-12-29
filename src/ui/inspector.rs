@@ -17,7 +17,8 @@ use crate::model::{
     TrackKind, TrackMatteKind, TransitionKind, VideoEffect, VideoEffectKind, VideoEffectParams,
     VisualizerStyle, SCENE_GROUP_PALETTE,
 };
-use crate::ui::{CanvasMode, EditorApp};
+use crate::ui::theme;
+use crate::ui::{CanvasMode, EditorApp, InspectorTab};
 use eframe::egui;
 
 const TRANSITION_EASINGS: &[Easing] = &[
@@ -106,102 +107,159 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     let playhead = app.playhead;
     let font_names = app.fonts.font_names().to_vec();
 
+    let is_visual_clip = clip.is_visual();
+    let has_audio_clip = matches!(
+        clip.content,
+        ClipContent::Audio { .. } | ClipContent::Video { .. }
+    );
+    // Keep active tab valid for the selected clip type
+    if !is_visual_clip && has_audio_clip {
+        app.inspector_tab = InspectorTab::Audio;
+    } else if !has_audio_clip && app.inspector_tab == InspectorTab::Audio {
+        app.inspector_tab = InspectorTab::Basic;
+    }
+
+    // Compact Clip Header (Name + Action Bar) pinned above scroll area
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let name_w = (ui.available_width() - 120.0).max(90.0);
+        if ui
+            .add(egui::TextEdit::singleline(&mut clip.name).desired_width(name_w))
+            .changed()
+        {
+            changed = true;
+        }
+        if ui
+            .small_button("Split")
+            .on_hover_text("Split at Playhead (S)")
+            .clicked()
+        {
+            split_requested = true;
+        }
+        let has_more = matches!(
+            clip.content,
+            ClipContent::Video { .. } | ClipContent::Compound(_)
+        );
+        if has_more {
+            ui.menu_button("...", |ui| {
+                if matches!(clip.content, ClipContent::Video { .. }) {
+                    if ui.button("Insert Freeze Frame (2s)").clicked() {
+                        freeze_frame_requested = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Detach Audio to Track").clicked() {
+                        detach_audio_requested = true;
+                        ui.close_menu();
+                    }
+                }
+                if matches!(clip.content, ClipContent::Compound(_))
+                    && ui.button("Decompose Compound Clip").clicked()
+                {
+                    decompose_compound_requested = true;
+                    ui.close_menu();
+                }
+            });
+        }
+        if theme::danger_button(ui, "Del", true)
+            .on_hover_text("Delete Clip")
+            .clicked()
+        {
+            delete_requested = true;
+        }
+    });
+
+    ui.add_space(4.0);
+
+    // Focused Inspector Tab Bar (eliminates endless vertical scrolling!)
+    if is_visual_clip {
+        let fx_cnt = clip.active_effect_count() + usize::from(clip.chroma_key.enabled);
+        let fx_label = if fx_cnt > 0 {
+            format!("FX ({fx_cnt})")
+        } else {
+            "FX".to_string()
+        };
+        if has_audio_clip {
+            theme::segmented_tabs(
+                ui,
+                &mut app.inspector_tab,
+                &[
+                    (InspectorTab::Basic, "Basic"),
+                    (InspectorTab::Effects, &fx_label),
+                    (InspectorTab::Motion, "Motion"),
+                    (InspectorTab::Audio, "Audio"),
+                ],
+            );
+        } else {
+            theme::segmented_tabs(
+                ui,
+                &mut app.inspector_tab,
+                &[
+                    (InspectorTab::Basic, "Basic"),
+                    (InspectorTab::Effects, &fx_label),
+                    (InspectorTab::Motion, "Motion"),
+                ],
+            );
+        }
+        ui.add_space(6.0);
+    }
+
+    let active_tab = app.inspector_tab;
+    let show_basic = active_tab == InspectorTab::Basic || !is_visual_clip;
+    let show_fx = active_tab == InspectorTab::Effects && is_visual_clip;
+    let show_motion = active_tab == InspectorTab::Motion && is_visual_clip;
+    let show_audio = active_tab == InspectorTab::Audio && has_audio_clip;
+
     egui::ScrollArea::vertical()
         .id_salt("inspector_scroll")
         .show(ui, |ui| {
-            // Clip Header & Timing
-            ui.horizontal(|ui| {
-                ui.label("Name:");
-                if ui.text_edit_singleline(&mut clip.name).changed() {
-                    changed = true;
-                }
-            });
-
-            egui::Grid::new("clip_timing_grid")
-                .num_columns(2)
-                .spacing([8.0, 4.0])
-                .show(ui, |ui| {
-                    ui.label("Start (s):");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut clip.start_time)
-                                .speed(0.05)
-                                .range(0.0..=3600.0)
-                                .suffix("s"),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
-
-                    ui.label("Duration (s):");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut clip.duration)
-                                .speed(0.05)
-                                .range(0.1..=3600.0)
-                                .suffix("s"),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
-
-                    ui.label("Trim In (s):");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut clip.source_in)
-                                .speed(0.05)
-                                .range(0.0..=3600.0)
-                                .suffix("s"),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
+            // Compact Timing strip (visible in Basic tab & Audio-only clips)
+            if show_basic {
+                theme::card_frame(None).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(egui::RichText::new("Start").small().color(theme::TEXT_MUTED));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut clip.start_time)
+                                    .speed(0.05)
+                                    .range(0.0..=3600.0)
+                                    .suffix("s"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.label(egui::RichText::new("Dur").small().color(theme::TEXT_MUTED));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut clip.duration)
+                                    .speed(0.05)
+                                    .range(0.1..=3600.0)
+                                    .suffix("s"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.label(egui::RichText::new("In").small().color(theme::TEXT_MUTED));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut clip.source_in)
+                                    .speed(0.05)
+                                    .range(0.0..=3600.0)
+                                    .suffix("s"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
                 });
-
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Split at Playhead (S)").clicked() {
-                    split_requested = true;
-                }
-                if matches!(clip.content, ClipContent::Video { .. })
-                    && ui
-                        .button("Freeze Frame (2s)")
-                        .on_hover_text("Insert a 2-second frozen frame at the current playhead")
-                        .clicked()
-                {
-                    freeze_frame_requested = true;
-                }
-                if matches!(clip.content, ClipContent::Video { .. })
-                    && ui
-                        .button("Detach Audio")
-                        .on_hover_text("Extract embedded audio onto a separate Audio track")
-                        .clicked()
-                {
-                    detach_audio_requested = true;
-                }
-                if matches!(clip.content, ClipContent::Compound(_))
-                    && ui
-                        .button("Decompose")
-                        .on_hover_text("Unpack this Compound Clip back into individual clips")
-                        .clicked()
-                {
-                    decompose_compound_requested = true;
-                }
-                if ui
-                    .button(egui::RichText::new("Delete").color(egui::Color32::from_rgb(255, 110, 110)))
-                    .clicked()
-                {
-                    delete_requested = true;
-                }
-            });
+                ui.add_space(4.0);
+            }
 
             // Speed, Reverse & Freeze Frame controls (Video & Audio clips)
-            if clip.supports_speed_control() {
+            if show_basic && clip.supports_speed_control() {
                 ui.separator();
                 egui::CollapsingHeader::new(
                     egui::RichText::new("Speed, Reverse & Freeze")
@@ -354,8 +412,8 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                 });
             }
 
-            // Blend Mode, Crop & Feathered Shape Mask (Visual clips)
-            if clip.is_visual() {
+            // Blend Mode, Crop & Feathered Shape Mask (FX tab)
+            if show_fx && clip.is_visual() {
                 ui.separator();
                 egui::CollapsingHeader::new(
                     egui::RichText::new("Blend Mode, Crop & Mask")
@@ -521,8 +579,8 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                 });
             }
 
-            // 2D Point Motion Tracker & Scene-Cut Detection (Video clips)
-            if matches!(clip.content, ClipContent::Video { .. }) {
+            // 2D Point Motion Tracker & Scene-Cut Detection (Motion tab)
+            if show_motion && matches!(clip.content, ClipContent::Video { .. }) {
                 ui.separator();
                 egui::CollapsingHeader::new(
                     egui::RichText::new("2D Motion Tracker & Scene Cuts")
@@ -692,8 +750,8 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                 });
             }
 
-            // Items 34 & 35: Layer Parenting, Track Matte, 3D Corner-Pin, Anchor, Drop Shadow & Motion Blur
-            if clip.is_visual() {
+            // Item 35: 3D Corner-Pin, Anchor, Drop Shadow & Motion Blur (Basic tab)
+            if show_basic && clip.is_visual() {
                 ui.separator();
                 egui::CollapsingHeader::new(
                     egui::RichText::new("3D Perspective, Anchor, Shadow & Motion Blur")
@@ -887,19 +945,17 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
+            }
 
-                // Item 34: Layer Parenting, Clip Linking & Track Matte
+            // Item 34: Layer Parenting, Clip Linking & Track Matte (Motion tab)
+            if show_motion && clip.is_visual() {
                 ui.separator();
                 egui::CollapsingHeader::new(
                     egui::RichText::new("Layer Parenting & Track Matte")
                         .strong()
                         .color(egui::Color32::from_rgb(135, 230, 200)),
                 )
-                .default_open(
-                    clip.parent_clip_id.is_some()
-                        || clip.track_matte.is_active()
-                        || clip.linked_group_id.is_some(),
-                )
+                .default_open(true)
                 .show(ui, |ui| {
                     let parent_label = clip
                         .parent_clip_id
@@ -1004,10 +1060,8 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                 });
             }
 
-            ui.separator();
-
-            // Video Filters & Effects Stack for all visual clips
-            if clip.is_visual() {
+            // Video Filters & Effects Stack (FX tab)
+            if show_fx && clip.is_visual() {
                 let active_fx = clip.active_effect_count();
                 let total_fx = clip.effects.len();
                 let fx_color = if active_fx > 0 {
@@ -1254,8 +1308,8 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                 ui.separator();
             }
 
-            // Chroma Key (Green Screen) Filter for Video & Image clips
-            if clip.supports_chroma_key() {
+            // Chroma Key (Green Screen) Filter (FX tab)
+            if show_fx && clip.supports_chroma_key() {
                 let ck_header_color = if clip.chroma_key.enabled {
                     egui::Color32::from_rgb(95, 235, 140)
                 } else {
@@ -1444,8 +1498,8 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                 ui.separator();
             }
 
-            // Visual Transitions (In / Out) for all visual clips
-            if clip.is_visual() {
+            // Visual Transitions (In / Out) (FX tab)
+            if show_fx && clip.is_visual() {
                 egui::CollapsingHeader::new(
                     egui::RichText::new("Transitions (In / Out)")
                         .strong()
@@ -1520,9 +1574,13 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                 ui.separator();
             }
 
-            // Visual Transform & Motion Keyframes + Mouse Tracking
-            if clip.is_visual() && !matches!(clip.content, ClipContent::Drawing(_)) {
-                ui.label(egui::RichText::new("Transform & Animation").strong());
+            // Visual Transform & Motion Keyframes (Basic tab) + Mouse Tracking (Motion tab)
+            if (show_basic || show_motion)
+                && clip.is_visual()
+                && !matches!(clip.content, ClipContent::Drawing(_))
+            {
+                if show_basic {
+                    ui.label(egui::RichText::new("Transform & Animation").strong());
                 let mut tr = clip.evaluate_transform(playhead);
                 let mut tr_changed = false;
 
@@ -1604,10 +1662,9 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                     }
                     changed = true;
                 }
+                } // end if show_basic
 
-                ui.add_space(6.0);
-                ui.separator();
-
+                if show_motion {
                 // Dedicated Mouse-Tracking Recording Section
                 egui::CollapsingHeader::new(
                     egui::RichText::new("Mouse-Tracking Motion Recorder")
@@ -1798,11 +1855,12 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 });
                         }
                     });
+                } // end if show_motion
             }
 
             // Content-specific sections
             match &mut clip.content {
-                ClipContent::Text(props) => {
+                ClipContent::Text(props) if show_basic => {
                     ui.separator();
                     ui.label(egui::RichText::new("Text Layer Properties").strong());
                     if ui
@@ -1987,7 +2045,7 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                     }
                 }
-                ClipContent::Drawing(props) => {
+                ClipContent::Drawing(props) if show_basic => {
                     ui.separator();
                     ui.label(egui::RichText::new("Drawing Overlay Properties").strong());
 
@@ -2301,7 +2359,9 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                     });
                 }
-                ClipContent::Audio { asset_id, audio } | ClipContent::Video { asset_id, audio } => {
+                ClipContent::Audio { asset_id, audio } | ClipContent::Video { asset_id, audio }
+                    if show_audio =>
+                {
                     let clip_asset_id = *asset_id;
                     ui.separator();
                     ui.label(egui::RichText::new("Audio Mix Properties").strong());
@@ -2711,14 +2771,14 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                         });
                     });
                 }
-                ClipContent::Adjustment => {
+                ClipContent::Adjustment if show_basic => {
                     ui.separator();
                     ui.colored_label(
                         egui::Color32::from_rgb(245, 200, 110),
                         "Adjustment Layer — applies all Color Grading, Filters, Blend Mode & Masks above to every composited layer underneath it.",
                     );
                 }
-                ClipContent::Compound(data) => {
+                ClipContent::Compound(data) if show_basic => {
                     ui.separator();
                     let nested_clips: usize = data.tracks.iter().map(|t| t.clips.len()).sum();
                     ui.label(
@@ -2735,7 +2795,7 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                         decompose_compound_requested = true;
                     }
                 }
-                ClipContent::Generator(gen_kind) => {
+                ClipContent::Generator(gen_kind) if show_basic => {
                     ui.separator();
                     ui.label(
                         egui::RichText::new(format!("Generator: {}", gen_kind.label()))
@@ -2867,7 +2927,7 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                     }
                 }
-                ClipContent::Multicam(mc) => {
+                ClipContent::Multicam(mc) if show_basic => {
                     ui.separator();
                     ui.label(
                         egui::RichText::new(format!(
@@ -2934,7 +2994,7 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                     });
                 }
-                ClipContent::Image { .. } => {}
+                _ => {}
             }
         });
 

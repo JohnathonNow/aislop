@@ -2,6 +2,7 @@ use crate::model::{
     ClipContent, ClipId, ClipTransition, Easing, EffectPreset, MarkerId, SceneGroupId, TrackId,
     TrackKind, TransitionKind, VideoEffectKind,
 };
+use crate::ui::theme;
 use crate::ui::{EditorApp, TimelineTool};
 use eframe::egui;
 use std::collections::HashMap;
@@ -103,87 +104,20 @@ enum PendingTimelineAction {
 }
 
 pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
-    // Timeline toolbar
+    // Clean, compact Timeline toolbar (never overflows even on narrower screens)
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Timeline").strong());
-        ui.separator();
+        ui.spacing_mut().item_spacing.x = 5.0;
 
-        if ui.small_button("+ Video Track").clicked() {
-            app.push_undo();
-            let count = app
-                .project
-                .tracks
-                .iter()
-                .filter(|t| t.kind == TrackKind::Video)
-                .count()
-                + 1;
-            app.project.add_track_to_scene_group(
-                format!("Video {count}"),
-                TrackKind::Video,
-                app.selected_scene_group,
-            );
-        }
-        if ui.small_button("+ Audio Track").clicked() {
-            app.push_undo();
-            let count = app
-                .project
-                .tracks
-                .iter()
-                .filter(|t| t.kind == TrackKind::Audio)
-                .count()
-                + 1;
-            app.project.add_track_to_scene_group(
-                format!("Audio {count}"),
-                TrackKind::Audio,
-                app.selected_scene_group,
-            );
-        }
-        if ui
-            .small_button("+ Scene Group")
-            .on_hover_text("Create a new collapsible scene group in the timeline")
-            .clicked()
-        {
-            app.push_undo();
-            let scene_num = app.project.scene_groups.len() + 1;
-            let gid = app
-                .project
-                .add_scene_group(format!("Scene {scene_num}"), None);
-            let v_count = app
-                .project
-                .tracks
-                .iter()
-                .filter(|t| t.kind == TrackKind::Video)
-                .count()
-                + 1;
-            app.project.add_track_to_scene_group(
-                format!("Scene {scene_num} Video {v_count}"),
-                TrackKind::Video,
-                Some(gid),
-            );
-            app.selected_scene_group = Some(gid);
-            app.selected_clip = None;
-            app.status_toast = format!("Created collapsible Scene Group 'Scene {scene_num}'.");
-        }
-
-        if !app.project.scene_groups.is_empty() {
-            let any_expanded = app.project.scene_groups.iter().any(|g| !g.collapsed);
-            let lbl = if any_expanded {
-                "Collapse Scenes"
-            } else {
-                "Expand Scenes"
-            };
-            if ui.small_button(lbl).clicked() {
-                app.project.set_all_scene_groups_collapsed(any_expanded);
-            }
-        }
-
-        ui.separator();
-
-        // Item 32: Timeline Editing Tool Palette (Select / Razor / Slip / Slide / Roll)
-        for &tool in TimelineTool::ALL {
-            if ui
-                .selectable_label(app.timeline_tool == tool, tool.label())
-                .on_hover_text(tool.tooltip())
+        // Compact segmented tool chips (V / C / Y / U / N)
+        for &(tool, short_lbl) in &[
+            (TimelineTool::Select, "V"),
+            (TimelineTool::Razor, "C"),
+            (TimelineTool::Slip, "Y"),
+            (TimelineTool::Slide, "U"),
+            (TimelineTool::Roll, "N"),
+        ] {
+            if theme::tool_chip(ui, app.timeline_tool == tool, short_lbl)
+                .on_hover_text(format!("{}: {}", tool.label(), tool.tooltip()))
                 .clicked()
             {
                 app.timeline_tool = tool;
@@ -192,43 +126,104 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
 
         ui.separator();
 
-        if ui
-            .add_enabled(
-                app.selected_clips.len() >= 2,
-                egui::Button::new("Link").small(),
-            )
-            .on_hover_text("Link selected clips together (Ctrl+L)")
-            .clicked()
-        {
-            app.link_selected_clips();
-        }
-        if ui
-            .small_button("Close Gaps")
-            .on_hover_text("Pack clips contiguously on the selected track (or first video track)")
-            .clicked()
-        {
-            let target_tid = app
-                .selected_track
-                .or_else(|| {
-                    app.selected_clip
-                        .and_then(|cid| app.project.find_clip(cid).map(|(tid, _)| tid))
-                })
-                .or_else(|| app.project.tracks.first().map(|t| t.id));
-            if let Some(tid) = target_tid {
+        // Consolidated + Track menu
+        ui.menu_button("+ Track", |ui| {
+            if ui.button("+ Video Track").clicked() {
                 app.push_undo();
-                let moved = app.project.close_gaps_on_track(tid);
-                app.mark_dirty();
-                app.status_toast = format!("Closed gaps on track ({moved} clip(s) shifted).");
+                let count = app
+                    .project
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Video)
+                    .count()
+                    + 1;
+                app.project.add_track_to_scene_group(
+                    format!("Video {count}"),
+                    TrackKind::Video,
+                    app.selected_scene_group,
+                );
+                ui.close_menu();
             }
-        }
+            if ui.button("+ Audio Track").clicked() {
+                app.push_undo();
+                let count = app
+                    .project
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Audio)
+                    .count()
+                    + 1;
+                app.project.add_track_to_scene_group(
+                    format!("Audio {count}"),
+                    TrackKind::Audio,
+                    app.selected_scene_group,
+                );
+                ui.close_menu();
+            }
+            if ui.button("+ Collapsible Scene Group").clicked() {
+                app.push_undo();
+                let scene_num = app.project.scene_groups.len() + 1;
+                let gid = app
+                    .project
+                    .add_scene_group(format!("Scene {scene_num}"), None);
+                let v_count = app
+                    .project
+                    .tracks
+                    .iter()
+                    .filter(|t| t.kind == TrackKind::Video)
+                    .count()
+                    + 1;
+                app.project.add_track_to_scene_group(
+                    format!("Scene {scene_num} Video {v_count}"),
+                    TrackKind::Video,
+                    Some(gid),
+                );
+                app.selected_scene_group = Some(gid);
+                app.selected_clip = None;
+                app.status_toast = format!("Created Scene Group 'Scene {scene_num}'.");
+                ui.close_menu();
+            }
+            if !app.project.scene_groups.is_empty() {
+                let any_expanded = app.project.scene_groups.iter().any(|g| !g.collapsed);
+                let lbl = if any_expanded {
+                    "Collapse All Scenes"
+                } else {
+                    "Expand All Scenes"
+                };
+                if ui.button(lbl).clicked() {
+                    app.project.set_all_scene_groups_collapsed(any_expanded);
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            if ui.button("Close All Gaps on Track").clicked() {
+                let target_tid = app
+                    .selected_track
+                    .or_else(|| {
+                        app.selected_clip
+                            .and_then(|cid| app.project.find_clip(cid).map(|(tid, _)| tid))
+                    })
+                    .or_else(|| app.project.tracks.first().map(|t| t.id));
+                if let Some(tid) = target_tid {
+                    app.push_undo();
+                    let moved = app.project.close_gaps_on_track(tid);
+                    app.mark_dirty();
+                    app.status_toast = format!("Closed gaps on track ({moved} clip(s) shifted).");
+                }
+                ui.close_menu();
+            }
+        });
 
         ui.separator();
 
+        // Core clip actions + Clip submenu
+        let has_sel = !app.selected_clips.is_empty() || app.selected_clip.is_some();
         if ui
             .add_enabled(
                 app.selected_clip.is_some(),
-                egui::Button::new("Split (S)").small(),
+                egui::Button::new("Split").small(),
             )
+            .on_hover_text("Split selected clip at playhead (S)")
             .clicked()
         {
             if let Some(cid) = app.selected_clip {
@@ -239,103 +234,140 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
             }
         }
-        if ui
-            .add_enabled(
-                !app.selected_clips.is_empty() || app.selected_clip.is_some(),
-                egui::Button::new("Dup").small(),
-            )
-            .on_hover_text("Duplicate selected clip(s) (Ctrl+D)")
-            .clicked()
-        {
-            app.duplicate_selected_clips();
-        }
-        if ui
-            .add_enabled(
-                !app.selected_clips.is_empty() || app.selected_clip.is_some(),
-                egui::Button::new("Compound").small(),
-            )
-            .on_hover_text("Group selected clip(s) into a nested Compound Clip (Ctrl+G)")
-            .clicked()
-        {
-            app.create_compound_from_selection();
-        }
-        if ui
-            .add_enabled(
-                app.selected_clips.len() >= 2,
-                egui::Button::new("Multicam").small(),
-            )
-            .on_hover_text("Combine 2+ selected video clips into an audio-synced Multicam Clip (switch with keys 1-4)")
-            .clicked()
-        {
-            app.create_multicam_from_selection();
-        }
-        if ui
-            .add_enabled(
-                !app.selected_clips.is_empty() || app.selected_clip.is_some(),
-                egui::Button::new("Delete").small(),
-            )
+        if theme::danger_button(ui, "Delete", has_sel)
             .on_hover_text("Delete selected clip(s) (Shift+Del or Ripple mode for Ripple Delete)")
             .clicked()
         {
             let ripple = app.ripple_edit_mode;
             app.delete_selected_clips(ripple);
         }
+        ui.menu_button("Clip", |ui| {
+            if ui
+                .add_enabled(has_sel, egui::Button::new("Duplicate (Ctrl+D)"))
+                .clicked()
+            {
+                app.duplicate_selected_clips();
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    app.selected_clips.len() >= 2,
+                    egui::Button::new("Link Selected Clips (Ctrl+L)"),
+                )
+                .clicked()
+            {
+                app.link_selected_clips();
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(has_sel, egui::Button::new("Unlink Selected Clips"))
+                .clicked()
+            {
+                app.unlink_selected_clips();
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(has_sel, egui::Button::new("Create Compound Clip (Ctrl+G)"))
+                .clicked()
+            {
+                app.create_compound_from_selection();
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    app.selected_clips.len() >= 2,
+                    egui::Button::new("Create Multicam Clip (Keys 1–4)"),
+                )
+                .clicked()
+            {
+                app.create_multicam_from_selection();
+                ui.close_menu();
+            }
+        });
 
         ui.separator();
-        if ui
-            .small_button("+ Marker (M)")
-            .on_hover_text("Add a timeline marker at the playhead")
-            .clicked()
-        {
-            app.push_undo();
-            let n = app.project.markers.len() + 1;
-            app.project.add_marker(app.playhead, format!("Marker {n}"), None);
-            app.status_toast = format!("Added Marker {n} at {:.2}s.", app.playhead);
-        }
-        if ui
-            .small_button("In (I)")
-            .on_hover_text("Set Work Area In point at playhead")
-            .clicked()
-        {
-            app.push_undo();
-            app.project.set_work_area_in(app.playhead);
-        }
-        if ui
-            .small_button("Out (O)")
-            .on_hover_text("Set Work Area Out point at playhead")
-            .clicked()
-        {
-            app.push_undo();
-            app.project.set_work_area_out(app.playhead);
-        }
-        if app.project.has_work_area() && ui.small_button("Clear I/O").clicked() {
-            app.push_undo();
-            app.project.clear_work_area();
-        }
+
+        // Compact Marker / Work Area menu
+        ui.menu_button(
+            if app.project.has_work_area() {
+                "Marks *"
+            } else {
+                "Marks"
+            },
+            |ui| {
+                if ui.button("+ Add Marker at Playhead (M)").clicked() {
+                    app.push_undo();
+                    let n = app.project.markers.len() + 1;
+                    app.project.add_marker(app.playhead, format!("Marker {n}"), None);
+                    app.status_toast = format!("Added Marker {n} at {:.2}s.", app.playhead);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("Set Work Area In (I)").clicked() {
+                    app.push_undo();
+                    app.project.set_work_area_in(app.playhead);
+                    ui.close_menu();
+                }
+                if ui.button("Set Work Area Out (O)").clicked() {
+                    app.push_undo();
+                    app.project.set_work_area_out(app.playhead);
+                    ui.close_menu();
+                }
+                if app.project.has_work_area()
+                    && ui.button("Clear Work Area (Alt+X)").clicked()
+                {
+                    app.push_undo();
+                    app.project.clear_work_area();
+                    ui.close_menu();
+                }
+            },
+        );
 
         ui.separator();
-        ui.checkbox(&mut app.snap_enabled, "Snap");
-        ui.checkbox(&mut app.ripple_edit_mode, "Ripple")
-            .on_hover_text("Ripple Delete & Ripple Trim automatically shift downstream clips on the track");
-        ui.checkbox(&mut app.show_keyframe_lane, "KF Lane")
-            .on_hover_text("Show interactive keyframe editor lane for the selected clip");
-        ui.checkbox(&mut app.show_filmstrips, "Thumbs")
-            .on_hover_text("Show video & image filmstrip thumbnails inside timeline clips");
+
+        // Clean pill toggles for Snap, Ripple, and View popover
+        if theme::pill_toggle(ui, app.snap_enabled, "Snap")
+            .on_hover_text("Snap clips to playhead and edges")
+            .clicked()
+        {
+            app.snap_enabled = !app.snap_enabled;
+        }
+        if theme::pill_toggle(ui, app.ripple_edit_mode, "Ripple")
+            .on_hover_text("Ripple Delete & Ripple Trim shift downstream clips automatically")
+            .clicked()
+        {
+            app.ripple_edit_mode = !app.ripple_edit_mode;
+        }
+        if theme::pill_toggle(ui, app.show_keyframe_lane, "KF")
+            .on_hover_text("Toggle interactive Keyframe Lane for selected clip")
+            .clicked()
+        {
+            app.show_keyframe_lane = !app.show_keyframe_lane;
+        }
+        if theme::pill_toggle(ui, app.show_filmstrips, "Thumbs")
+            .on_hover_text("Show miniature video/image filmstrips inside timeline clips")
+            .clicked()
+        {
+            app.show_filmstrips = !app.show_filmstrips;
+        }
 
         if app.selected_clips.len() > 1 {
             ui.label(
                 egui::RichText::new(format!("{} sel", app.selected_clips.len()))
                     .small()
-                    .color(egui::Color32::from_rgb(255, 225, 110)),
+                    .color(theme::ACCENT_AMBER),
             );
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().slider_width = 95.0;
             ui.add(
                 egui::Slider::new(&mut app.timeline_zoom, 25.0..=300.0)
-                    .text("Zoom")
                     .show_value(false),
-            );
+            )
+            .on_hover_text("Timeline horizontal zoom");
+            ui.label(egui::RichText::new("Zoom").small().color(theme::TEXT_MUTED));
         });
     });
 
@@ -1239,8 +1271,9 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         .push(PendingTimelineAction::SelectTrack(track_id));
                                 }
                             }
-                            // Scene group assignment menu
-                            ui.menu_button(egui::RichText::new("Grp").small(), |ui| {
+                            // Consolidated Track options menu (Scene Group, Close Gaps, Delete Track)
+                            ui.menu_button(egui::RichText::new("...").small(), |ui| {
+                                ui.label(egui::RichText::new("Scene Group").small().weak());
                                 if group_id.is_some()
                                     && ui.button("Remove from Scene Group").clicked()
                                 {
@@ -1274,15 +1307,21 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         .push(PendingTimelineAction::CloseTrackGaps(track_id));
                                     ui.close_menu();
                                 }
+                                if can_delete_track {
+                                    ui.separator();
+                                    if ui
+                                        .button(
+                                            egui::RichText::new("Remove Track")
+                                                .color(egui::Color32::from_rgb(255, 130, 135)),
+                                        )
+                                        .clicked()
+                                    {
+                                        pending_actions
+                                            .push(PendingTimelineAction::DeleteTrack(track_id));
+                                        ui.close_menu();
+                                    }
+                                }
                             });
-                            if can_delete_track
-                                && ui
-                                    .small_button("×")
-                                    .on_hover_text("Remove Track")
-                                    .clicked()
-                            {
-                                pending_actions.push(PendingTimelineAction::DeleteTrack(track_id));
-                            }
                         });
 
                         // Render clips on this track

@@ -19,10 +19,7 @@ use rust_video_editor::ui::build_demo_project;
 use std::path::PathBuf;
 
 fn configure_visuals(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = egui::Color32::from_rgb(22, 24, 31);
-    visuals.window_fill = egui::Color32::from_rgb(26, 29, 38);
-    ctx.set_visuals(visuals);
+    rust_video_editor::ui::theme::apply_studio_theme(ctx);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

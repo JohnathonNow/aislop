@@ -1,6 +1,7 @@
 pub mod inspector;
 pub mod media_bin;
 pub mod preview;
+pub mod theme;
 pub mod timeline;
 
 use crate::audio::{
@@ -55,6 +56,26 @@ pub enum ScopeTab {
     Histogram,
     Waveform,
     Vectorscope,
+}
+
+/// Focused tabs in the Left Media & Asset Browser panel to eliminate vertical clutter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MediaBinTab {
+    #[default]
+    Media,
+    Create,
+    Effects,
+    Transitions,
+}
+
+/// Focused tabs in the Right Clip Inspector panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorTab {
+    #[default]
+    Basic,
+    Effects,
+    Motion,
+    Audio,
 }
 
 /// Active timeline editing tool (Item 32: Select, Razor, Slip, Slide, Roll).
@@ -488,6 +509,8 @@ pub struct EditorApp {
     pub gpu_compositor: GpuCompositor,
     pub fft_spectrum_bars: Vec<f32>,
     pub reframe_target_aspect: ReframeTargetAspect,
+    pub media_bin_tab: MediaBinTab,
+    pub inspector_tab: InspectorTab,
 
     pub mouse_recorder: MouseTrackRecorder,
     pub drawing_recorder: DrawingRecorder,
@@ -656,6 +679,8 @@ impl EditorApp {
             gpu_compositor: GpuCompositor::new(),
             fft_spectrum_bars: vec![0.0; 24],
             reframe_target_aspect: ReframeTargetAspect::Portrait9x16,
+            media_bin_tab: MediaBinTab::Media,
+            inspector_tab: InspectorTab::Basic,
             mouse_recorder: MouseTrackRecorder::default(),
             drawing_recorder: DrawingRecorder::default(),
             drawing: DrawingToolState::default(),
@@ -2998,104 +3023,183 @@ impl EditorApp {
 
     fn show_top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_toolbar")
-            .exact_height(40.0)
+            .exact_height(38.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
                     ui.label(
                         egui::RichText::new("Rust Video Editor")
                             .strong()
-                            .size(15.0)
-                            .color(egui::Color32::from_rgb(130, 200, 255)),
+                            .size(14.0)
+                            .color(egui::Color32::from_rgb(138, 196, 255)),
                     );
                     ui.separator();
 
-                    if ui.button("New").on_hover_text("Create a blank project").clicked() {
-                        self.stop_playback();
-                        self.push_undo();
-                        self.project = Project::default();
-                        self.selected_clip = None;
-                        self.selected_scene_group = None;
-                        self.chroma_picker_clip = None;
-                        self.playhead = 0.0;
-                        self.dirty_preview = true;
-                        self.status_toast = "Created new blank project.".into();
-                    }
-
-                    if ui.button("Demo").on_hover_text("Load interactive demo project").clicked() {
-                        self.stop_playback();
-                        let mut cache = MediaCache::new();
-                        let (proj, sel) = build_demo_project(&mut cache);
-                        self.project = proj;
-                        self.media_cache = Arc::new(cache);
-                        self.selected_clip = sel;
-                        self.selected_scene_group = None;
-                        self.selected_track = None;
-                        self.chroma_picker_clip = None;
-                        self.playhead = 0.0;
-                        self.dirty_preview = true;
-                        self.status_toast = "Loaded interactive demo project.".into();
-                    }
-
-                    ui.menu_button("Templates", |ui| {
-                        ui.label(egui::RichText::new("Built-in Workflows").small().weak());
-                        for &kind in ProjectTemplateKind::ALL {
-                            if ui.button(kind.label()).clicked() {
-                                self.load_project_template(kind);
+                    // File menu (consolidates New, Demo, Open, Save, Bundle, Templates, Interchange)
+                    ui.menu_button("File", |ui| {
+                        if ui.button("New Blank Project").clicked() {
+                            self.stop_playback();
+                            self.push_undo();
+                            self.project = Project::default();
+                            self.selected_clip = None;
+                            self.selected_scene_group = None;
+                            self.chroma_picker_clip = None;
+                            self.playhead = 0.0;
+                            self.dirty_preview = true;
+                            self.status_toast = "Created new blank project.".into();
+                            ui.close_menu();
+                        }
+                        if ui.button("Load Interactive Demo").clicked() {
+                            self.stop_playback();
+                            let mut cache = MediaCache::new();
+                            let (proj, sel) = build_demo_project(&mut cache);
+                            self.project = proj;
+                            self.media_cache = Arc::new(cache);
+                            self.selected_clip = sel;
+                            self.selected_scene_group = None;
+                            self.selected_track = None;
+                            self.chroma_picker_clip = None;
+                            self.playhead = 0.0;
+                            self.dirty_preview = true;
+                            self.status_toast = "Loaded interactive demo project.".into();
+                            ui.close_menu();
+                        }
+                        ui.menu_button("Templates", |ui| {
+                            ui.label(egui::RichText::new("Built-in Workflows").small().weak());
+                            for &kind in ProjectTemplateKind::ALL {
+                                if ui.button(kind.label()).clicked() {
+                                    self.load_project_template(kind);
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Save Current as Template (.rvet.json)...").clicked() {
+                                let tpl = ProjectTemplate::from_project(
+                                    self.project.name.clone(),
+                                    "Custom reusable editor template",
+                                    self.project.clone(),
+                                );
+                                if let Ok(bytes) = tpl.to_json_bytes() {
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .set_file_name("template.rvet.json")
+                                        .add_filter("Project Template", &["json"])
+                                        .save_file()
+                                    {
+                                        if std::fs::write(&path, &bytes).is_ok() {
+                                            self.status_toast =
+                                                format!("Saved template {}", path.display());
+                                        }
+                                    }
+                                    #[cfg(target_arch = "wasm32")]
+                                    {
+                                        let _ = crate::web::trigger_browser_download(
+                                            "template.rvet.json",
+                                            "application/json",
+                                            &bytes,
+                                        );
+                                        self.status_toast = "Downloaded template.rvet.json".into();
+                                    }
+                                }
                                 ui.close_menu();
                             }
-                        }
-                        ui.separator();
-                        if ui.button("Save Current as Template (.rvet.json)...").clicked() {
-                            let tpl = ProjectTemplate::from_project(
-                                self.project.name.clone(),
-                                "Custom reusable editor template",
-                                self.project.clone(),
-                            );
-                            if let Ok(bytes) = tpl.to_json_bytes() {
+                            if ui.button("Load Template (.rvet.json)...").clicked() {
                                 #[cfg(not(target_arch = "wasm32"))]
                                 if let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name("template.rvet.json")
                                     .add_filter("Project Template", &["json"])
-                                    .save_file()
+                                    .pick_file()
                                 {
-                                    if std::fs::write(&path, &bytes).is_ok() {
-                                        self.status_toast =
-                                            format!("Saved template {}", path.display());
+                                    if let Ok(bytes) = std::fs::read(&path) {
+                                        match ProjectTemplate::from_json_bytes(&bytes) {
+                                            Ok(tpl) => {
+                                                self.stop_playback();
+                                                self.push_undo();
+                                                self.project = tpl.project;
+                                                self.clear_selection();
+                                                self.playhead = 0.0;
+                                                self.mark_dirty();
+                                                self.status_toast =
+                                                    format!("Loaded template '{}'.", tpl.name);
+                                            }
+                                            Err(e) => {
+                                                self.status_toast =
+                                                    format!("Template load failed: {e}")
+                                            }
+                                        }
                                     }
                                 }
                                 #[cfg(target_arch = "wasm32")]
                                 {
-                                    let _ = crate::web::trigger_browser_download(
-                                        "template.rvet.json",
-                                        "application/json",
-                                        &bytes,
-                                    );
-                                    self.status_toast = "Downloaded template.rvet.json".into();
+                                    let tx = self.web_tx.clone();
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        if let Some(file) = rfd::AsyncFileDialog::new()
+                                            .add_filter("Project Template", &["json"])
+                                            .pick_file()
+                                            .await
+                                        {
+                                            let name = file.file_name();
+                                            let bytes = file.read().await;
+                                            let _ =
+                                                tx.send(WebMessage::OpenTemplate { name, bytes });
+                                        }
+                                    });
                                 }
+                                ui.close_menu();
                             }
-                            ui.close_menu();
-                        }
-                        if ui.button("Load Template (.rvet.json)...").clicked() {
+                        });
+                        ui.separator();
+                        if ui.button("Open Project / Bundle...").clicked() {
                             #[cfg(not(target_arch = "wasm32"))]
                             if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Project Template", &["json"])
+                                .add_filter("Video Editor Project / Bundle", &["json", "rve", "zip"])
                                 .pick_file()
                             {
-                                if let Ok(bytes) = std::fs::read(&path) {
-                                    match ProjectTemplate::from_json_bytes(&bytes) {
-                                        Ok(tpl) => {
+                                let lower = path.to_string_lossy().to_ascii_lowercase();
+                                if lower.ends_with(".zip") {
+                                    match std::fs::read(&path) {
+                                        Ok(bytes) => {
+                                            let label = path.display().to_string();
+                                            self.load_project_from_bytes(&label, &bytes);
+                                        }
+                                        Err(e) => self.status_toast = format!("Open failed: {e}"),
+                                    }
+                                } else {
+                                    match Project::load_from_file(&path) {
+                                        Ok(proj) => {
                                             self.stop_playback();
-                                            self.push_undo();
-                                            self.project = tpl.project;
+                                            let mut cache = MediaCache::new();
+                                            for a in &proj.assets {
+                                                let _ = cache.load_asset_into_cache(a);
+                                            }
+                                            let missing = cache.find_missing_assets(&proj);
+                                            self.project = proj;
+                                            self.media_cache = Arc::new(cache);
+                                            self.project_file_path = Some(path.clone());
+                                            self.missing_media_assets = missing;
+                                            self.show_relink_dialog =
+                                                !self.missing_media_assets.is_empty();
                                             self.clear_selection();
                                             self.playhead = 0.0;
                                             self.mark_dirty();
-                                            self.status_toast =
-                                                format!("Loaded template '{}'.", tpl.name);
+                                            if self.missing_media_assets.is_empty() {
+                                                self.status_toast =
+                                                    format!("Opened {}", path.display());
+                                            } else {
+                                                self.status_toast = format!(
+                                                    "Opened {} ({} missing media asset(s))",
+                                                    path.display(),
+                                                    self.missing_media_assets.len()
+                                                );
+                                            }
                                         }
-                                        Err(e) => {
-                                            self.status_toast = format!("Template load failed: {e}")
-                                        }
+                                        Err(e) => self.status_toast = format!("Open failed: {e}"),
                                     }
                                 }
                             }
@@ -3104,191 +3208,342 @@ impl EditorApp {
                                 let tx = self.web_tx.clone();
                                 wasm_bindgen_futures::spawn_local(async move {
                                     if let Some(file) = rfd::AsyncFileDialog::new()
-                                        .add_filter("Project Template", &["json"])
+                                        .add_filter(
+                                            "Video Editor Project / Bundle",
+                                            &["json", "rve", "zip"],
+                                        )
                                         .pick_file()
                                         .await
                                     {
                                         let name = file.file_name();
                                         let bytes = file.read().await;
-                                        let _ = tx.send(WebMessage::OpenTemplate { name, bytes });
+                                        let _ = tx.send(WebMessage::OpenProject { name, bytes });
                                     }
                                 });
                             }
                             ui.close_menu();
                         }
-                    });
-
-                    if ui.button("Open").on_hover_text("Open .rve.json or .rve.zip bundle").clicked() {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Video Editor Project / Bundle", &["json", "rve", "zip"])
-                            .pick_file()
-                        {
-                            let lower = path.to_string_lossy().to_ascii_lowercase();
-                            if lower.ends_with(".zip") {
-                                match std::fs::read(&path) {
-                                    Ok(bytes) => {
-                                        let label = path.display().to_string();
-                                        self.load_project_from_bytes(&label, &bytes);
-                                    }
-                                    Err(e) => self.status_toast = format!("Open failed: {e}"),
-                                }
-                            } else {
-                                match Project::load_from_file(&path) {
-                                    Ok(proj) => {
-                                        self.stop_playback();
-                                        let mut cache = MediaCache::new();
-                                        for a in &proj.assets {
-                                            let _ = cache.load_asset_into_cache(a);
+                        if ui.button("Save Project (.rve.json)").clicked() {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                let target = self.project_file_path.clone().or_else(|| {
+                                    rfd::FileDialog::new()
+                                        .set_file_name("project.rve.json")
+                                        .add_filter("Video Editor Project", &["json"])
+                                        .save_file()
+                                });
+                                if let Some(path) = target {
+                                    match self.project.save_to_file(&path) {
+                                        Ok(()) => {
+                                            self.project_file_path = Some(path.clone());
+                                            self.autosave_dirty = false;
+                                            let _ = std::fs::remove_file(default_autosave_path());
+                                            self.status_toast = format!("Saved {}", path.display());
                                         }
-                                        let missing = cache.find_missing_assets(&proj);
-                                        self.project = proj;
-                                        self.media_cache = Arc::new(cache);
-                                        self.project_file_path = Some(path.clone());
-                                        self.missing_media_assets = missing;
-                                        self.show_relink_dialog = !self.missing_media_assets.is_empty();
-                                        self.clear_selection();
-                                        self.playhead = 0.0;
-                                        self.mark_dirty();
-                                        if self.missing_media_assets.is_empty() {
-                                            self.status_toast = format!("Opened {}", path.display());
-                                        } else {
-                                            self.status_toast = format!(
-                                                "Opened {} ({} missing media asset(s))",
-                                                path.display(),
-                                                self.missing_media_assets.len()
-                                            );
-                                        }
+                                        Err(e) => self.status_toast = format!("Save failed: {e}"),
                                     }
-                                    Err(e) => self.status_toast = format!("Open failed: {e}"),
                                 }
                             }
-                        }
-
-                        #[cfg(target_arch = "wasm32")]
-                        {
-                            let tx = self.web_tx.clone();
-                            wasm_bindgen_futures::spawn_local(async move {
-                                if let Some(file) = rfd::AsyncFileDialog::new()
-                                    .add_filter("Video Editor Project / Bundle", &["json", "rve", "zip"])
-                                    .pick_file()
-                                    .await
-                                {
-                                    let name = file.file_name();
-                                    let bytes = file.read().await;
-                                    let _ = tx.send(WebMessage::OpenProject { name, bytes });
-                                }
-                            });
-                        }
-                    }
-
-                    if ui.button("Save").on_hover_text("Save .rve.json project").clicked() {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        {
-                            let target = self.project_file_path.clone().or_else(|| {
-                                rfd::FileDialog::new()
-                                    .set_file_name("project.rve.json")
-                                    .add_filter("Video Editor Project", &["json"])
-                                    .save_file()
-                            });
-                            if let Some(path) = target {
-                                match self.project.save_to_file(&path) {
-                                    Ok(()) => {
-                                        self.project_file_path = Some(path.clone());
-                                        self.autosave_dirty = false;
-                                        let _ = std::fs::remove_file(default_autosave_path());
-                                        self.status_toast = format!("Saved {}", path.display());
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                match self.project.to_json_bytes() {
+                                    Ok(bytes) => {
+                                        match crate::web::trigger_browser_download(
+                                            "project.rve.json",
+                                            "application/json",
+                                            &bytes,
+                                        ) {
+                                            Ok(()) => {
+                                                self.status_toast =
+                                                    "Downloaded project.rve.json".into();
+                                            }
+                                            Err(e) => {
+                                                self.status_toast = format!("Save failed: {e}");
+                                            }
+                                        }
                                     }
                                     Err(e) => self.status_toast = format!("Save failed: {e}"),
                                 }
                             }
+                            ui.close_menu();
                         }
-
-                        #[cfg(target_arch = "wasm32")]
-                        {
-                            match self.project.to_json_bytes() {
+                        if ui.button("Export Self-Contained Bundle (.rve.zip)...").clicked() {
+                            match export_project_bundle_bytes(&self.project, &self.media_cache) {
                                 Ok(bytes) => {
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .set_file_name("project.rve.zip")
+                                        .add_filter("Project Bundle (.rve.zip)", &["zip"])
+                                        .save_file()
+                                    {
+                                        match std::fs::write(&path, &bytes) {
+                                            Ok(()) => {
+                                                self.status_toast = format!(
+                                                    "Exported bundle {} ({:.1} KB)",
+                                                    path.display(),
+                                                    bytes.len() as f64 / 1024.0
+                                                );
+                                            }
+                                            Err(e) => {
+                                                self.status_toast =
+                                                    format!("Bundle write failed: {e}")
+                                            }
+                                        }
+                                    }
+                                    #[cfg(target_arch = "wasm32")]
                                     match crate::web::trigger_browser_download(
-                                        "project.rve.json",
-                                        "application/json",
+                                        "project.rve.zip",
+                                        "application/zip",
                                         &bytes,
                                     ) {
                                         Ok(()) => {
-                                            self.status_toast =
-                                                "Downloaded project.rve.json".into();
-                                        }
-                                        Err(e) => {
-                                            self.status_toast = format!("Save failed: {e}");
-                                        }
-                                    }
-                                }
-                                Err(e) => self.status_toast = format!("Save failed: {e}"),
-                            }
-                        }
-                    }
-
-                    if ui
-                        .button("Bundle")
-                        .on_hover_text("Save self-contained .rve.zip archive with project JSON + media assets")
-                        .clicked()
-                    {
-                        match export_project_bundle_bytes(&self.project, &self.media_cache) {
-                            Ok(bytes) => {
-                                #[cfg(not(target_arch = "wasm32"))]
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name("project.rve.zip")
-                                    .add_filter("Project Bundle (.rve.zip)", &["zip"])
-                                    .save_file()
-                                {
-                                    match std::fs::write(&path, &bytes) {
-                                        Ok(()) => {
                                             self.status_toast = format!(
-                                                "Exported bundle {} ({:.1} KB)",
-                                                path.display(),
+                                                "Downloaded project.rve.zip ({:.1} KB)",
                                                 bytes.len() as f64 / 1024.0
                                             );
                                         }
-                                        Err(e) => self.status_toast = format!("Bundle write failed: {e}"),
+                                        Err(e) => {
+                                            self.status_toast =
+                                                format!("Bundle download failed: {e}")
+                                        }
+                                    }
+                                }
+                                Err(e) => self.status_toast = format!("Bundle export failed: {e}"),
+                            }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.menu_button("Interchange (EDL / FCPXML / Chapters)", |ui| {
+                            if ui.button("Export CMX 3600 EDL (.edl)...").clicked() {
+                                let edl = export_edl(&self.project);
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("timeline.edl")
+                                    .add_filter("CMX 3600 EDL", &["edl"])
+                                    .save_file()
+                                {
+                                    if std::fs::write(&path, edl.as_bytes()).is_ok() {
+                                        self.status_toast =
+                                            format!("Exported EDL to {}", path.display());
                                     }
                                 }
                                 #[cfg(target_arch = "wasm32")]
-                                match crate::web::trigger_browser_download(
-                                    "project.rve.zip",
-                                    "application/zip",
-                                    &bytes,
-                                ) {
-                                    Ok(()) => {
+                                {
+                                    let _ = crate::web::trigger_browser_download(
+                                        "timeline.edl",
+                                        "text/plain",
+                                        edl.as_bytes(),
+                                    );
+                                    self.status_toast = "Downloaded timeline.edl".into();
+                                }
+                                ui.close_menu();
+                            }
+                            if ui.button("Export FCPXML 1.9 (.fcpxml)...").clicked() {
+                                let xml = export_fcpxml(&self.project);
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("timeline.fcpxml")
+                                    .add_filter("Final Cut Pro XML", &["fcpxml", "xml"])
+                                    .save_file()
+                                {
+                                    if std::fs::write(&path, xml.as_bytes()).is_ok() {
+                                        self.status_toast =
+                                            format!("Exported FCPXML to {}", path.display());
+                                    }
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    let _ = crate::web::trigger_browser_download(
+                                        "timeline.fcpxml",
+                                        "application/xml",
+                                        xml.as_bytes(),
+                                    );
+                                    self.status_toast = "Downloaded timeline.fcpxml".into();
+                                }
+                                ui.close_menu();
+                            }
+                            if ui.button("Import EDL / FCPXML...").clicked() {
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter(
+                                        "NLE Interchange (EDL / FCPXML)",
+                                        &["edl", "fcpxml", "xml"],
+                                    )
+                                    .pick_file()
+                                {
+                                    if let Ok(text) = std::fs::read_to_string(&path) {
+                                        let lbl = path.display().to_string();
+                                        self.import_interchange_text(&lbl, &text);
+                                    }
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    let tx = self.web_tx.clone();
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        if let Some(file) = rfd::AsyncFileDialog::new()
+                                            .add_filter("NLE Interchange", &["edl", "fcpxml", "xml"])
+                                            .pick_file()
+                                            .await
+                                        {
+                                            let name = file.file_name();
+                                            let bytes = file.read().await;
+                                            let text = String::from_utf8_lossy(&bytes).into_owned();
+                                            let _ = tx
+                                                .send(WebMessage::ImportInterchange { name, text });
+                                        }
+                                    });
+                                }
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Export YouTube Chapters (.txt)...").clicked() {
+                                let ch = export_chapters_youtube(&self.project);
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("chapters.txt")
+                                    .add_filter("Text File", &["txt"])
+                                    .save_file()
+                                {
+                                    if std::fs::write(&path, ch.as_bytes()).is_ok() {
                                         self.status_toast = format!(
-                                            "Downloaded project.rve.zip ({:.1} KB)",
-                                            bytes.len() as f64 / 1024.0
+                                            "Exported YouTube chapters to {}",
+                                            path.display()
                                         );
                                     }
-                                    Err(e) => self.status_toast = format!("Bundle download failed: {e}"),
                                 }
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    let _ = crate::web::trigger_browser_download(
+                                        "chapters.txt",
+                                        "text/plain",
+                                        ch.as_bytes(),
+                                    );
+                                    self.status_toast = "Downloaded chapters.txt".into();
+                                }
+                                ui.close_menu();
                             }
-                            Err(e) => self.status_toast = format!("Bundle export failed: {e}"),
+                            if ui.button("Export FFmpeg Chapters Metadata...").clicked() {
+                                let meta = export_ffmpeg_chapters_metadata(&self.project);
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_file_name("ffmetadata_chapters.txt")
+                                    .add_filter("FFMETADATA", &["txt", "ffmeta"])
+                                    .save_file()
+                                {
+                                    if std::fs::write(&path, meta.as_bytes()).is_ok() {
+                                        self.status_toast = format!(
+                                            "Exported FFmpeg chapters to {}",
+                                            path.display()
+                                        );
+                                    }
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                {
+                                    let _ = crate::web::trigger_browser_download(
+                                        "ffmetadata_chapters.txt",
+                                        "text/plain",
+                                        meta.as_bytes(),
+                                    );
+                                    self.status_toast = "Downloaded ffmetadata_chapters.txt".into();
+                                }
+                                ui.close_menu();
+                            }
+                        });
+                        ui.separator();
+                        if ui.button("Export Video & Audio... (Ctrl+E)").clicked() {
+                            self.show_export_dialog = true;
+                            ui.close_menu();
                         }
-                    }
+                    });
 
-                    if !self.missing_media_assets.is_empty() {
+                    // Edit menu (Sequence-level actions & shortcuts)
+                    ui.menu_button("Edit", |ui| {
                         if ui
-                            .button(
-                                egui::RichText::new(format!(
-                                    "Relink ({})",
-                                    self.missing_media_assets.len()
-                                ))
-                                .color(egui::Color32::from_rgb(255, 190, 90)),
-                            )
+                            .add_enabled(self.undo.can_undo(), egui::Button::new("Undo (Ctrl+Z)"))
                             .clicked()
                         {
-                            self.show_relink_dialog = true;
+                            if let Some(prev) = self.undo.undo(self.project.clone()) {
+                                self.project = prev;
+                                self.dirty_preview = true;
+                            }
+                            ui.close_menu();
                         }
-                    }
+                        if ui
+                            .add_enabled(self.undo.can_redo(), egui::Button::new("Redo (Ctrl+Y)"))
+                            .clicked()
+                        {
+                            if let Some(next) = self.undo.redo(self.project.clone()) {
+                                self.project = next;
+                                self.dirty_preview = true;
+                            }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.menu_button("Auto-Reframe Sequence", |ui| {
+                            for &aspect in ReframeTargetAspect::ALL {
+                                if ui.button(aspect.label()).clicked() {
+                                    self.run_auto_reframe_project(aspect);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        if ui.button("Generate Proxies for All Media").clicked() {
+                            self.generate_all_proxies();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Command Palette... (Ctrl+K)").clicked() {
+                            self.show_command_palette = true;
+                            self.command_palette_query.clear();
+                            ui.close_menu();
+                        }
+                        if ui.button("Keyboard Shortcuts...").clicked() {
+                            self.show_shortcuts_modal = true;
+                            ui.close_menu();
+                        }
+                    });
+
+                    // View menu (Workspace layouts & tool windows)
+                    ui.menu_button("View", |ui| {
+                        ui.label(egui::RichText::new("Workspace Layout").small().weak());
+                        for &lay in WorkspaceLayout::ALL {
+                            if ui
+                                .selectable_label(self.workspace_layout == lay, lay.label())
+                                .clicked()
+                            {
+                                self.apply_workspace_layout(lay);
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui
+                            .checkbox(&mut self.show_audio_mixer, "Audio Mixer Console")
+                            .changed()
+                        {
+                            ui.close_menu();
+                        }
+                        if ui
+                            .checkbox(&mut self.show_video_scopes, "Video Scopes Monitor")
+                            .changed()
+                        {
+                            self.dirty_preview = true;
+                            ui.close_menu();
+                        }
+                        if ui
+                            .checkbox(&mut self.gpu_compositor.enabled, "GPU Shader Compositor")
+                            .changed()
+                        {
+                            self.mark_dirty();
+                            ui.close_menu();
+                        }
+                    });
 
                     ui.separator();
 
+                    // High-frequency quick controls only
                     if ui
-                        .add_enabled(self.undo.can_undo(), egui::Button::new("Undo"))
+                        .add_enabled(self.undo.can_undo(), egui::Button::new("Undo").small())
+                        .on_hover_text("Undo (Ctrl+Z)")
                         .clicked()
                     {
                         if let Some(prev) = self.undo.undo(self.project.clone()) {
@@ -3297,7 +3552,8 @@ impl EditorApp {
                         }
                     }
                     if ui
-                        .add_enabled(self.undo.can_redo(), egui::Button::new("Redo"))
+                        .add_enabled(self.undo.can_redo(), egui::Button::new("Redo").small())
+                        .on_hover_text("Redo (Ctrl+Y)")
                         .clicked()
                     {
                         if let Some(next) = self.undo.redo(self.project.clone()) {
@@ -3308,11 +3564,9 @@ impl EditorApp {
 
                     ui.separator();
 
-                    // Project canvas aspect / resolution selector
-                    ui.label("Canvas:");
                     egui::ComboBox::from_id_salt("project_res_combo")
-                        .selected_text(format!("{}x{}", self.project.width, self.project.height))
-                        .width(110.0)
+                        .selected_text(format!("{}×{}", self.project.width, self.project.height))
+                        .width(96.0)
                         .show_ui(ui, |ui| {
                             for &preset in ResolutionPreset::ALL {
                                 if let Some((w, h)) = preset.dimensions() {
@@ -3330,193 +3584,96 @@ impl EditorApp {
                             }
                         });
 
-                    // Workspace layout switcher, Interchange (EDL/FCPXML/Chapters), Auto-Reframe, Mixer, Command Palette
-                    ui.separator();
-                    ui.menu_button("Interchange", |ui| {
-                        if ui.button("Export CMX 3600 EDL (.edl)...").clicked() {
-                            let edl = export_edl(&self.project);
-                            #[cfg(not(target_arch = "wasm32"))]
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_file_name("timeline.edl")
-                                .add_filter("CMX 3600 EDL", &["edl"])
-                                .save_file()
-                            {
-                                if std::fs::write(&path, edl.as_bytes()).is_ok() {
-                                    self.status_toast = format!("Exported EDL to {}", path.display());
-                                }
-                            }
-                            #[cfg(target_arch = "wasm32")]
-                            {
-                                let _ = crate::web::trigger_browser_download(
-                                    "timeline.edl",
-                                    "text/plain",
-                                    edl.as_bytes(),
-                                );
-                                self.status_toast = "Downloaded timeline.edl".into();
-                            }
-                            ui.close_menu();
-                        }
-                        if ui.button("Export FCPXML 1.9 (.fcpxml)...").clicked() {
-                            let xml = export_fcpxml(&self.project);
-                            #[cfg(not(target_arch = "wasm32"))]
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_file_name("timeline.fcpxml")
-                                .add_filter("Final Cut Pro XML", &["fcpxml", "xml"])
-                                .save_file()
-                            {
-                                if std::fs::write(&path, xml.as_bytes()).is_ok() {
-                                    self.status_toast =
-                                        format!("Exported FCPXML to {}", path.display());
-                                }
-                            }
-                            #[cfg(target_arch = "wasm32")]
-                            {
-                                let _ = crate::web::trigger_browser_download(
-                                    "timeline.fcpxml",
-                                    "application/xml",
-                                    xml.as_bytes(),
-                                );
-                                self.status_toast = "Downloaded timeline.fcpxml".into();
-                            }
-                            ui.close_menu();
-                        }
-                        if ui.button("Import EDL / FCPXML...").clicked() {
-                            #[cfg(not(target_arch = "wasm32"))]
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("NLE Interchange (EDL / FCPXML)", &["edl", "fcpxml", "xml"])
-                                .pick_file()
-                            {
-                                if let Ok(text) = std::fs::read_to_string(&path) {
-                                    let lbl = path.display().to_string();
-                                    self.import_interchange_text(&lbl, &text);
-                                }
-                            }
-                            #[cfg(target_arch = "wasm32")]
-                            {
-                                let tx = self.web_tx.clone();
-                                wasm_bindgen_futures::spawn_local(async move {
-                                    if let Some(file) = rfd::AsyncFileDialog::new()
-                                        .add_filter("NLE Interchange", &["edl", "fcpxml", "xml"])
-                                        .pick_file()
-                                        .await
-                                    {
-                                        let name = file.file_name();
-                                        let bytes = file.read().await;
-                                        let text = String::from_utf8_lossy(&bytes).into_owned();
-                                        let _ = tx.send(WebMessage::ImportInterchange { name, text });
-                                    }
-                                });
-                            }
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button("Export YouTube Chapters (.txt)...").clicked() {
-                            let ch = export_chapters_youtube(&self.project);
-                            #[cfg(not(target_arch = "wasm32"))]
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_file_name("chapters.txt")
-                                .add_filter("Text File", &["txt"])
-                                .save_file()
-                            {
-                                if std::fs::write(&path, ch.as_bytes()).is_ok() {
-                                    self.status_toast =
-                                        format!("Exported YouTube chapters to {}", path.display());
-                                }
-                            }
-                            #[cfg(target_arch = "wasm32")]
-                            {
-                                let _ = crate::web::trigger_browser_download(
-                                    "chapters.txt",
-                                    "text/plain",
-                                    ch.as_bytes(),
-                                );
-                                self.status_toast = "Downloaded chapters.txt".into();
-                            }
-                            ui.close_menu();
-                        }
-                        if ui.button("Export FFmpeg Chapters Metadata...").clicked() {
-                            let meta = export_ffmpeg_chapters_metadata(&self.project);
-                            #[cfg(not(target_arch = "wasm32"))]
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_file_name("ffmetadata_chapters.txt")
-                                .add_filter("FFMETADATA", &["txt", "ffmeta"])
-                                .save_file()
-                            {
-                                if std::fs::write(&path, meta.as_bytes()).is_ok() {
-                                    self.status_toast =
-                                        format!("Exported FFmpeg chapters to {}", path.display());
-                                }
-                            }
-                            #[cfg(target_arch = "wasm32")]
-                            {
-                                let _ = crate::web::trigger_browser_download(
-                                    "ffmetadata_chapters.txt",
-                                    "text/plain",
-                                    meta.as_bytes(),
-                                );
-                                self.status_toast = "Downloaded ffmetadata_chapters.txt".into();
-                            }
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        ui.menu_button("Auto-Reframe Sequence", |ui| {
-                            for &aspect in ReframeTargetAspect::ALL {
-                                if ui.button(aspect.label()).clicked() {
-                                    self.run_auto_reframe_project(aspect);
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                    });
-                    ui.menu_button(format!("Layout: {}", self.workspace_layout.label()), |ui| {
-                        for &lay in WorkspaceLayout::ALL {
-                            if ui
-                                .selectable_label(self.workspace_layout == lay, lay.label())
-                                .clicked()
-                            {
-                                self.apply_workspace_layout(lay);
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                    if ui
-                        .selectable_label(self.show_audio_mixer, "Mixer")
+                    if theme::pill_toggle(ui, self.show_audio_mixer, "Mixer")
                         .on_hover_text("Toggle Multi-Track Audio Mixer Console & Master Bus")
                         .clicked()
                     {
                         self.show_audio_mixer = !self.show_audio_mixer;
                     }
-                    if ui
-                        .button("Cmd (Ctrl+K)")
-                        .on_hover_text("Open searchable Command Palette")
-                        .clicked()
-                    {
-                        self.show_command_palette = true;
-                        self.command_palette_query.clear();
-                    }
-                    if ui
-                        .small_button("Keys")
-                        .on_hover_text("Customize keyboard shortcuts")
-                        .clicked()
-                    {
-                        self.show_shortcuts_modal = true;
+
+                    if !self.missing_media_assets.is_empty() {
+                        let relink_btn = egui::Button::new(
+                            egui::RichText::new(format!(
+                                "Relink ({})",
+                                self.missing_media_assets.len()
+                            ))
+                            .small()
+                            .strong()
+                            .color(egui::Color32::from_rgb(255, 200, 105)),
+                        )
+                        .fill(egui::Color32::from_rgb(76, 52, 20))
+                        .stroke(egui::Stroke::new(1.0_f32, theme::ACCENT_AMBER));
+                        if ui.add(relink_btn).clicked() {
+                            self.show_relink_dialog = true;
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let export_btn = egui::Button::new(
-                            egui::RichText::new("  Export Video  ")
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(38, 128, 224));
-                        if ui.add(export_btn).clicked() {
+                        if theme::primary_button(ui, "  Export  ")
+                            .on_hover_text("Export Video & Audio (Ctrl+E)")
+                            .clicked()
+                        {
                             self.show_export_dialog = true;
                         }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Search Commands  Ctrl+K")
+                                        .small()
+                                        .color(theme::TEXT_SECONDARY),
+                                )
+                                .fill(theme::BG_APP)
+                                .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE)),
+                            )
+                            .on_hover_text("Open searchable Command Palette (Ctrl+K)")
+                            .clicked()
+                        {
+                            self.show_command_palette = true;
+                            self.command_palette_query.clear();
+                        }
+                    });
+                });
+            });
+    }
 
+    fn show_status_bar(&self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(22.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_APP)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .inner_margin(egui::Margin::symmetric(10, 2)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new(&self.status_toast)
+                            .small()
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let gpu_tag = match &self.gpu_compositor.status {
+                            crate::gpu_compositor::GpuCompositorStatus::Available { .. }
+                                if self.gpu_compositor.enabled =>
+                            {
+                                "GPU"
+                            }
+                            _ => "CPU",
+                        };
                         ui.label(
-                            egui::RichText::new(&self.status_toast)
-                                .small()
-                                .color(egui::Color32::from_gray(175)),
+                            egui::RichText::new(format!(
+                                "{}×{}  {:.0}fps  |  {}  |  Tool: {}  |  Layout: {}",
+                                self.project.width,
+                                self.project.height,
+                                self.project.fps,
+                                gpu_tag,
+                                self.timeline_tool.label(),
+                                self.workspace_layout.label(),
+                            ))
+                            .small()
+                            .monospace()
+                            .color(theme::TEXT_MUTED),
                         );
                     });
                 });
@@ -4404,6 +4561,7 @@ impl eframe::App for EditorApp {
         self.show_top_bar(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.show_autosave_recovery_banner(ctx);
+        self.show_status_bar(ctx);
 
         // Bottom Multi-Track Timeline
         egui::TopBottomPanel::bottom("timeline_panel")

@@ -1,21 +1,23 @@
 use crate::compositor::sample_clip_source_color;
 use crate::model::{ClipContent, DrawingStroke, DrawingTool, Easing, MaskShape};
+use crate::ui::theme;
 use crate::ui::{CanvasMode, EditorApp, PreviewQuality, ScopeTab};
 use eframe::egui;
 
 pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
-    // Top preview mode toolbar
+    // Clean, uncluttered top preview bar
     ui.horizontal(|ui| {
-        if ui
-            .selectable_label(!app.source_monitor.active, "Program")
-            .on_hover_text("View composited Timeline Program Monitor")
+        ui.spacing_mut().item_spacing.x = 5.0;
+
+        // Monitor switch: Program / Source
+        if theme::tool_chip(ui, !app.source_monitor.active, "Program")
+            .on_hover_text("Timeline Program Monitor")
             .clicked()
         {
             app.source_monitor.active = false;
         }
-        if ui
-            .selectable_label(app.source_monitor.active, "Source")
-            .on_hover_text("Scrub Media Bin assets, mark In/Out, save Subclips & 3-point Insert/Overwrite")
+        if theme::tool_chip(ui, app.source_monitor.active, "Source")
+            .on_hover_text("Source Monitor: scrub assets, mark In/Out, create Subclips & 3-point edit")
             .clicked()
         {
             app.source_monitor.active = true;
@@ -25,20 +27,21 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                 }
             }
         }
-        ui.separator();
 
         if app.source_monitor.active {
+            ui.separator();
             show_source_monitor_bar(app, ui);
             return;
         }
 
-        if ui
-            .selectable_label(
-                app.canvas_mode == CanvasMode::SelectAndMove
-                    && !app.mouse_recorder.active
-                    && !app.drawing_recorder.active,
-                "Move / Select",
-            )
+        ui.separator();
+
+        // Canvas interaction mode: Move / Draw
+        let is_move = app.canvas_mode == CanvasMode::SelectAndMove
+            && !app.mouse_recorder.active
+            && !app.drawing_recorder.active;
+        if theme::pill_toggle(ui, is_move, "Move")
+            .on_hover_text("Select, move, scale & rotate overlays on canvas")
             .clicked()
         {
             if app.mouse_recorder.active {
@@ -51,11 +54,9 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
             app.canvas_mode = CanvasMode::SelectAndMove;
         }
 
-        if ui
-            .selectable_label(
-                app.canvas_mode == CanvasMode::DrawOverlay && !app.mouse_recorder.active,
-                "Draw Overlay",
-            )
+        let is_draw = app.canvas_mode == CanvasMode::DrawOverlay && !app.mouse_recorder.active;
+        if theme::pill_toggle(ui, is_draw, "Draw")
+            .on_hover_text("Draw freehand, arrows, shapes & highlights on canvas")
             .clicked()
         {
             if app.mouse_recorder.active {
@@ -63,7 +64,6 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
             }
             app.chroma_picker_clip = None;
             app.canvas_mode = CanvasMode::DrawOverlay;
-            // Ensure an active drawing clip exists at playhead
             let has_active_draw = app
                 .selected_clip
                 .and_then(|cid| app.project.find_clip(cid))
@@ -72,7 +72,6 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                 })
                 .unwrap_or(false);
             if !has_active_draw {
-                // Find any active drawing clip or create one
                 let existing = app.project.tracks.iter().find_map(|t| {
                     t.clips.iter().find(|c| {
                         matches!(c.content, ClipContent::Drawing(_))
@@ -89,54 +88,37 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
 
         ui.separator();
 
-        // Prominent Mouse-Tracking & Timed Drawing Recording buttons!
+        // Consolidated Record control (active stop pill while recording, clean menu otherwise)
         if app.mouse_recorder.active {
-            let stop_btn = egui::Button::new(
-                egui::RichText::new("STOP Mouse Rec")
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            )
-            .fill(egui::Color32::from_rgb(215, 45, 55));
-            if ui.add(stop_btn).clicked() {
+            if theme::record_stop_button(ui, "Stop Mouse Rec").clicked() {
                 app.stop_mouse_tracking();
             }
             ui.label(
                 egui::RichText::new(format!("{} pts", app.mouse_recorder.recorded_samples))
+                    .small()
                     .strong()
-                    .color(egui::Color32::from_rgb(255, 110, 110)),
+                    .color(egui::Color32::from_rgb(255, 125, 125)),
             );
         } else if app.drawing_recorder.active {
-            let stop_btn = egui::Button::new(
-                egui::RichText::new("STOP Draw Rec")
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            )
-            .fill(egui::Color32::from_rgb(215, 45, 130));
-            if ui.add(stop_btn).clicked() {
+            if theme::record_stop_button(ui, "Stop Draw Rec").clicked() {
                 app.stop_drawing_recording();
             }
-            if ui
-                .small_button("Undo Stroke")
-                .on_hover_text("Record an undo operation at the current timestamp")
-                .clicked()
-            {
+            if ui.small_button("Undo").clicked() {
                 app.record_drawing_undo_op();
             }
-            if ui
-                .small_button("Clear")
-                .on_hover_text("Record clearing all visible strokes at the current timestamp")
-                .clicked()
-            {
+            if ui.small_button("Clear").clicked() {
                 app.record_drawing_clear_op();
             }
             ui.label(
-                egui::RichText::new(format!(
-                    "{} strokes ({:.2}x)",
-                    app.drawing_recorder.recorded_strokes, app.drawing_recorder.record_speed
-                ))
-                .strong()
-                .color(egui::Color32::from_rgb(255, 145, 220)),
+                egui::RichText::new(format!("{} strokes", app.drawing_recorder.recorded_strokes))
+                    .small()
+                    .strong()
+                    .color(egui::Color32::from_rgb(255, 155, 225)),
             );
+        } else if app.voiceover_recorder.active {
+            if theme::record_stop_button(ui, "Stop Voiceover").clicked() {
+                app.toggle_voiceover_recording();
+            }
         } else {
             let track_target = app
                 .selected_clip
@@ -147,7 +129,6 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                         .unwrap_or(false)
                 })
                 .or_else(|| {
-                    // Fallback: find any image clip in the project
                     app.project.tracks.iter().find_map(|t| {
                         t.clips
                             .iter()
@@ -155,69 +136,53 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                             .map(|c| c.id)
                     })
                 });
-            let rec_btn = egui::Button::new(
-                egui::RichText::new("Rec Mouse (R)")
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            )
-            .fill(egui::Color32::from_rgb(185, 52, 62));
-            if ui
-                .add_enabled(track_target.is_some(), rec_btn)
-                .on_hover_text(
-                    "Plays timeline and records your mouse movement onto the selected image/layer!",
-                )
-                .clicked()
-            {
-                if let Some(cid) = track_target {
-                    app.selected_clip = Some(cid);
-                    app.start_mouse_tracking(cid);
-                }
-            }
-
-            let draw_rec_btn = egui::Button::new(
-                egui::RichText::new("Rec Draw (D)")
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            )
-            .fill(egui::Color32::from_rgb(165, 54, 178));
-            if ui
-                .add(draw_rec_btn)
-                .on_hover_text(
-                    "Plays timeline at real, slowed-down, or sped-up speed while recording drawing strokes & operations live!",
-                )
-                .clicked()
-            {
-                app.start_drawing_recording(None);
-            }
-
-            let vo_btn = if app.voiceover_recorder.active {
-                egui::Button::new(
-                    egui::RichText::new("STOP VO")
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(egui::Color32::from_rgb(220, 50, 50))
-            } else {
-                egui::Button::new(
-                    egui::RichText::new("Rec VO")
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(egui::Color32::from_rgb(56, 138, 96))
-            };
-            if ui
-                .add(vo_btn)
-                .on_hover_text("Record live microphone voiceover onto an audio track at the playhead")
-                .clicked()
-            {
-                app.toggle_voiceover_recording();
-            }
+            ui.menu_button(
+                egui::RichText::new("Record").color(egui::Color32::from_rgb(255, 145, 150)),
+                |ui| {
+                    if ui
+                        .add_enabled(
+                            track_target.is_some(),
+                            egui::Button::new("Record Mouse Motion (R)"),
+                        )
+                        .on_hover_text("Play timeline and record mouse trajectory as motion keyframes")
+                        .clicked()
+                    {
+                        if let Some(cid) = track_target {
+                            app.selected_clip = Some(cid);
+                            app.start_mouse_tracking(cid);
+                        }
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button("Record Timed Drawing (D)")
+                        .on_hover_text("Record live drawing strokes & operations during playback")
+                        .clicked()
+                    {
+                        app.start_drawing_recording(None);
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button("Record Voiceover (Mic)")
+                        .on_hover_text("Record live microphone audio onto an audio track at the playhead")
+                        .clicked()
+                    {
+                        app.toggle_voiceover_recording();
+                        ui.close_menu();
+                    }
+                },
+            );
         }
 
+        // Right-aligned compact preview controls (Quality, Zoom, Scopes, View options menu)
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let short_q = match app.preview_quality {
+                PreviewQuality::Fast360p => "360p",
+                PreviewQuality::Balanced540p => "540p",
+                PreviewQuality::Crisp720p => "720p",
+            };
             egui::ComboBox::from_id_salt("preview_quality_combo")
-                .selected_text(app.preview_quality.label())
-                .width(145.0)
+                .selected_text(short_q)
+                .width(56.0)
                 .show_ui(ui, |ui| {
                     for q in [
                         PreviewQuality::Fast360p,
@@ -232,60 +197,29 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
-            if ui
-                .selectable_label(app.gpu_compositor.enabled, "GPU")
-                .on_hover_text(match &app.gpu_compositor.status {
-                    crate::gpu_compositor::GpuCompositorStatus::Available { renderer } => {
-                        format!("GPU Shader Compositor Active: {renderer}")
-                    }
-                    crate::gpu_compositor::GpuCompositorStatus::FallbackCpu { reason } => {
-                        format!("GPU Fallback to CPU ({reason})")
-                    }
-                    crate::gpu_compositor::GpuCompositorStatus::Disabled => {
-                        "GPU Shader Compositor Disabled (CPU mode)".to_string()
-                    }
-                })
-                .clicked()
-            {
-                app.gpu_compositor.enabled = !app.gpu_compositor.enabled;
-                app.mark_dirty();
-            }
-            if ui
-                .selectable_label(app.show_video_scopes, "Scopes")
-                .on_hover_text("Toggle live RGB Histogram, Luma Waveform & Vectorscope monitor")
-                .clicked()
-            {
-                app.show_video_scopes = !app.show_video_scopes;
-                if app.show_video_scopes {
-                    app.dirty_preview = true;
-                }
-            }
-            if ui
-                .selectable_label(app.ab_split_enabled, "A/B")
-                .on_hover_text("Compare Raw (left) vs Graded/Filtered (right) with draggable split wipe")
-                .clicked()
-            {
-                app.ab_split_enabled = !app.ab_split_enabled;
-                app.dirty_preview = true;
-            }
-            if ui
-                .selectable_label(app.bypass_all_effects, "FX Off")
-                .on_hover_text("Temporarily bypass all video effects & color grading (B)")
-                .clicked()
-            {
-                app.bypass_all_effects = !app.bypass_all_effects;
-                app.mark_dirty();
-            }
+
             egui::ComboBox::from_id_salt("preview_zoom_combo")
-                .selected_text(if (app.preview_zoom - 1.0).abs() < 0.01 && app.preview_pan == [0.0, 0.0] {
-                    "Fit".to_string()
-                } else {
-                    format!("{:.0}%", app.preview_zoom * 100.0)
-                })
-                .width(56.0)
+                .selected_text(
+                    if (app.preview_zoom - 1.0).abs() < 0.01 && app.preview_pan == [0.0, 0.0] {
+                        "Fit".to_string()
+                    } else {
+                        format!("{:.0}%", app.preview_zoom * 100.0)
+                    },
+                )
+                .width(52.0)
                 .show_ui(ui, |ui| {
-                    for (lbl, z) in [("Fit", 1.0_f32), ("50%", 0.5), ("100%", 1.0), ("150%", 1.5), ("200%", 2.0), ("300%", 3.0)] {
-                        if ui.selectable_label((app.preview_zoom - z).abs() < 0.05 && lbl != "Fit", lbl).clicked() {
+                    for (lbl, z) in [
+                        ("Fit", 1.0_f32),
+                        ("50%", 0.5),
+                        ("100%", 1.0),
+                        ("150%", 1.5),
+                        ("200%", 2.0),
+                        ("300%", 3.0),
+                    ] {
+                        if ui
+                            .selectable_label((app.preview_zoom - z).abs() < 0.05 && lbl != "Fit", lbl)
+                            .clicked()
+                        {
                             app.preview_zoom = z;
                             if lbl == "Fit" {
                                 app.preview_pan = [0.0, 0.0];
@@ -293,18 +227,62 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
-            if ui
-                .checkbox(&mut app.project.use_proxies, "Proxy")
-                .on_hover_text("Use lightweight proxy media during preview (exports always use full-res)")
-                .changed()
+
+            if theme::pill_toggle(ui, app.show_video_scopes, "Scopes")
+                .on_hover_text("Toggle live RGB Histogram, Waveform & Vectorscope")
+                .clicked()
             {
-                app.mark_dirty();
+                app.show_video_scopes = !app.show_video_scopes;
+                if app.show_video_scopes {
+                    app.dirty_preview = true;
+                }
             }
-            ui.checkbox(&mut app.show_motion_path, "Path");
-            ui.checkbox(&mut app.show_safe_zones, "Safe")
-                .on_hover_text("Show Action-Safe (90%) and Title-Safe (80%) broadcast guides");
-            ui.checkbox(&mut app.show_alignment_guides, "Guides")
-                .on_hover_text("Show Rule-of-Thirds & Center alignment guides");
+
+            let overlays_active = app.ab_split_enabled
+                || app.bypass_all_effects
+                || app.project.use_proxies
+                || app.show_safe_zones
+                || app.show_alignment_guides
+                || app.multicam_grid_preview;
+            let view_lbl = if overlays_active { "View *" } else { "View" };
+            ui.menu_button(view_lbl, |ui| {
+                ui.label(egui::RichText::new("Comparison & Render").small().weak());
+                if ui
+                    .checkbox(&mut app.ab_split_enabled, "A/B Split Grade Wipe")
+                    .changed()
+                {
+                    app.dirty_preview = true;
+                }
+                if ui
+                    .checkbox(&mut app.bypass_all_effects, "Bypass All FX (B)")
+                    .changed()
+                {
+                    app.mark_dirty();
+                }
+                if ui
+                    .checkbox(&mut app.project.use_proxies, "Use Proxy Media")
+                    .changed()
+                {
+                    app.mark_dirty();
+                }
+                if ui
+                    .checkbox(&mut app.gpu_compositor.enabled, "GPU Shaders (OpenGL/WebGL2)")
+                    .changed()
+                {
+                    app.mark_dirty();
+                }
+                if ui
+                    .checkbox(&mut app.multicam_grid_preview, "Multicam 2x2 Grid")
+                    .changed()
+                {
+                    app.mark_dirty();
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Canvas Guides").small().weak());
+                ui.checkbox(&mut app.show_motion_path, "Motion Path");
+                ui.checkbox(&mut app.show_alignment_guides, "Rule-of-Thirds Guides");
+                ui.checkbox(&mut app.show_safe_zones, "Broadcast Safe Zones");
+            });
         });
     });
 
@@ -1231,28 +1209,39 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     ui.add_space(4.0);
 
-    // Transport controls bar
+    // Clean Transport controls bar
     ui.horizontal(|ui| {
-        if ui.button("|<").on_hover_text("Jump to Start (Home)").clicked() {
+        ui.spacing_mut().item_spacing.x = 4.0;
+
+        if ui.small_button("|<").on_hover_text("Jump to Start (Home)").clicked() {
             app.seek(0.0);
         }
-        if ui.button("< 1f").on_hover_text("Step Back 1 Frame").clicked() {
+        if ui.small_button("<").on_hover_text("Step Back 1 Frame (Left)").clicked() {
             app.seek(app.playhead - 1.0 / app.project.fps.max(1.0));
         }
 
-        let play_label = if app.is_playing { "  Pause  " } else { "  Play  " };
-        if ui.button(egui::RichText::new(play_label).strong()).clicked() {
+        let play_resp = if app.is_playing {
+            theme::primary_button(ui, " Pause ")
+        } else {
+            theme::primary_button(ui, "  Play  ")
+        };
+        if play_resp.on_hover_text("Play / Pause (Space)").clicked() {
             app.toggle_playback();
         }
 
-        if ui.button("1f >").on_hover_text("Step Forward 1 Frame").clicked() {
+        if ui.small_button(">").on_hover_text("Step Forward 1 Frame (Right)").clicked() {
             app.seek(app.playhead + 1.0 / app.project.fps.max(1.0));
         }
-        if ui.button(">|").on_hover_text("Jump to End (End)").clicked() {
+        if ui.small_button(">|").on_hover_text("Jump to End (End)").clicked() {
             app.seek(app.project.total_duration());
         }
 
-        ui.checkbox(&mut app.loop_playback, "Loop");
+        if theme::pill_toggle(ui, app.loop_playback, "Loop")
+            .on_hover_text("Loop playback over timeline or work area")
+            .clicked()
+        {
+            app.loop_playback = !app.loop_playback;
+        }
         ui.separator();
 
         let total = app.project.total_duration().max(0.1);
@@ -1263,12 +1252,13 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                 format_timecode(total)
             ))
             .monospace()
-            .strong(),
+            .small()
+            .strong()
+            .color(theme::TEXT_PRIMARY),
         );
 
-        ui.separator();
         let mut t = app.playhead;
-        let scrub_w = (ui.available_width() - 235.0).max(70.0);
+        let scrub_w = (ui.available_width() - 180.0).max(60.0);
         ui.spacing_mut().slider_width = scrub_w;
         if ui
             .add(egui::Slider::new(&mut t, 0.0..=total.max(1.0)).show_value(false))
@@ -1283,28 +1273,28 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                 egui::RichText::new(format!("{:+.0}x", app.shuttle_rate))
                     .small()
                     .strong()
-                    .color(egui::Color32::from_rgb(255, 200, 90)),
+                    .color(theme::ACCENT_AMBER),
             );
         }
 
         // Live stereo L/R VU Peak Meter
         let meter = app.audio_player.levels();
-        let (vu_rect, _) = ui.allocate_exact_size(egui::vec2(66.0, 18.0), egui::Sense::hover());
+        let (vu_rect, _) = ui.allocate_exact_size(egui::vec2(54.0, 16.0), egui::Sense::hover());
         let vp = ui.painter();
-        vp.rect_filled(vu_rect, 2.5, egui::Color32::from_rgb(16, 18, 24));
+        vp.rect_filled(vu_rect, 3.0, theme::BG_APP);
         for (ch, level) in [(0usize, meter.peak_l), (1usize, meter.peak_r)] {
-            let y0 = vu_rect.min.y + 2.0 + ch as f32 * 8.0;
+            let y0 = vu_rect.min.y + 2.0 + ch as f32 * 7.0;
             let bar_w = (vu_rect.width() - 4.0) * level.clamp(0.0, 1.0);
             let bar_col = if level > 0.90 {
-                egui::Color32::from_rgb(245, 70, 70)
+                theme::ACCENT_RED
             } else if level > 0.65 {
-                egui::Color32::from_rgb(245, 200, 65)
+                theme::ACCENT_AMBER
             } else {
-                egui::Color32::from_rgb(72, 215, 125)
+                theme::ACCENT_GREEN
             };
             if bar_w > 0.5 {
                 vp.rect_filled(
-                    egui::Rect::from_min_size(egui::pos2(vu_rect.min.x + 2.0, y0), egui::vec2(bar_w, 6.0)),
+                    egui::Rect::from_min_size(egui::pos2(vu_rect.min.x + 2.0, y0), egui::vec2(bar_w, 5.0)),
                     1.0,
                     bar_col,
                 );
@@ -1312,14 +1302,14 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
         }
         vp.rect_stroke(
             vu_rect,
-            2.5,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(55, 62, 78)),
+            3.0,
+            egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
             egui::StrokeKind::Inside,
         );
 
-        ui.label("Vol:");
-        ui.spacing_mut().slider_width = 60.0;
-        ui.add(egui::Slider::new(&mut app.master_volume, 0.0..=1.0).show_value(false));
+        ui.spacing_mut().slider_width = 52.0;
+        ui.add(egui::Slider::new(&mut app.master_volume, 0.0..=1.0).show_value(false))
+            .on_hover_text(format!("Preview Volume: {:.0}%", app.master_volume * 100.0));
     });
 }
 
