@@ -94,87 +94,101 @@ fn show_media_tab(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     #[cfg(not(target_arch = "wasm32"))]
     ui.horizontal(|ui| {
-        let resp = ui.add(
-            egui::TextEdit::singleline(&mut app.manual_import_path)
-                .hint_text("Paste file path...")
-                .desired_width((ui.available_width() - 48.0).max(60.0)),
-        );
-        let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if ui.small_button("Load").clicked() || enter_pressed {
-            let trimmed = app.manual_import_path.trim().to_string();
-            if !trimmed.is_empty() {
-                app.import_media_path(PathBuf::from(trimmed));
-                app.manual_import_path.clear();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let load_clicked = ui.small_button("Load").clicked();
+            let resp = ui
+                .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.manual_import_path)
+                            .hint_text("Paste file path...")
+                            .desired_width(f32::INFINITY),
+                    )
+                })
+                .inner;
+            let enter_pressed =
+                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if load_clicked || enter_pressed {
+                let trimmed = app.manual_import_path.trim().to_string();
+                if !trimmed.is_empty() {
+                    app.import_media_path(PathBuf::from(trimmed));
+                    app.manual_import_path.clear();
+                }
             }
-        }
+        });
     });
 
     ui.add_space(4.0);
 
     // Search + View & Maintenance Menu
     ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut app.media_search_query)
-                .hint_text("Search media or #tag...")
-                .desired_width((ui.available_width() - 56.0).max(60.0)),
-        );
-        if theme::pill_toggle(
-            ui,
-            app.media_bin_grid_view,
-            if app.media_bin_grid_view { "Grid" } else { "List" },
-        )
-        .on_hover_text("Toggle compact view")
-        .clicked()
-        {
-            app.media_bin_grid_view = !app.media_bin_grid_view;
-        }
-        ui.menu_button("...", |ui| {
-            if ui.button("Generate Proxies for All Media").clicked() {
-                app.generate_all_proxies();
-                ui.close_menu();
-            }
-            let unused_count = app.project.unused_asset_ids().len();
-            if ui
-                .add_enabled(
-                    unused_count > 0,
-                    egui::Button::new(format!("Purge Unused Media ({unused_count})")),
-                )
-                .clicked()
-            {
-                app.push_undo();
-                let n = app.project.purge_unused_assets();
-                app.status_toast = format!("Purged {n} unused asset(s).");
-                ui.close_menu();
-            }
-            ui.separator();
-            ui.label(egui::RichText::new("New Virtual Bin").small().weak());
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.new_folder_name)
-                        .hint_text("Bin name...")
-                        .desired_width(105.0),
-                );
-                if ui.small_button("Add").clicked() {
-                    let name = app.new_folder_name.trim().to_string();
-                    if !name.is_empty() {
-                        app.push_undo();
-                        let palette = [
-                            [110, 185, 255],
-                            [115, 225, 160],
-                            [250, 195, 95],
-                            [235, 130, 215],
-                        ];
-                        let col = palette[app.project.media_folders.len() % palette.len()];
-                        let fid = app.project.add_media_folder(name, col);
-                        app.media_folder_filter = Some(fid);
-                        app.new_folder_name.clear();
-                        ui.close_menu();
-                    }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.menu_button("...", |ui| {
+                if ui.button("Generate Proxies for All Media").clicked() {
+                    app.generate_all_proxies();
+                    ui.close_menu();
                 }
+                let unused_count = app.project.unused_asset_ids().len();
+                if ui
+                    .add_enabled(
+                        unused_count > 0,
+                        egui::Button::new(format!("Purge Unused Media ({unused_count})")),
+                    )
+                    .clicked()
+                {
+                    app.push_undo();
+                    let n = app.project.purge_unused_assets();
+                    app.status_toast = format!("Purged {n} unused asset(s).");
+                    ui.close_menu();
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("New Virtual Bin").small().weak());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.new_folder_name)
+                            .hint_text("Bin name...")
+                            .desired_width(105.0),
+                    );
+                    if ui.small_button("Add").clicked() {
+                        let name = app.new_folder_name.trim().to_string();
+                        if !name.is_empty() {
+                            app.push_undo();
+                            let palette = [
+                                [110, 185, 255],
+                                [115, 225, 160],
+                                [250, 195, 95],
+                                [235, 130, 215],
+                            ];
+                            let col = palette[app.project.media_folders.len() % palette.len()];
+                            let fid = app.project.add_media_folder(name, col);
+                            app.media_folder_filter = Some(fid);
+                            app.new_folder_name.clear();
+                            ui.close_menu();
+                        }
+                    }
+                });
+            })
+            .response
+            .on_hover_text("Bin actions: Proxies, Purge Unused, New Bin");
+
+            if theme::pill_toggle(
+                ui,
+                app.media_bin_grid_view,
+                if app.media_bin_grid_view { "Grid" } else { "List" },
+            )
+            .on_hover_text("Toggle compact view")
+            .clicked()
+            {
+                app.media_bin_grid_view = !app.media_bin_grid_view;
+            }
+
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.media_search_query)
+                        .hint_text("Search media or #tag...")
+                        .desired_width(f32::INFINITY),
+                );
             });
-        })
-        .response
-        .on_hover_text("Bin actions: Proxies, Purge Unused, New Bin");
+        });
     });
 
     // Clean filter chips (Media Kind + Bins)
@@ -755,14 +769,18 @@ fn show_effects_tab(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut app.effect_search_query)
-                .hint_text("Search effects...")
-                .desired_width((ui.available_width() - 28.0).max(60.0)),
-        );
-        if !app.effect_search_query.is_empty() && ui.small_button("×").clicked() {
-            app.effect_search_query.clear();
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !app.effect_search_query.is_empty() && ui.small_button("×").clicked() {
+                app.effect_search_query.clear();
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.effect_search_query)
+                        .hint_text("Search effects...")
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        });
     });
     ui.add_space(4.0);
 

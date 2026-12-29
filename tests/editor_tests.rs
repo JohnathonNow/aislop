@@ -4243,3 +4243,183 @@ fn test_edl_fcpxml_interchange_and_chapter_markers() {
     assert!(ffmeta.contains("[CHAPTER]"));
     assert!(ffmeta.contains("title=Main Interview"));
 }
+
+#[test]
+fn test_side_panels_do_not_expand_indefinitely() {
+    use rust_video_editor::ui::{
+        inspector, media_bin, theme, CanvasMode, EditorApp, InspectorTab, MediaBinTab,
+    };
+
+    let mut failures = Vec::new();
+
+    let mut run_media_bin_case = |label: &str, setup: &dyn Fn(&mut EditorApp)| {
+        let ctx = egui::Context::default();
+        theme::apply_studio_theme(&ctx);
+        let mut app = EditorApp::new(true);
+        setup(&mut app);
+
+        let mut widths = Vec::new();
+        for i in 0..20 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1400.0, 900.0),
+            ));
+            raw.events.push(egui::Event::PointerMoved(egui::pos2(
+                80.0 + (i % 5) as f32,
+                120.0 + (i % 5) as f32,
+            )));
+            let mut panel_w = 0.0_f32;
+            let _ = ctx.run(raw, |ctx| {
+                let resp = egui::SidePanel::left("media_bin_panel")
+                    .resizable(true)
+                    .default_width(245.0)
+                    .min_width(190.0)
+                    .show(ctx, |ui| {
+                        media_bin::show_media_bin(&mut app, ui);
+                    });
+                panel_w = resp.response.rect.width();
+                egui::CentralPanel::default().show(ctx, |_ui| {});
+            });
+            widths.push(panel_w);
+        }
+        let w5 = widths[5];
+        let w19 = widths[19];
+        if (w19 - w5).abs() >= 0.5 || w19 > 265.0 {
+            failures.push(format!(
+                "Media bin ({label}) expanded: w[0]={} w[5]={} w[19]={}",
+                widths[0], w5, w19
+            ));
+        }
+    };
+
+    run_media_bin_case("Media tab default", &|app| {
+        app.media_bin_tab = MediaBinTab::Media;
+    });
+    run_media_bin_case("Media tab long inputs", &|app| {
+        app.media_bin_tab = MediaBinTab::Media;
+        app.manual_import_path = "/very/long/path/to/some/nested/directory/with/a/super_long_video_filename_1080p_60fps.mp4".into();
+        app.media_search_query = "a very long search query string with #multiple #tags".into();
+    });
+    run_media_bin_case("Media tab grid + draw", &|app| {
+        app.media_bin_tab = MediaBinTab::Media;
+        app.media_bin_grid_view = true;
+        app.canvas_mode = CanvasMode::DrawOverlay;
+    });
+    run_media_bin_case("Create tab", &|app| {
+        app.media_bin_tab = MediaBinTab::Create;
+    });
+    run_media_bin_case("Effects tab empty query", &|app| {
+        app.media_bin_tab = MediaBinTab::Effects;
+    });
+    run_media_bin_case("Effects tab with query", &|app| {
+        app.media_bin_tab = MediaBinTab::Effects;
+        app.effect_search_query = "blur".into();
+    });
+    run_media_bin_case("Transitions tab", &|app| {
+        app.media_bin_tab = MediaBinTab::Transitions;
+    });
+
+    // Also verify Right Inspector panel across all tabs and clip types in demo project
+    let mut run_inspector_case = |label: &str, setup: &dyn Fn(&mut EditorApp)| {
+        let ctx = egui::Context::default();
+        theme::apply_studio_theme(&ctx);
+        let mut app = EditorApp::new(true);
+        setup(&mut app);
+
+        let mut widths = Vec::new();
+        for i in 0..20 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1400.0, 900.0),
+            ));
+            raw.events.push(egui::Event::PointerMoved(egui::pos2(
+                1300.0 + (i % 5) as f32,
+                120.0 + (i % 5) as f32,
+            )));
+            let mut panel_w = 0.0_f32;
+            let _ = ctx.run(raw, |ctx| {
+                let resp = egui::SidePanel::right("inspector_panel")
+                    .resizable(true)
+                    .default_width(295.0)
+                    .min_width(230.0)
+                    .show(ctx, |ui| {
+                        inspector::show_inspector(&mut app, ui);
+                    });
+                panel_w = resp.response.rect.width();
+                egui::CentralPanel::default().show(ctx, |_ui| {});
+            });
+            widths.push(panel_w);
+        }
+        let w5 = widths[5];
+        let w19 = widths[19];
+        if (w19 - w5).abs() >= 0.5 || w19 > 320.0 {
+            failures.push(format!(
+                "Inspector ({label}) expanded: w[0]={} w[5]={} w[19]={}",
+                widths[0], w5, w19
+            ));
+        }
+    };
+
+    for tab in [
+        InspectorTab::Basic,
+        InspectorTab::Effects,
+        InspectorTab::Motion,
+        InspectorTab::Audio,
+    ] {
+        run_inspector_case(&format!("Default clip {tab:?}"), &|app| {
+            app.inspector_tab = tab;
+        });
+    }
+    run_inspector_case("Video clip Basic (with ... menu)", &|app| {
+        let v_track = app
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.kind == TrackKind::Video)
+            .map(|t| t.id)
+            .unwrap();
+        let aid = app.project.alloc_id();
+        let cid = app.project.alloc_id();
+        app.project.add_clip_to_track(
+            v_track,
+            Clip::new(
+                cid,
+                "Long Video Clip Name That Should Not Expand Panel",
+                0.0,
+                5.0,
+                ClipContent::Video {
+                    asset_id: aid,
+                    audio: AudioProperties::default(),
+                },
+            ),
+        );
+        app.selected_clip = Some(cid);
+        app.inspector_tab = InspectorTab::Basic;
+    });
+    run_inspector_case("Text clip Basic", &|app| {
+        let txt_id = app
+            .project
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .find(|c| matches!(c.content, ClipContent::Text(_)))
+            .map(|c| c.id);
+        app.selected_clip = txt_id;
+        app.inspector_tab = InspectorTab::Basic;
+    });
+    run_inspector_case("Drawing clip Basic", &|app| {
+        app.add_drawing_overlay();
+        app.inspector_tab = InspectorTab::Basic;
+    });
+    run_inspector_case("No clip selected", &|app| {
+        app.selected_clip = None;
+    });
+
+    assert!(
+        failures.is_empty(),
+        "Panel expansion regressions:\n{}",
+        failures.join("\n")
+    );
+}

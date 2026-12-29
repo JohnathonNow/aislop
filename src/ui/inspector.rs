@@ -122,50 +122,56 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     // Compact Clip Header (Name + Action Bar) pinned above scroll area
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        let name_w = (ui.available_width() - 120.0).max(90.0);
-        if ui
-            .add(egui::TextEdit::singleline(&mut clip.name).desired_width(name_w))
-            .changed()
-        {
-            changed = true;
-        }
-        if ui
-            .small_button("Split")
-            .on_hover_text("Split at Playhead (S)")
-            .clicked()
-        {
-            split_requested = true;
-        }
-        let has_more = matches!(
-            clip.content,
-            ClipContent::Video { .. } | ClipContent::Compound(_)
-        );
-        if has_more {
-            ui.menu_button("...", |ui| {
-                if matches!(clip.content, ClipContent::Video { .. }) {
-                    if ui.button("Insert Freeze Frame (2s)").clicked() {
-                        freeze_frame_requested = true;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::danger_button(ui, "Del", true)
+                .on_hover_text("Delete Clip")
+                .clicked()
+            {
+                delete_requested = true;
+            }
+            let has_more = matches!(
+                clip.content,
+                ClipContent::Video { .. } | ClipContent::Compound(_)
+            );
+            if has_more {
+                ui.menu_button("...", |ui| {
+                    if matches!(clip.content, ClipContent::Video { .. }) {
+                        if ui.button("Insert Freeze Frame (2s)").clicked() {
+                            freeze_frame_requested = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Detach Audio to Track").clicked() {
+                            detach_audio_requested = true;
+                            ui.close_menu();
+                        }
+                    }
+                    if matches!(clip.content, ClipContent::Compound(_))
+                        && ui.button("Decompose Compound Clip").clicked()
+                    {
+                        decompose_compound_requested = true;
                         ui.close_menu();
                     }
-                    if ui.button("Detach Audio to Track").clicked() {
-                        detach_audio_requested = true;
-                        ui.close_menu();
-                    }
-                }
-                if matches!(clip.content, ClipContent::Compound(_))
-                    && ui.button("Decompose Compound Clip").clicked()
+                });
+            }
+            if ui
+                .small_button("Split")
+                .on_hover_text("Split at Playhead (S)")
+                .clicked()
+            {
+                split_requested = true;
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut clip.name)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
                 {
-                    decompose_compound_requested = true;
-                    ui.close_menu();
+                    changed = true;
                 }
             });
-        }
-        if theme::danger_button(ui, "Del", true)
-            .on_hover_text("Delete Clip")
-            .clicked()
-        {
-            delete_requested = true;
-        }
+        });
     });
 
     ui.add_space(4.0);
@@ -1867,7 +1873,7 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                         .add(
                             egui::TextEdit::multiline(&mut props.text)
                                 .desired_rows(3)
-                                .desired_width(ui.available_width()),
+                                .desired_width(f32::INFINITY),
                         )
                         .changed()
                     {
