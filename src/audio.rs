@@ -133,6 +133,19 @@ impl Biquad {
         Self::from_raw(b0, b1, b2, a0, a1, a2)
     }
 
+    fn band_pass(sample_rate: f32, freq: f32, q: f32) -> Self {
+        let w0 = std::f32::consts::TAU * (freq / sample_rate).clamp(0.001, 0.45);
+        let cos_w = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.max(0.2));
+        let b0 = alpha;
+        let b1 = 0.0;
+        let b2 = -alpha;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w;
+        let a2 = 1.0 - alpha;
+        Self::from_raw(b0, b1, b2, a0, a1, a2)
+    }
+
     fn from_raw(b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) -> Self {
         let inv = 1.0 / a0.max(1e-6);
         Self {
@@ -226,6 +239,9 @@ fn apply_audio_effects_inplace(
     if total_pitch.abs() >= 0.05 {
         apply_pitch_shift_inplace(buf, sample_rate, total_pitch);
     }
+    if fx.denoise_strength > 0.01 {
+        apply_spectral_denoise_inplace(buf, fx.denoise_strength, &fx.noise_profile);
+    }
 
     let sr = sample_rate.max(8000) as f32;
     let mut hpf = (fx.high_pass_hz > 15.0).then(|| Biquad::high_pass(sr, fx.high_pass_hz.clamp(20.0, 1200.0)));
@@ -235,6 +251,13 @@ fn apply_audio_effects_inplace(
         (fx.eq_mid_db.abs() > 0.05).then(|| Biquad::peaking(sr, 1000.0, 1.0, fx.eq_mid_db));
     let mut high =
         (fx.eq_high_db.abs() > 0.05).then(|| Biquad::high_shelf(sr, 4000.0, fx.eq_high_db));
+    let deesser_active = fx.deesser_amount > 0.01;
+    let mut deess_bp = deesser_active.then(|| {
+        Biquad::band_pass(sr, fx.deesser_freq_hz.clamp(3500.0, 11000.0), 2.2)
+    });
+    let mut deess_env = 0.0_f32;
+    let mut full_env = 0.0_f32;
+    let deess_amt = fx.deesser_amount.clamp(0.0, 1.0);
 
     let gate_active = fx.noise_gate_db > -85.0;
     let gate_thresh = 10.0_f32.powf(fx.noise_gate_db / 20.0);
@@ -305,6 +328,22 @@ fn apply_audio_effects_inplace(
         if let Some(f) = &mut high {
             l = f.process(0, l);
             r = f.process(1, r);
+        }
+
+        // Split-band De-Esser: attenuate excess sibilance around `deesser_freq_hz`
+        if let Some(bp) = &mut deess_bp {
+            let sl = bp.process(0, l);
+            let sr_s = bp.process(1, r);
+            let sib_lvl = sl.abs().max(sr_s.abs());
+            let tot_lvl = l.abs().max(r.abs());
+            deess_env = 0.96 * deess_env + 0.04 * sib_lvl;
+            full_env = 0.98 * full_env + 0.02 * tot_lvl;
+            if deess_env > 0.015 && deess_env > full_env * 0.22 {
+                let excess = ((deess_env - full_env * 0.22) / (deess_env + 1e-5)).clamp(0.0, 1.0);
+                let red = (excess * deess_amt * 0.90).clamp(0.0, 0.92);
+                l -= sl * red;
+                r -= sr_s * red;
+            }
         }
 
         if gate_active || comp_active {
@@ -1972,4 +2011,255 @@ pub fn estimate_audio_sync_offset(
     }
 
     best_lag as f64 * hop_s
+}
+
+// ---------------------------------------------------------------------------
+// Item 38: Radix-2 FFT, Spectral Audio Noise Reduction & Live Spectrum Analyzer
+// ---------------------------------------------------------------------------
+
+/// In-place Radix-2 Cooley-Tukey FFT (`len` must be a power of two).
+pub fn fft_radix2(re: &mut [f32], im: &mut [f32], inverse: bool) {
+    let n = re.len();
+    if n <= 1 || !n.is_power_of_two() || im.len() != n {
+        return;
+    }
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let sign = if inverse { 1.0_f32 } else { -1.0_f32 };
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let ang = sign * std::f32::consts::TAU / len as f32;
+        let wlen_re = ang.cos();
+        let wlen_im = ang.sin();
+        let mut i = 0usize;
+        while i < n {
+            let mut w_re = 1.0_f32;
+            let mut w_im = 0.0_f32;
+            for k in 0..half {
+                let u_re = re[i + k];
+                let u_im = im[i + k];
+                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
+                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + half] = u_re - v_re;
+                im[i + k + half] = u_im - v_im;
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+    if inverse {
+        let inv_n = 1.0 / n as f32;
+        for i in 0..n {
+            re[i] *= inv_n;
+            im[i] *= inv_n;
+        }
+    }
+}
+
+/// Captures a 32-band STFT magnitude noise-floor profile from `[start_t, end_t]` of `buf`.
+pub fn capture_noise_profile(buf: &AudioBuffer, start_t: f64, end_t: f64) -> [f32; 32] {
+    let mut profile = [0.0_f32; 32];
+    let total_frames = buf.samples.len() / 2;
+    if total_frames < 64 || buf.sample_rate == 0 {
+        return profile;
+    }
+    let sr = buf.sample_rate as f64;
+    let f0 = ((start_t.max(0.0) * sr).round() as usize).min(total_frames.saturating_sub(64));
+    let f1 = ((end_t.max(start_t + 0.05) * sr).round() as usize)
+        .min(total_frames)
+        .max((f0 + 64).min(total_frames));
+    let n = 64usize;
+    let hop = 32usize;
+    let mut hann = [0.0_f32; 64];
+    for (i, w) in hann.iter_mut().enumerate() {
+        *w = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / n as f32).cos());
+    }
+
+    let mut re = [0.0_f32; 64];
+    let mut im = [0.0_f32; 64];
+    let mut count = 0usize;
+    let mut pos = f0;
+    while pos + n <= f1 {
+        for i in 0..n {
+            let l = buf.samples[(pos + i) * 2];
+            let r = buf.samples[(pos + i) * 2 + 1];
+            re[i] = 0.5 * (l + r) * hann[i];
+            im[i] = 0.0;
+        }
+        fft_radix2(&mut re, &mut im, false);
+        for k in 0..32 {
+            profile[k] += (re[k] * re[k] + im[k] * im[k]).sqrt();
+        }
+        count += 1;
+        pos += hop;
+    }
+    if count > 0 {
+        let inv = 1.0 / count as f32;
+        for p in &mut profile {
+            *p *= inv;
+        }
+    }
+    profile
+}
+
+/// Applies 50%-overlap 64-pt STFT spectral subtraction noise reduction in-place to interleaved stereo PCM.
+/// If `noise_profile` is all zeros, automatically estimates a quiet noise floor from the buffer.
+pub fn apply_spectral_denoise_inplace(
+    buf: &mut [f32],
+    strength: f32,
+    noise_profile: &[f32; 32],
+) {
+    let strength = strength.clamp(0.0, 1.0);
+    let frames = buf.len() / 2;
+    if strength <= 0.01 || frames < 64 {
+        return;
+    }
+    const N: usize = 64;
+    const HOP: usize = 32;
+    let mut hann = [0.0_f32; N];
+    for (i, w) in hann.iter_mut().enumerate() {
+        *w = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / N as f32).cos());
+    }
+
+    // Use provided noise profile or auto-estimate a conservative 15th-percentile floor per bin
+    let mut floor = *noise_profile;
+    let has_profile = floor.iter().any(|&v| v > 1e-6);
+    if !has_profile {
+        let mut bin_mags: [Vec<f32>; 32] = std::array::from_fn(|_| Vec::new());
+        let mut re = [0.0_f32; N];
+        let mut im = [0.0_f32; N];
+        let mut pos = 0usize;
+        while pos + N <= frames {
+            for i in 0..N {
+                re[i] = 0.5 * (buf[(pos + i) * 2] + buf[(pos + i) * 2 + 1]) * hann[i];
+                im[i] = 0.0;
+            }
+            fft_radix2(&mut re, &mut im, false);
+            for k in 0..32 {
+                bin_mags[k].push((re[k] * re[k] + im[k] * im[k]).sqrt());
+            }
+            pos += HOP * 2;
+        }
+        for k in 0..32 {
+            if !bin_mags[k].is_empty() {
+                bin_mags[k].sort_by(|a, b| a.total_cmp(b));
+                let idx = ((bin_mags[k].len() as f32 * 0.15) as usize).min(bin_mags[k].len() - 1);
+                floor[k] = bin_mags[k][idx];
+            }
+        }
+    }
+
+    let alpha = 1.0 + strength * 2.4;
+    let beta = (1.0 - strength * 0.92).max(0.05);
+    let mut out = vec![0.0_f32; frames * 2];
+    let mut norm = vec![0.0_f32; frames];
+
+    for ch in 0..2 {
+        let mut re = [0.0_f32; N];
+        let mut im = [0.0_f32; N];
+        let mut pos = 0usize;
+        while pos + N <= frames {
+            for i in 0..N {
+                re[i] = buf[(pos + i) * 2 + ch] * hann[i];
+                im[i] = 0.0;
+            }
+            fft_radix2(&mut re, &mut im, false);
+            // Apply symmetric gain mask across positive & conjugate negative frequency bins
+            for k in 0..32 {
+                let mag = (re[k] * re[k] + im[k] * im[k]).sqrt();
+                let gain = if mag > 1e-7 {
+                    ((mag - alpha * floor[k]) / mag).clamp(beta, 1.0)
+                } else {
+                    beta
+                };
+                re[k] *= gain;
+                im[k] *= gain;
+                if k > 0 && k < 32 {
+                    let nk = N - k;
+                    re[nk] *= gain;
+                    im[nk] *= gain;
+                }
+            }
+            fft_radix2(&mut re, &mut im, true);
+            for i in 0..N {
+                out[(pos + i) * 2 + ch] += re[i] * hann[i];
+                if ch == 0 {
+                    norm[pos + i] += hann[i] * hann[i];
+                }
+            }
+            pos += HOP;
+        }
+    }
+
+    for i in 0..frames {
+        let w = norm[i];
+        if w > 1e-4 {
+            buf[i * 2] = out[i * 2] / w;
+            buf[i * 2 + 1] = out[i * 2 + 1] / w;
+        }
+    }
+}
+
+/// Computes `num_bars` log-frequency dB-scaled spectrum magnitudes (`0.0..=1.0`) from interleaved stereo PCM
+/// using a 512-pt Hann-windowed Radix-2 FFT.
+pub fn compute_fft_spectrum(samples: &[f32], sample_rate: u32, num_bars: usize) -> Vec<f32> {
+    let bars = num_bars.clamp(4, 128);
+    let mut result = vec![0.0_f32; bars];
+    const N: usize = 512;
+    let frames = samples.len() / 2;
+    if frames < 16 || sample_rate == 0 {
+        return result;
+    }
+    let mut re = [0.0_f32; N];
+    let mut im = [0.0_f32; N];
+    let copy_n = frames.min(N);
+    let start = frames - copy_n;
+    for i in 0..copy_n {
+        let w = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / copy_n as f32).cos());
+        let l = samples[(start + i) * 2];
+        let r = samples[(start + i) * 2 + 1];
+        re[i] = 0.5 * (l + r) * w;
+    }
+    fft_radix2(&mut re, &mut im, false);
+
+    let nyquist = (sample_rate as f32 * 0.5).max(1000.0);
+    let min_hz = 35.0_f32;
+    let max_hz = (nyquist * 0.92).min(18_000.0).max(min_hz * 2.0);
+    let log_ratio = (max_hz / min_hz).ln();
+    let hz_per_bin = sample_rate as f32 / N as f32;
+
+    for (b, slot) in result.iter_mut().enumerate() {
+        let f0 = min_hz * (log_ratio * (b as f32 / bars as f32)).exp();
+        let f1 = min_hz * (log_ratio * ((b + 1) as f32 / bars as f32)).exp();
+        let k0 = ((f0 / hz_per_bin).floor() as usize).clamp(1, N / 2 - 1);
+        let k1 = ((f1 / hz_per_bin).ceil() as usize).clamp(k0, N / 2 - 1);
+        let mut peak = 0.0_f32;
+        for k in k0..=k1 {
+            let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() / (N as f32 * 0.25);
+            if mag > peak {
+                peak = mag;
+            }
+        }
+        let db = 20.0 * peak.max(1e-5).log10(); // -100..0 dB
+        *slot = ((db + 64.0) / 64.0).clamp(0.0, 1.0);
+    }
+    result
 }

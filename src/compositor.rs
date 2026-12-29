@@ -1,9 +1,10 @@
 use crate::media::{downscale_rgba_frame, MediaCache, RgbaFrame};
 use crate::model::{
-    BlendMode, ChromaKeyFilter, Clip, ClipContent, ClipId, ClipMask, CropRect, DrawingProperties,
-    DrawingStroke, DrawingTool, Easing, GeneratorKind, GeneratorShapeKind, MaskShape,
-    MulticamClipData, Project, TextAlign, TextAnimationKind, TextProperties, Track, TrackKind,
-    Transform, TransitionKind, VisualizerStyle,
+    BlendMode, ChromaKeyFilter, Clip, ClipContent, ClipDropShadow, ClipId, ClipMask, CornerPin,
+    CropRect, DrawingProperties, DrawingStroke, DrawingTool, Easing, GeneratorKind,
+    GeneratorShapeKind, MaskShape, MulticamClipData, Project, ReframeTargetAspect,
+    StabilizationSample, TextAlign, TextAnimationKind, TextProperties, Track, TrackKind,
+    TrackMatteKind, Transform, TransitionKind, VideoStabilization, VisualizerStyle,
 };
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use std::collections::HashMap;
@@ -474,23 +475,183 @@ fn render_clip_onto(
     opts: RenderOptions,
     depth: usize,
 ) {
+    // Track Matte wrapper: render clip to isolated layer, modulate alpha by matte track, then composite
+    if clip.track_matte.is_active() && depth < 6 {
+        if let Some(matte_tid) = clip.track_matte.source_track_id {
+            if let Some(matte_track) = project.tracks.iter().find(|t| t.id == matte_tid) {
+                let mut clip_layer = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
+                let mut matte_layer = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
+                let mut unmatted_clip = clip.clone();
+                unmatted_clip.track_matte.kind = TrackMatteKind::None;
+                render_clip_onto(
+                    &mut clip_layer,
+                    project,
+                    cache,
+                    fonts,
+                    &unmatted_clip,
+                    timeline_time,
+                    out_w,
+                    out_h,
+                    opts,
+                    depth + 1,
+                );
+                render_tracks_onto(
+                    &mut matte_layer,
+                    std::slice::from_ref(matte_track),
+                    project,
+                    cache,
+                    fonts,
+                    timeline_time,
+                    out_w,
+                    out_h,
+                    opts,
+                    depth + 1,
+                );
+                apply_track_matte(&mut clip_layer, &matte_layer, clip.track_matte.kind);
+                composite_over_layer_mode(dst, &clip_layer, clip.blend_mode);
+                return;
+            }
+        }
+    }
+
+    // Shutter-angle Motion Blur: multi-sample sub-frame accumulation for animated clips
+    let has_motion = !clip.keyframes.is_empty() || clip.parent_clip_id.is_some();
+    if !opts.bypass_effects
+        && clip.motion_blur_shutter_deg > 1.0
+        && has_motion
+        && depth < 5
+    {
+        let samples = (clip.motion_blur_samples.clamp(2, 8)) as usize;
+        let shutter_sec =
+            (clip.motion_blur_shutter_deg.clamp(1.0, 360.0) as f64 / 360.0) / project.fps.max(1.0);
+        let mut accum_r = vec![0.0_f32; (out_w as usize) * (out_h as usize)];
+        let mut accum_g = vec![0.0_f32; (out_w as usize) * (out_h as usize)];
+        let mut accum_b = vec![0.0_f32; (out_w as usize) * (out_h as usize)];
+        let mut accum_a = vec![0.0_f32; (out_w as usize) * (out_h as usize)];
+        let mut no_blur = clip.clone();
+        no_blur.motion_blur_shutter_deg = 0.0;
+        for s in 0..samples {
+            let frac = (s as f64 / (samples - 1) as f64) - 0.5;
+            let sample_t = (timeline_time + frac * shutter_sec)
+                .clamp(clip.start_time, clip.end_time());
+            let mut sub = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
+            render_clip_single_sample(
+                &mut sub,
+                project,
+                cache,
+                fonts,
+                &no_blur,
+                sample_t,
+                out_w,
+                out_h,
+                opts,
+                depth + 1,
+            );
+            for (i, px) in sub.data.chunks_exact(4).enumerate() {
+                let a = px[3] as f32 / 255.0;
+                accum_r[i] += px[0] as f32 * a;
+                accum_g[i] += px[1] as f32 * a;
+                accum_b[i] += px[2] as f32 * a;
+                accum_a[i] += a;
+            }
+        }
+        let inv_n = 1.0 / samples as f32;
+        let mut blurred = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
+        for i in 0..accum_a.len() {
+            let avg_a = accum_a[i] * inv_n;
+            if avg_a > 1e-4 {
+                let inv_a = 1.0 / (accum_a[i].max(1e-5));
+                blurred.data[i * 4] = (accum_r[i] * inv_a).clamp(0.0, 255.0) as u8;
+                blurred.data[i * 4 + 1] = (accum_g[i] * inv_a).clamp(0.0, 255.0) as u8;
+                blurred.data[i * 4 + 2] = (accum_b[i] * inv_a).clamp(0.0, 255.0) as u8;
+                blurred.data[i * 4 + 3] = (avg_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        composite_over_layer_mode(dst, &blurred, clip.blend_mode);
+        return;
+    }
+
+    render_clip_single_sample(
+        dst,
+        project,
+        cache,
+        fonts,
+        clip,
+        timeline_time,
+        out_w,
+        out_h,
+        opts,
+        depth,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_clip_single_sample(
+    dst: &mut RgbaFrame,
+    project: &Project,
+    cache: &MediaCache,
+    fonts: &FontRegistry,
+    clip: &Clip,
+    timeline_time: f64,
+    out_w: u32,
+    out_h: u32,
+    opts: RenderOptions,
+    depth: usize,
+) {
     let local_time = (timeline_time - clip.start_time).clamp(0.0, clip.duration.max(0.0));
-    let transform = clip.evaluate_transform(clip.start_time + local_time);
+    let mut transform = if clip.parent_clip_id.is_some() {
+        project
+            .evaluate_world_transform(clip.id, clip.start_time + local_time)
+            .unwrap_or_else(|| clip.evaluate_transform(clip.start_time + local_time))
+    } else {
+        clip.evaluate_transform(clip.start_time + local_time)
+    };
+    let allow_fx = !opts.bypass_effects;
+    if allow_fx && clip.stabilization.is_active() {
+        let (sdx, sdy, srot, sscale) = clip.stabilization.evaluate_at(local_time);
+        transform.x += sdx;
+        transform.y += sdy;
+        transform.rotation_deg += srot;
+        transform.scale_x *= sscale;
+        transform.scale_y *= sscale;
+    }
     if transform.opacity <= 0.001 {
         return;
     }
     let eff_mask = clip.mask.evaluate_at(local_time);
-    let allow_fx = !opts.bypass_effects;
+    let corner_pin = if allow_fx && clip.corner_pin.is_active() {
+        Some(&clip.corner_pin)
+    } else {
+        None
+    };
+    let drop_shadow = if allow_fx && clip.drop_shadow.enabled {
+        Some(&clip.drop_shadow)
+    } else {
+        None
+    };
 
     match &clip.content {
         ClipContent::Video { asset_id, .. } | ClipContent::Image { asset_id } => {
             if let Some(asset) = project.get_asset(*asset_id) {
                 let source_time = clip.source_time_at(timeline_time, asset.duration);
-                let frame_opt = if clip.frame_blending && matches!(clip.content, ClipContent::Video { .. }) {
-                    cache.get_visual_frame_blended(asset, source_time, out_w, out_h, opts.use_proxy)
-                } else {
-                    cache.get_visual_frame_with_proxy(asset, source_time, out_w, out_h, opts.use_proxy)
-                };
+                let frame_opt =
+                    if clip.frame_blending && matches!(clip.content, ClipContent::Video { .. }) {
+                        cache.get_visual_frame_blended(
+                            asset,
+                            source_time,
+                            out_w,
+                            out_h,
+                            opts.use_proxy,
+                        )
+                    } else {
+                        cache.get_visual_frame_with_proxy(
+                            asset,
+                            source_time,
+                            out_w,
+                            out_h,
+                            opts.use_proxy,
+                        )
+                    };
                 if let Some(src) = frame_opt {
                     let has_chroma = allow_fx && clip.chroma_key.enabled;
                     let has_effects = allow_fx && clip.has_active_effects();
@@ -511,9 +672,27 @@ fn render_clip_onto(
                         if has_crop_mask {
                             processed = apply_crop_and_mask(&processed, &clip.crop, &eff_mask);
                         }
-                        composite_transformed_frame(dst, &processed, &transform, clip.blend_mode);
+                        composite_clip_surface(
+                            dst,
+                            &processed,
+                            &transform,
+                            clip.anchor,
+                            corner_pin,
+                            drop_shadow,
+                            clip.blend_mode,
+                            true,
+                        );
                     } else {
-                        composite_transformed_frame(dst, &src, &transform, clip.blend_mode);
+                        composite_clip_surface(
+                            dst,
+                            &src,
+                            &transform,
+                            clip.anchor,
+                            corner_pin,
+                            drop_shadow,
+                            clip.blend_mode,
+                            true,
+                        );
                     }
                 }
             }
@@ -537,14 +716,26 @@ fn render_clip_onto(
                 if clip.crop.is_active() || eff_mask.is_active() {
                     text_frame = apply_crop_and_mask(&text_frame, &clip.crop, &eff_mask);
                 }
-                composite_text_or_overlay(dst, &text_frame, &eff_transform, clip.blend_mode);
+                composite_clip_surface(
+                    dst,
+                    &text_frame,
+                    &eff_transform,
+                    clip.anchor,
+                    corner_pin,
+                    drop_shadow,
+                    clip.blend_mode,
+                    false,
+                );
             }
         }
         ClipContent::Drawing(props) => {
             let needs_layer = (allow_fx && clip.has_active_effects())
                 || clip.crop.is_active()
                 || eff_mask.is_active()
-                || clip.blend_mode != BlendMode::Normal;
+                || clip.blend_mode != BlendMode::Normal
+                || corner_pin.is_some()
+                || drop_shadow.is_some()
+                || clip.parent_clip_id.is_some();
             if needs_layer {
                 let mut draw_layer = RgbaFrame::new(out_w, out_h, [0, 0, 0, 0]);
                 rasterize_drawing(
@@ -560,7 +751,20 @@ fn render_clip_onto(
                 if clip.crop.is_active() || eff_mask.is_active() {
                     draw_layer = apply_crop_and_mask(&draw_layer, &clip.crop, &eff_mask);
                 }
-                composite_over_layer_mode(dst, &draw_layer, clip.blend_mode);
+                if corner_pin.is_some() || drop_shadow.is_some() || clip.parent_clip_id.is_some() {
+                    composite_clip_surface(
+                        dst,
+                        &draw_layer,
+                        &transform,
+                        clip.anchor,
+                        corner_pin,
+                        drop_shadow,
+                        clip.blend_mode,
+                        true,
+                    );
+                } else {
+                    composite_over_layer_mode(dst, &draw_layer, clip.blend_mode);
+                }
             } else {
                 rasterize_drawing(dst, props, local_time, clip.duration, transform.opacity);
             }
@@ -589,7 +793,16 @@ fn render_clip_onto(
             if clip.crop.is_active() || eff_mask.is_active() {
                 nested_canvas = apply_crop_and_mask(&nested_canvas, &clip.crop, &eff_mask);
             }
-            composite_transformed_frame(dst, &nested_canvas, &transform, clip.blend_mode);
+            composite_clip_surface(
+                dst,
+                &nested_canvas,
+                &transform,
+                clip.anchor,
+                corner_pin,
+                drop_shadow,
+                clip.blend_mode,
+                true,
+            );
         }
         ClipContent::Generator(gen_kind) => {
             let mut gen_frame = rasterize_generator(
@@ -611,7 +824,16 @@ fn render_clip_onto(
             if clip.crop.is_active() || eff_mask.is_active() {
                 gen_frame = apply_crop_and_mask(&gen_frame, &clip.crop, &eff_mask);
             }
-            composite_transformed_frame(dst, &gen_frame, &transform, clip.blend_mode);
+            composite_clip_surface(
+                dst,
+                &gen_frame,
+                &transform,
+                clip.anchor,
+                corner_pin,
+                drop_shadow,
+                clip.blend_mode,
+                true,
+            );
         }
         ClipContent::Multicam(mc_data) => {
             if let Some(mut mc_frame) = render_multicam_frame(
@@ -635,10 +857,346 @@ fn render_clip_onto(
                 if clip.crop.is_active() || eff_mask.is_active() {
                     mc_frame = apply_crop_and_mask(&mc_frame, &clip.crop, &eff_mask);
                 }
-                composite_transformed_frame(dst, &mc_frame, &transform, clip.blend_mode);
+                composite_clip_surface(
+                    dst,
+                    &mc_frame,
+                    &transform,
+                    clip.anchor,
+                    corner_pin,
+                    drop_shadow,
+                    clip.blend_mode,
+                    true,
+                );
             }
         }
         ClipContent::Adjustment | ClipContent::Audio { .. } => {}
+    }
+}
+
+/// Applies an Alpha or Luma Track Matte (optionally inverted) from `matte` onto `layer`'s alpha channel.
+pub fn apply_track_matte(layer: &mut RgbaFrame, matte: &RgbaFrame, kind: TrackMatteKind) {
+    if kind == TrackMatteKind::None || layer.width != matte.width || layer.height != matte.height {
+        return;
+    }
+    for (lpx, mpx) in layer
+        .data
+        .chunks_exact_mut(4)
+        .zip(matte.data.chunks_exact(4))
+    {
+        if lpx[3] == 0 {
+            continue;
+        }
+        let m_val = match kind {
+            TrackMatteKind::None => 1.0,
+            TrackMatteKind::Alpha => mpx[3] as f32 / 255.0,
+            TrackMatteKind::AlphaInverted => 1.0 - (mpx[3] as f32 / 255.0),
+            TrackMatteKind::Luma => {
+                let luma = (0.299 * mpx[0] as f32 + 0.587 * mpx[1] as f32 + 0.114 * mpx[2] as f32)
+                    / 255.0;
+                luma * (mpx[3] as f32 / 255.0)
+            }
+            TrackMatteKind::LumaInverted => {
+                let luma = (0.299 * mpx[0] as f32 + 0.587 * mpx[1] as f32 + 0.114 * mpx[2] as f32)
+                    / 255.0;
+                1.0 - luma * (mpx[3] as f32 / 255.0)
+            }
+        };
+        lpx[3] = (lpx[3] as f32 * m_val.clamp(0.0, 1.0)).round() as u8;
+    }
+}
+
+/// Unified clip surface compositor supporting anchor pivot, 3D corner-pin homography, and drop shadow.
+#[allow(clippy::too_many_arguments)]
+fn composite_clip_surface(
+    dst: &mut RgbaFrame,
+    src: &RgbaFrame,
+    tr: &Transform,
+    anchor: [f32; 2],
+    corner_pin: Option<&CornerPin>,
+    drop_shadow: Option<&ClipDropShadow>,
+    mode: BlendMode,
+    fit_to_canvas: bool,
+) {
+    if src.width == 0 || src.height == 0 || tr.scale_x.abs() < 1e-4 || tr.scale_y.abs() < 1e-4 {
+        return;
+    }
+    let dw = dst.width as f32;
+    let dh = dst.height as f32;
+    let sw = src.width as f32;
+    let sh = src.height as f32;
+    let (draw_w, draw_h) = if fit_to_canvas {
+        let fit = (dw / sw).min(dh / sh);
+        (sw * fit * tr.scale_x.abs(), sh * fit * tr.scale_y.abs())
+    } else {
+        (sw * tr.scale_x.abs(), sh * tr.scale_y.abs())
+    };
+    if draw_w < 1.0 || draw_h < 1.0 {
+        return;
+    }
+
+    // Apply custom anchor/pivot offset: shifting pivot shifts the rendered center after rotation
+    let ax = (anchor[0] - 0.5) * draw_w;
+    let ay = (anchor[1] - 0.5) * draw_h;
+    let rad = tr.rotation_deg.to_radians();
+    let (sr, cr) = rad.sin_cos();
+    let cx = tr.x * dw - (ax * cr - ay * sr);
+    let cy = tr.y * dh - (ax * sr + ay * cr);
+
+    // Optional drop shadow rendered behind the clip surface
+    if let Some(shd) = drop_shadow {
+        if shd.opacity > 0.01 {
+            let mut shadow_layer = RgbaFrame::new(dst.width, dst.height, [0, 0, 0, 0]);
+            let sh_tr = Transform {
+                x: tr.x + shd.offset_x,
+                y: tr.y + shd.offset_y,
+                ..*tr
+            };
+            let sh_cx = sh_tr.x * dw - (ax * cr - ay * sr);
+            let sh_cy = sh_tr.y * dh - (ax * sr + ay * cr);
+            if let Some(cp) = corner_pin {
+                blit_corner_pin(
+                    &mut shadow_layer,
+                    src,
+                    sh_cx,
+                    sh_cy,
+                    draw_w,
+                    draw_h,
+                    tr.rotation_deg,
+                    tr.opacity * shd.opacity,
+                    cp,
+                    BlendMode::Normal,
+                );
+            } else {
+                blit_transformed_mode(
+                    &mut shadow_layer,
+                    src,
+                    sh_cx,
+                    sh_cy,
+                    draw_w,
+                    draw_h,
+                    tr.rotation_deg,
+                    tr.opacity * shd.opacity,
+                    BlendMode::Normal,
+                );
+            }
+            // Tint silhouette to shadow color
+            let sc = shd.color;
+            let sa_scale = sc[3] as f32 / 255.0;
+            for px in shadow_layer.data.chunks_exact_mut(4) {
+                if px[3] > 0 {
+                    px[0] = sc[0];
+                    px[1] = sc[1];
+                    px[2] = sc[2];
+                    px[3] = (px[3] as f32 * sa_scale).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            let blur_r = ((shd.blur_px * (dh / 1080.0)).round() as usize).clamp(0, 24);
+            if blur_r >= 1 {
+                box_blur_alpha_rgba(&mut shadow_layer, blur_r);
+            }
+            composite_over_layer_mode(dst, &shadow_layer, BlendMode::Normal);
+        }
+    }
+
+    if let Some(cp) = corner_pin {
+        blit_corner_pin(
+            dst,
+            src,
+            cx,
+            cy,
+            draw_w,
+            draw_h,
+            tr.rotation_deg,
+            tr.opacity,
+            cp,
+            mode,
+        );
+    } else {
+        blit_transformed_mode(dst, src, cx, cy, draw_w, draw_h, tr.rotation_deg, tr.opacity, mode);
+    }
+}
+
+/// Fast separable box blur on RGBA premultiplied-alpha buffer (used for drop shadows).
+fn box_blur_alpha_rgba(frame: &mut RgbaFrame, radius: usize) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w < 2 || h < 2 || radius == 0 {
+        return;
+    }
+    let r = radius.min(w.min(h) / 2).max(1);
+    let win = (2 * r + 1) as f32;
+    let mut tmp = vec![0u8; frame.data.len()];
+    // Horizontal pass (only alpha needs blurring since RGB is uniform shadow color)
+    for y in 0..h {
+        let row = y * w * 4;
+        let mut sum_a = 0.0_f32;
+        for dx in -(r as isize)..=(r as isize) {
+            let sx = dx.clamp(0, (w - 1) as isize) as usize;
+            sum_a += frame.data[row + sx * 4 + 3] as f32;
+        }
+        for x in 0..w {
+            let idx = row + x * 4;
+            tmp[idx] = frame.data[idx];
+            tmp[idx + 1] = frame.data[idx + 1];
+            tmp[idx + 2] = frame.data[idx + 2];
+            tmp[idx + 3] = (sum_a / win).round().clamp(0.0, 255.0) as u8;
+            let add_x = (x + r + 1).min(w - 1);
+            let sub_x = x.saturating_sub(r);
+            sum_a += frame.data[row + add_x * 4 + 3] as f32
+                - frame.data[row + sub_x * 4 + 3] as f32;
+        }
+    }
+    // Vertical pass
+    for x in 0..w {
+        let mut sum_a = 0.0_f32;
+        for dy in -(r as isize)..=(r as isize) {
+            let sy = dy.clamp(0, (h - 1) as isize) as usize;
+            sum_a += tmp[(sy * w + x) * 4 + 3] as f32;
+        }
+        for y in 0..h {
+            let idx = (y * w + x) * 4;
+            frame.data[idx + 3] = (sum_a / win).round().clamp(0.0, 255.0) as u8;
+            let add_y = (y + r + 1).min(h - 1);
+            let sub_y = y.saturating_sub(r);
+            sum_a += tmp[(add_y * w + x) * 4 + 3] as f32
+                - tmp[(sub_y * w + x) * 4 + 3] as f32;
+        }
+    }
+}
+
+/// Solves a 3x3 projective homography mapping `src_pts` (`[TL, TR, BR, BL]`) to `dst_pts`.
+/// Returns row-major 3x3 matrix `[h0..h8]` with `h8 = 1.0`, or `None` if degenerate.
+pub fn solve_homography_3x3(src: [[f32; 2]; 4], dst: [[f32; 2]; 4]) -> Option<[f32; 9]> {
+    // 8x8 linear system A * h = b solved via Gaussian elimination with partial pivoting
+    let mut a = [[0.0_f64; 9]; 8];
+    for i in 0..4 {
+        let (x, y) = (src[i][0] as f64, src[i][1] as f64);
+        let (u, v) = (dst[i][0] as f64, dst[i][1] as f64);
+        a[2 * i] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u];
+        a[2 * i + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v];
+    }
+    for col in 0..8 {
+        let mut pivot = col;
+        let mut best = a[col][col].abs();
+        for row in (col + 1)..8 {
+            if a[row][col].abs() > best {
+                best = a[row][col].abs();
+                pivot = row;
+            }
+        }
+        if best < 1e-10 {
+            return None;
+        }
+        a.swap(col, pivot);
+        let diag = a[col][col];
+        for c in col..9 {
+            a[col][c] /= diag;
+        }
+        for row in 0..8 {
+            if row != col {
+                let factor = a[row][col];
+                for c in col..9 {
+                    a[row][c] -= factor * a[col][c];
+                }
+            }
+        }
+    }
+    Some([
+        a[0][8] as f32,
+        a[1][8] as f32,
+        a[2][8] as f32,
+        a[3][8] as f32,
+        a[4][8] as f32,
+        a[5][8] as f32,
+        a[6][8] as f32,
+        a[7][8] as f32,
+        1.0,
+    ])
+}
+
+/// Blits `src` onto `dst` using 4-point projective Corner Pin + 3D pitch/yaw homography.
+#[allow(clippy::too_many_arguments)]
+fn blit_corner_pin(
+    dst: &mut RgbaFrame,
+    src: &RgbaFrame,
+    cx: f32,
+    cy: f32,
+    draw_w: f32,
+    draw_h: f32,
+    rotation_deg: f32,
+    opacity: f32,
+    cp: &CornerPin,
+    mode: BlendMode,
+) {
+    let quad_norm = cp.effective_quad();
+    let rad = rotation_deg.to_radians();
+    let (sr, cr) = rad.sin_cos();
+    let mut dst_pts = [[0.0_f32; 2]; 4];
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for i in 0..4 {
+        let lx = (quad_norm[i][0] - 0.5) * draw_w;
+        let ly = (quad_norm[i][1] - 0.5) * draw_h;
+        let px = cx + lx * cr - ly * sr;
+        let py = cy + lx * sr + ly * cr;
+        dst_pts[i] = [px, py];
+        min_x = min_x.min(px);
+        max_x = max_x.max(px);
+        min_y = min_y.min(py);
+        max_y = max_y.max(py);
+    }
+    let unit = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    // Inverse homography: destination canvas pixel -> source normalized UV [0..1]
+    let Some(h) = solve_homography_3x3(dst_pts, unit) else {
+        return;
+    };
+    let x0 = (min_x.floor() as i32).max(0) as u32;
+    let y0 = (min_y.floor() as i32).max(0) as u32;
+    let x1 = (max_x.ceil() as i32).min(dst.width as i32) as u32;
+    let y1 = (max_y.ceil() as i32).min(dst.height as i32) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let opacity = opacity.clamp(0.0, 1.0);
+    let sw_f = src.width as f32;
+    let sh_f = src.height as f32;
+    let sw_i = src.width as i32;
+    let sh_i = src.height as i32;
+    let dst_w = dst.width as usize;
+
+    for py in y0..y1 {
+        let y = py as f32 + 0.5;
+        let row = py as usize * dst_w;
+        for px in x0..x1 {
+            let x = px as f32 + 0.5;
+            let denom = h[6] * x + h[7] * y + h[8];
+            if denom.abs() < 1e-6 {
+                continue;
+            }
+            let u = (h[0] * x + h[1] * y + h[2]) / denom;
+            let v = (h[3] * x + h[4] * y + h[5]) / denom;
+            if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
+                continue;
+            }
+            let sx = u * sw_f - 0.5;
+            let sy = v * sh_f - 0.5;
+            let sample = sample_bilinear(src, sx, sy, sw_i, sh_i);
+            let sa = (sample[3] as f32 / 255.0) * opacity;
+            if sa <= 0.001 {
+                continue;
+            }
+            let idx = (row + px as usize) * 4;
+            blend_pixel_mode(
+                &mut dst.data[idx..idx + 4],
+                sample[0],
+                sample[1],
+                sample[2],
+                sa,
+                mode,
+            );
+        }
     }
 }
 
@@ -1348,6 +1906,7 @@ fn compositor_thread_count(row_count: usize) -> usize {
 }
 
 /// Composites `src` onto `dst` using aspect-preserving fit-to-canvas base size + Transform (x, y, scale, rotation, opacity) + BlendMode.
+#[allow(dead_code)]
 fn composite_transformed_frame(
     dst: &mut RgbaFrame,
     src: &RgbaFrame,
@@ -1387,6 +1946,7 @@ fn composite_transformed_frame(
 }
 
 /// Composites a pre-sized text buffer (whose pixel size is already proportional to canvas) at `tr`.
+#[allow(dead_code)]
 fn composite_text_or_overlay(
     dst: &mut RgbaFrame,
     src: &RgbaFrame,
@@ -2966,4 +3526,410 @@ pub fn apply_tracked_path_to_clip(
     }
     clip.smooth_keyframes(1);
     clip.keyframes.len()
+}
+
+// ---------------------------------------------------------------------------
+// Item 31: Pure-Rust Camera-Shake Video Stabilization Analyzer
+// ---------------------------------------------------------------------------
+
+/// Analyzes frame-to-frame camera shake on `clip_id` using a 3x3 grid of SAD motion blocks,
+/// smooths the cumulative camera trajectory with a Gaussian filter, and computes automatic
+/// border-hiding zoom crop factors.
+pub fn analyze_video_stabilization(
+    project: &Project,
+    cache: &MediaCache,
+    clip_id: ClipId,
+    smoothness: f32,
+    max_zoom: f32,
+    step_fps: f64,
+) -> VideoStabilization {
+    let smoothness = smoothness.clamp(0.05, 1.0);
+    let max_zoom = max_zoom.clamp(1.0, 1.5);
+    let Some((_, clip)) = project.find_clip(clip_id) else {
+        return VideoStabilization::default();
+    };
+    let asset_id = match &clip.content {
+        ClipContent::Video { asset_id, .. } => *asset_id,
+        _ => return VideoStabilization::default(),
+    };
+    let Some(asset) = project.get_asset(asset_id) else {
+        return VideoStabilization::default();
+    };
+
+    let tw = 240u32;
+    let th = 136u32;
+    let fps = step_fps.clamp(4.0, 24.0);
+    let n_steps = ((clip.duration * fps).ceil() as usize).clamp(2, 480);
+
+    let frame_luma = |f: &RgbaFrame| -> Vec<u8> {
+        let small = downscale_rgba_frame(f, tw, th);
+        small
+            .data
+            .chunks_exact(4)
+            .map(|p| ((77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32) >> 8) as u8)
+            .collect()
+    };
+
+    let mut times = Vec::with_capacity(n_steps);
+    let mut raw_x = vec![0.0_f32; n_steps];
+    let mut raw_y = vec![0.0_f32; n_steps];
+    let mut raw_rot = vec![0.0_f32; n_steps];
+
+    let mut prev_luma: Option<Vec<u8>> = None;
+    let anchors = [
+        (tw as i32 / 4, th as i32 / 4),
+        (tw as i32 / 2, th as i32 / 4),
+        (3 * tw as i32 / 4, th as i32 / 4),
+        (tw as i32 / 4, th as i32 / 2),
+        (tw as i32 / 2, th as i32 / 2),
+        (3 * tw as i32 / 4, th as i32 / 2),
+        (tw as i32 / 4, 3 * th as i32 / 4),
+        (tw as i32 / 2, 3 * th as i32 / 4),
+        (3 * tw as i32 / 4, 3 * th as i32 / 4),
+    ];
+    let patch_r = 8i32;
+    let search_r = 12i32;
+
+    for step in 0..n_steps {
+        let local_t = (step as f64 / fps).min(clip.duration);
+        times.push(local_t);
+        let src_t = clip.source_time_at(clip.start_time + local_t, asset.duration);
+        let Some(frame) = cache.get_visual_frame_with_proxy(asset, src_t, tw, th, false) else {
+            if step > 0 {
+                raw_x[step] = raw_x[step - 1];
+                raw_y[step] = raw_y[step - 1];
+                raw_rot[step] = raw_rot[step - 1];
+            }
+            continue;
+        };
+        let cur = frame_luma(&frame);
+        if let Some(prev) = &prev_luma {
+            let mut dxs = Vec::with_capacity(anchors.len());
+            let mut dys = Vec::with_capacity(anchors.len());
+            let mut rots = Vec::with_capacity(anchors.len());
+            let cx0 = tw as f32 * 0.5;
+            let cy0 = th as f32 * 0.5;
+
+            for &(ax, ay) in &anchors {
+                let mut best_dx = 0i32;
+                let mut best_dy = 0i32;
+                let mut best_sad = u32::MAX;
+                for dy in (-search_r..=search_r).step_by(2) {
+                    for dx in (-search_r..=search_r).step_by(2) {
+                        let mut sad = 0u32;
+                        for py in (-patch_r..=patch_r).step_by(2) {
+                            let y0 = (ay + py).clamp(0, th as i32 - 1) as usize;
+                            let y1 = (ay + py + dy).clamp(0, th as i32 - 1) as usize;
+                            let r0 = y0 * tw as usize;
+                            let r1 = y1 * tw as usize;
+                            for px in (-patch_r..=patch_r).step_by(2) {
+                                let x0 = (ax + px).clamp(0, tw as i32 - 1) as usize;
+                                let x1 = (ax + px + dx).clamp(0, tw as i32 - 1) as usize;
+                                sad += prev[r0 + x0].abs_diff(cur[r1 + x1]) as u32;
+                            }
+                        }
+                        if sad < best_sad {
+                            best_sad = sad;
+                            best_dx = dx;
+                            best_dy = dy;
+                        }
+                    }
+                }
+                let ndx = best_dx as f32 / tw as f32;
+                let ndy = best_dy as f32 / th as f32;
+                dxs.push(ndx);
+                dys.push(ndy);
+                // Estimate local angular motion around frame center
+                let rx = ax as f32 - cx0;
+                let ry = ay as f32 - cy0;
+                let r2 = rx * rx + ry * ry;
+                if r2 > 100.0 {
+                    let dtheta = ((rx * best_dy as f32 - ry * best_dx as f32) / r2).to_degrees();
+                    rots.push(dtheta.clamp(-3.0, 3.0));
+                }
+            }
+            dxs.sort_by(|a, b| a.total_cmp(b));
+            dys.sort_by(|a, b| a.total_cmp(b));
+            rots.sort_by(|a, b| a.total_cmp(b));
+            let med_dx = dxs[dxs.len() / 2];
+            let med_dy = dys[dys.len() / 2];
+            let med_rot = if rots.is_empty() {
+                0.0
+            } else {
+                rots[rots.len() / 2]
+            };
+            raw_x[step] = raw_x[step - 1] + med_dx;
+            raw_y[step] = raw_y[step - 1] + med_dy;
+            raw_rot[step] = raw_rot[step - 1] + med_rot;
+        }
+        prev_luma = Some(cur);
+    }
+
+    // Gaussian trajectory smoothing
+    let radius = ((smoothness * 14.0).round() as usize).clamp(1, 20);
+    let sigma = (radius as f32 * 0.5).max(0.8);
+    let smooth_series = |src: &[f32]| -> Vec<f32> {
+        let mut out = vec![0.0_f32; src.len()];
+        for i in 0..src.len() {
+            let mut sum = 0.0_f32;
+            let mut wsum = 0.0_f32;
+            let lo = i.saturating_sub(radius);
+            let hi = (i + radius).min(src.len() - 1);
+            for (j, &val) in src.iter().enumerate().take(hi + 1).skip(lo) {
+                let d = (j as f32 - i as f32) / sigma;
+                let w = (-0.5 * d * d).exp();
+                sum += val * w;
+                wsum += w;
+            }
+            out[i] = if wsum > 1e-6 { sum / wsum } else { src[i] };
+        }
+        out
+    };
+
+    let sx = smooth_series(&raw_x);
+    let sy = smooth_series(&raw_y);
+    let sr = smooth_series(&raw_rot);
+
+    // Compute maximum compensation to determine uniform border-hiding auto-zoom
+    let mut max_shift = 0.0_f32;
+    let mut max_rot = 0.0_f32;
+    let mut comp = Vec::with_capacity(n_steps);
+    for i in 0..n_steps {
+        let cdx = (sx[i] - raw_x[i]).clamp(-0.18, 0.18);
+        let cdy = (sy[i] - raw_y[i]).clamp(-0.18, 0.18);
+        let crot = (sr[i] - raw_rot[i]).clamp(-8.0, 8.0);
+        max_shift = max_shift.max(cdx.abs()).max(cdy.abs());
+        max_rot = max_rot.max(crot.abs());
+        comp.push((times[i], cdx, cdy, crot));
+    }
+    let rot_margin = max_rot.to_radians().sin().abs() * 0.5;
+    let needed_scale = (1.0 + 2.0 * (max_shift + rot_margin)).clamp(1.0, max_zoom);
+
+    let samples = comp
+        .into_iter()
+        .map(|(time_offset, dx, dy, rotation_deg)| StabilizationSample {
+            time_offset,
+            dx,
+            dy,
+            rotation_deg,
+            scale: needed_scale,
+        })
+        .collect();
+
+    VideoStabilization {
+        enabled: true,
+        smoothness,
+        max_zoom,
+        samples,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Item 39: Smart Auto-Reframe Analyzer (16:9 -> 9:16 / 1:1 / 4:5)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct ReframeConfig {
+    pub target_aspect: ReframeTargetAspect,
+    pub step_fps: f64,
+    pub smoothing_window: usize,
+}
+
+impl Default for ReframeConfig {
+    fn default() -> Self {
+        Self {
+            target_aspect: ReframeTargetAspect::Portrait9x16,
+            step_fps: 6.0,
+            smoothing_window: 5,
+        }
+    }
+}
+
+/// Analyzes per-frame visual saliency (edge + inter-frame motion energy) to locate the active
+/// subject centroid `[cx, cy]` in normalized `[0..1]` source space across `clip_id`.
+pub fn analyze_reframe_path(
+    project: &Project,
+    cache: &MediaCache,
+    clip_id: ClipId,
+    config: ReframeConfig,
+) -> Vec<(f64, [f32; 2])> {
+    let Some((_, clip)) = project.find_clip(clip_id) else {
+        return Vec::new();
+    };
+    let asset_id = match &clip.content {
+        ClipContent::Video { asset_id, .. } | ClipContent::Image { asset_id } => *asset_id,
+        _ => return Vec::new(),
+    };
+    let Some(asset) = project.get_asset(asset_id) else {
+        return Vec::new();
+    };
+
+    let tw = 160u32;
+    let th = 90u32;
+    let fps = config.step_fps.clamp(2.0, 20.0);
+    let n_steps = ((clip.duration * fps).ceil() as usize).clamp(2, 360);
+    let mut prev_luma: Option<Vec<u8>> = None;
+    let mut raw_samples = Vec::with_capacity(n_steps);
+
+    for step in 0..n_steps {
+        let local_t = (step as f64 / fps).min(clip.duration);
+        let src_t = clip.source_time_at(clip.start_time + local_t, asset.duration);
+        let Some(frame) = cache.get_visual_frame_with_proxy(asset, src_t, tw, th, false) else {
+            raw_samples.push((local_t, [0.5, 0.5]));
+            continue;
+        };
+        let small = downscale_rgba_frame(&frame, tw, th);
+        let luma: Vec<u8> = small
+            .data
+            .chunks_exact(4)
+            .map(|p| ((77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32) >> 8) as u8)
+            .collect();
+
+        let mut wx = 0.0_f64;
+        let mut wy = 0.0_f64;
+        let mut wsum = 0.0_f64;
+        let w = tw as usize;
+        let h = th as usize;
+        for y in 1..(h - 1) {
+            let row = y * w;
+            for x in 1..(w - 1) {
+                let gx = (luma[row + x + 1] as i32 - luma[row + x - 1] as i32).abs() as f64;
+                let gy = (luma[row + w + x] as i32 - luma[row - w + x] as i32).abs() as f64;
+                let edge = gx + gy;
+                let motion = prev_luma
+                    .as_ref()
+                    .map(|p| luma[row + x].abs_diff(p[row + x]) as f64 * 2.5)
+                    .unwrap_or(0.0);
+                // Gentle center prior prevents sudden jumps on uniform backgrounds
+                let nx = (x as f64 + 0.5) / w as f64;
+                let ny = (y as f64 + 0.5) / h as f64;
+                let center_prior = 1.0 - 0.35 * ((nx - 0.5).abs() + (ny - 0.5).abs());
+                let weight = (edge + motion) * center_prior;
+                if weight > 8.0 {
+                    wx += nx * weight;
+                    wy += ny * weight;
+                    wsum += weight;
+                }
+            }
+        }
+        let cx = if wsum > 1.0 {
+            (wx / wsum).clamp(0.15, 0.85) as f32
+        } else {
+            0.5
+        };
+        let cy = if wsum > 1.0 {
+            (wy / wsum).clamp(0.20, 0.80) as f32
+        } else {
+            0.5
+        };
+        raw_samples.push((local_t, [cx, cy]));
+        prev_luma = Some(luma);
+    }
+
+    // Moving-average smoothing to keep camera pans silky-smooth
+    let half = config.smoothing_window.clamp(1, 15);
+    let mut smoothed = Vec::with_capacity(raw_samples.len());
+    for i in 0..raw_samples.len() {
+        let lo = i.saturating_sub(half);
+        let hi = (i + half).min(raw_samples.len() - 1);
+        let count = (hi - lo + 1) as f32;
+        let mut sx = 0.0_f32;
+        let mut sy = 0.0_f32;
+        for &(_, p) in &raw_samples[lo..=hi] {
+            sx += p[0];
+            sy += p[1];
+        }
+        smoothed.push((raw_samples[i].0, [sx / count, sy / count]));
+    }
+    smoothed
+}
+
+/// Applies analyzed Auto-Reframe centroids onto `clip_id` as cover-scaled pan keyframes for `target_aspect`.
+pub fn apply_auto_reframe_to_clip(
+    project: &mut Project,
+    cache: &MediaCache,
+    clip_id: ClipId,
+    config: ReframeConfig,
+) -> usize {
+    let samples = analyze_reframe_path(project, cache, clip_id, config);
+    if samples.is_empty() {
+        return 0;
+    }
+    let (target_w, target_h) = config.target_aspect.dimensions();
+    let target_ar = target_w as f32 / target_h as f32;
+
+    let asset_ar = project
+        .find_clip(clip_id)
+        .and_then(|(_, c)| match &c.content {
+            ClipContent::Video { asset_id, .. } | ClipContent::Image { asset_id } => {
+                project.get_asset(*asset_id)
+            }
+            _ => None,
+        })
+        .map(|a| a.width.max(1) as f32 / a.height.max(1) as f32)
+        .unwrap_or(16.0 / 9.0);
+
+    // Cover-fill scale so the source fills the target aspect ratio without black bars
+    let cover_scale = if asset_ar > target_ar {
+        asset_ar / target_ar
+    } else {
+        target_ar / asset_ar
+    };
+    let max_pan_x = ((cover_scale - 1.0) * 0.5).max(0.0);
+    let max_pan_y = ((cover_scale - 1.0) * 0.5).max(0.0);
+
+    let Some((_, clip)) = project.find_clip_mut(clip_id) else {
+        return 0;
+    };
+    clip.keyframes.clear();
+    let base = clip.transform;
+    for (local_t, [cx, cy]) in samples {
+        let mut tr = base;
+        tr.scale_x = cover_scale;
+        tr.scale_y = cover_scale;
+        // Shift source opposite to subject offset so subject lands at canvas center (0.5, 0.5)
+        if asset_ar >= target_ar {
+            let desired_x = 0.5 + (0.5 - cx) * cover_scale;
+            tr.x = desired_x.clamp(0.5 - max_pan_x, 0.5 + max_pan_x);
+            tr.y = 0.5;
+        } else {
+            let desired_y = 0.5 + (0.5 - cy) * cover_scale;
+            tr.x = 0.5;
+            tr.y = desired_y.clamp(0.5 - max_pan_y, 0.5 + max_pan_y);
+        }
+        clip.upsert_keyframe(local_t, tr, Easing::EaseInOut);
+    }
+    if let Some(first) = clip.keyframes.first() {
+        clip.transform = first.transform;
+    }
+    clip.keyframes.len()
+}
+
+/// Switches `project` resolution to `target_aspect` and auto-reframes all video/image clips on the timeline.
+pub fn auto_reframe_project_to_aspect(
+    project: &mut Project,
+    cache: &MediaCache,
+    target_aspect: ReframeTargetAspect,
+) -> usize {
+    let (tw, th) = target_aspect.dimensions();
+    project.width = tw;
+    project.height = th;
+    let clip_ids: Vec<ClipId> = project
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter())
+        .filter(|c| matches!(c.content, ClipContent::Video { .. } | ClipContent::Image { .. }))
+        .map(|c| c.id)
+        .collect();
+    let cfg = ReframeConfig {
+        target_aspect,
+        ..ReframeConfig::default()
+    };
+    let mut reframed = 0usize;
+    for cid in clip_ids {
+        if apply_auto_reframe_to_clip(project, cache, cid, cfg) > 0 {
+            reframed += 1;
+        }
+    }
+    reframed
 }

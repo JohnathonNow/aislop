@@ -4,10 +4,17 @@ pub mod preview;
 pub mod timeline;
 
 use crate::audio::{
-    compute_per_track_levels, estimate_audio_sync_offset, LiveAudioPlayer, VoiceoverRecorder,
+    compute_fft_spectrum, compute_per_track_levels, estimate_audio_sync_offset, mix_audio_range,
+    LiveAudioPlayer, VoiceoverRecorder,
 };
 use crate::compositor::{
-    composite_ab_split, render_frame_with_options, FontRegistry, RenderOptions,
+    auto_reframe_project_to_aspect, composite_ab_split, render_frame_with_options, FontRegistry,
+    RenderOptions,
+};
+use crate::gpu_compositor::{GpuCompositor, GpuGradeUniforms};
+use crate::interchange::{
+    export_chapters_youtube, export_edl, export_fcpxml, export_ffmpeg_chapters_metadata,
+    import_edl, import_fcpxml,
 };
 use crate::effects::{compute_video_scopes, VideoScopes};
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,8 +32,9 @@ use crate::model::{
     ClipId, ClipMask, ClipTransition, CropRect, DrawingProperties, DrawingStroke, DrawingTool,
     Easing, EffectPreset, ExportDeliveryPreset, ExportFormat, ExportSettings, GeneratorKind,
     MediaKind, MotionGraphicTemplate, MotionKeyframe, Project, ProjectTemplate,
-    ProjectTemplateKind, RateControlMode, ResolutionPreset, SceneGroupId, TextProperties, TrackId,
-    TrackKind, Transform, TransitionKind, UndoHistory, VideoEffect, VideoEffectKind,
+    ProjectTemplateKind, RateControlMode, ReframeTargetAspect, ResolutionPreset, SceneGroupId,
+    TextProperties, TrackId, TrackKind, Transform, TransitionKind, UndoHistory, VideoEffect,
+    VideoEffectKind,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::model::EncoderSpeedPreset;
@@ -47,6 +55,59 @@ pub enum ScopeTab {
     Histogram,
     Waveform,
     Vectorscope,
+}
+
+/// Active timeline editing tool (Item 32: Select, Razor, Slip, Slide, Roll).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimelineTool {
+    #[default]
+    Select,
+    Razor,
+    Slip,
+    Slide,
+    Roll,
+}
+
+impl TimelineTool {
+    pub const ALL: &'static [TimelineTool] = &[
+        TimelineTool::Select,
+        TimelineTool::Razor,
+        TimelineTool::Slip,
+        TimelineTool::Slide,
+        TimelineTool::Roll,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Select => "Select (V)",
+            Self::Razor => "Razor (C)",
+            Self::Slip => "Slip (Y)",
+            Self::Slide => "Slide (U)",
+            Self::Roll => "Roll (N)",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Select => "Select, move & edge-trim clips (V)",
+            Self::Razor => "Click anywhere on a clip to cut/split it at the cursor (C)",
+            Self::Slip => "Drag a clip to shift its source In/Out without moving timeline bounds (Y)",
+            Self::Slide => "Drag a clip to slide it while extending/trimming adjacent clips (U)",
+            Self::Roll => "Drag a shared edit edge to roll the cut point between two adjacent clips (N)",
+        }
+    }
+}
+
+/// Source Monitor preview state for scrubbing assets, marking In/Out, creating subclips & 3-point editing.
+#[derive(Default)]
+pub struct SourceMonitorState {
+    pub active: bool,
+    pub asset_id: Option<AssetId>,
+    pub playhead: f64,
+    pub in_point: Option<f64>,
+    pub out_point: Option<f64>,
+    pub texture: Option<egui::TextureHandle>,
+    pub last_rendered: Option<(AssetId, i64)>,
 }
 
 /// Switchable workspace layout presets tailored to editing, color grading, audio mixing, or compact screens.
@@ -187,6 +248,7 @@ pub enum WebMessage {
     ImportError { name: String, error: String },
     OpenProject { name: String, bytes: Vec<u8> },
     OpenTemplate { name: String, bytes: Vec<u8> },
+    ImportInterchange { name: String, text: String },
     ImportSubtitles { name: String, bytes: Vec<u8> },
     RelinkAsset { asset_id: AssetId, name: String, bytes: Vec<u8> },
     LoadCubeLut { clip_id: Option<ClipId>, track_id: Option<TrackId>, effect_idx: usize, text: String },
@@ -414,6 +476,19 @@ pub struct EditorApp {
     pub show_shortcuts_modal: bool,
     pub shortcuts: ShortcutConfig,
 
+    // Items 31-40 state (Timeline Tools, Source Monitor, Media Bin organization, GPU, FFT, Auto-Reframe)
+    pub timeline_tool: TimelineTool,
+    pub source_monitor: SourceMonitorState,
+    pub media_search_query: String,
+    pub media_kind_filter: Option<MediaKind>,
+    pub media_folder_filter: Option<u64>,
+    pub media_bin_grid_view: bool,
+    pub new_folder_name: String,
+    pub new_tag_input: String,
+    pub gpu_compositor: GpuCompositor,
+    pub fft_spectrum_bars: Vec<f32>,
+    pub reframe_target_aspect: ReframeTargetAspect,
+
     pub mouse_recorder: MouseTrackRecorder,
     pub drawing_recorder: DrawingRecorder,
     pub drawing: DrawingToolState,
@@ -570,6 +645,17 @@ impl EditorApp {
             command_palette_query: String::new(),
             show_shortcuts_modal: false,
             shortcuts: ShortcutConfig::load_or_default(),
+            timeline_tool: TimelineTool::Select,
+            source_monitor: SourceMonitorState::default(),
+            media_search_query: String::new(),
+            media_kind_filter: None,
+            media_folder_filter: None,
+            media_bin_grid_view: false,
+            new_folder_name: String::new(),
+            new_tag_input: String::new(),
+            gpu_compositor: GpuCompositor::new(),
+            fft_spectrum_bars: vec![0.0; 24],
+            reframe_target_aspect: ReframeTargetAspect::Portrait9x16,
             mouse_recorder: MouseTrackRecorder::default(),
             drawing_recorder: DrawingRecorder::default(),
             drawing: DrawingToolState::default(),
@@ -628,6 +714,166 @@ impl EditorApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.autosave_dirty = true;
+        }
+    }
+
+    /// Opens a Media Bin asset in the Source Monitor for scrubbing, In/Out marking & 3-point editing.
+    pub fn open_in_source_monitor(&mut self, asset_id: AssetId) {
+        if let Some(asset) = self.project.get_asset(asset_id) {
+            self.source_monitor.active = true;
+            self.source_monitor.asset_id = Some(asset_id);
+            self.source_monitor.playhead = 0.0;
+            self.source_monitor.in_point = Some(0.0);
+            self.source_monitor.out_point = Some(asset.duration.max(0.5));
+            self.source_monitor.last_rendered = None;
+            self.status_toast = format!("Opened '{}' in Source Monitor.", asset.name);
+        }
+    }
+
+    /// Performs a 3-point Insert (`ripple = true`) or Overwrite (`ripple = false`) edit from Source Monitor.
+    pub fn source_monitor_insert_or_overwrite(&mut self, ripple: bool) {
+        let Some(asset_id) = self.source_monitor.asset_id else {
+            return;
+        };
+        let Some(asset) = self.project.get_asset(asset_id).cloned() else {
+            return;
+        };
+        let s_in = self.source_monitor.in_point.unwrap_or(0.0).max(0.0);
+        let s_out = self
+            .source_monitor
+            .out_point
+            .unwrap_or(asset.duration.max(s_in + 1.0))
+            .max(s_in + 0.1);
+        let target_kind = if asset.kind == MediaKind::Audio {
+            TrackKind::Audio
+        } else {
+            TrackKind::Video
+        };
+        let track_id = self
+            .selected_track
+            .filter(|&tid| {
+                self.project
+                    .tracks
+                    .iter()
+                    .any(|t| t.id == tid && t.kind == target_kind)
+            })
+            .or_else(|| {
+                self.project
+                    .tracks
+                    .iter()
+                    .find(|t| t.kind == target_kind)
+                    .map(|t| t.id)
+            });
+        let Some(tid) = track_id else {
+            return;
+        };
+        self.push_undo();
+        if let Some(cid) =
+            self.project
+                .insert_range_at(tid, asset_id, self.playhead, s_in, s_out, ripple)
+        {
+            self.select_single_clip(cid);
+            self.playhead += (s_out - s_in).max(0.1);
+            self.mark_dirty();
+            self.status_toast = format!(
+                "{} '{}' ({:.2}s – {:.2}s) onto timeline.",
+                if ripple { "Inserted" } else { "Overwrote" },
+                asset.name,
+                s_in,
+                s_out
+            );
+        }
+    }
+
+    /// Saves the active Source Monitor In/Out range as a reusable Subclip in the Media Bin.
+    pub fn save_source_monitor_subclip(&mut self) {
+        let Some(asset_id) = self.source_monitor.asset_id else {
+            return;
+        };
+        let Some(asset) = self.project.get_asset(asset_id).cloned() else {
+            return;
+        };
+        let s_in = self.source_monitor.in_point.unwrap_or(0.0);
+        let s_out = self
+            .source_monitor
+            .out_point
+            .unwrap_or(asset.duration.max(0.5));
+        self.push_undo();
+        let idx = self.project.subclips.len() + 1;
+        let name = format!("{} (Subclip {idx})", asset.name);
+        if self.project.create_subclip(name.clone(), asset_id, s_in, s_out).is_some() {
+            self.status_toast = format!("Saved Subclip '{name}' ({:.2}s – {:.2}s).", s_in, s_out);
+        }
+    }
+
+    /// Links currently selected clips so they move & delete together (`Ctrl+L`).
+    pub fn link_selected_clips(&mut self) {
+        let ids = self.active_selected_clip_ids();
+        if ids.len() < 2 {
+            self.status_toast = "Select 2+ clips (Shift+Click) to link them.".into();
+            return;
+        }
+        self.push_undo();
+        if self.project.link_clips(&ids).is_some() {
+            self.status_toast = format!("Linked {} clips together.", ids.len());
+        }
+    }
+
+    /// Unlinks currently selected clips.
+    pub fn unlink_selected_clips(&mut self) {
+        let ids = self.active_selected_clip_ids();
+        if ids.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let n = self.project.unlink_clips(&ids);
+        self.status_toast = format!("Unlinked {n} clip(s).");
+    }
+
+    /// Reframe entire project sequence to target social aspect ratio using saliency/motion tracking.
+    pub fn run_auto_reframe_project(&mut self, aspect: ReframeTargetAspect) {
+        self.push_undo();
+        let cache = Arc::clone(&self.media_cache);
+        let n = auto_reframe_project_to_aspect(&mut self.project, &cache, aspect);
+        let (w, h) = aspect.dimensions();
+        self.export_settings.width = w;
+        self.export_settings.height = h;
+        self.reframe_target_aspect = aspect;
+        self.mark_dirty();
+        self.status_toast = format!(
+            "Auto-Reframed {n} clip(s) to {} ({w}x{h}).",
+            aspect.label()
+        );
+    }
+
+    /// Imports an EDL or FCPXML string into the editor.
+    pub fn import_interchange_text(&mut self, label: &str, text: &str) {
+        let res = if text.contains("<fcpxml") {
+            import_fcpxml(text)
+        } else {
+            import_edl(text, self.project.fps)
+        };
+        match res {
+            Ok(proj) => {
+                self.stop_playback();
+                self.push_undo();
+                let mut cache = MediaCache::new();
+                for a in &proj.assets {
+                    let _ = cache.load_asset_into_cache(a);
+                }
+                let missing = cache.find_missing_assets(&proj);
+                self.project = proj;
+                self.media_cache = Arc::new(cache);
+                self.missing_media_assets = missing;
+                self.show_relink_dialog = !self.missing_media_assets.is_empty();
+                self.clear_selection();
+                self.playhead = 0.0;
+                self.mark_dirty();
+                self.status_toast = format!("Imported NLE timeline from '{label}'.");
+            }
+            Err(e) => {
+                self.status_toast = format!("Interchange import failed: {e}");
+            }
         }
     }
 
@@ -2152,6 +2398,9 @@ impl EditorApp {
                         Err(e) => self.status_toast = format!("Template load failed: {e}"),
                     }
                 }
+                WebMessage::ImportInterchange { name, text } => {
+                    self.import_interchange_text(&name, &text);
+                }
                 WebMessage::LoadCubeLut {
                     clip_id,
                     track_id,
@@ -2454,7 +2703,36 @@ impl EditorApp {
             if i.modifiers.command && i.key_pressed(egui::Key::G) {
                 self.create_compound_from_selection();
             }
+            if i.modifiers.command && i.key_pressed(egui::Key::L) {
+                let ids = self.active_selected_clip_ids();
+                let any_linked = ids.iter().any(|&cid| {
+                    self.project
+                        .find_clip(cid)
+                        .and_then(|(_, c)| c.linked_group_id)
+                        .is_some()
+                });
+                if any_linked {
+                    self.unlink_selected_clips();
+                } else {
+                    self.link_selected_clips();
+                }
+            }
             if !i.modifiers.command && !i.modifiers.alt {
+                if i.key_pressed(egui::Key::V) {
+                    self.timeline_tool = TimelineTool::Select;
+                }
+                if i.key_pressed(egui::Key::C) {
+                    self.timeline_tool = TimelineTool::Razor;
+                }
+                if i.key_pressed(egui::Key::Y) {
+                    self.timeline_tool = TimelineTool::Slip;
+                }
+                if i.key_pressed(egui::Key::U) {
+                    self.timeline_tool = TimelineTool::Slide;
+                }
+                if i.key_pressed(egui::Key::N) {
+                    self.timeline_tool = TimelineTool::Roll;
+                }
                 if i.key_pressed(egui::Key::Num1) {
                     self.switch_multicam_angle(0);
                 }
@@ -2593,7 +2871,16 @@ impl EditorApp {
         }
     }
 
-    fn refresh_preview_texture(&mut self, ctx: &egui::Context) {
+    fn refresh_preview_texture(
+        &mut self,
+        ctx: &egui::Context,
+        gl: Option<&Arc<eframe::glow::Context>>,
+    ) {
+        if let Some(gl_ctx) = gl {
+            if self.gpu_compositor.enabled {
+                self.gpu_compositor.ensure_initialized(gl_ctx);
+            }
+        }
         let aspect = (self.project.width.max(1) as f32) / (self.project.height.max(1) as f32);
         let max_h = self.preview_quality.max_height();
         let out_h = max_h.min(self.project.height.max(64));
@@ -2661,7 +2948,20 @@ impl EditorApp {
             if let Some(cached) = self.preview_cache.get(cache_key) {
                 cached
             } else {
-                let rendered = render_current(self);
+                let mut rendered = render_current(self);
+                if let Some(gl_ctx) = gl {
+                    if self.gpu_compositor.enabled && self.ab_split_enabled {
+                        let u = GpuGradeUniforms {
+                            ab_split_x: self.ab_split_pos,
+                            ..GpuGradeUniforms::default()
+                        };
+                        if let Some(gpu_out) =
+                            self.gpu_compositor.process_frame_gpu(gl_ctx, &rendered, &u)
+                        {
+                            rendered = Arc::new(gpu_out);
+                        }
+                    }
+                }
                 self.preview_cache.insert(cache_key, rendered.clone());
                 rendered
             }
@@ -3030,8 +3330,144 @@ impl EditorApp {
                             }
                         });
 
-                    // Workspace layout switcher, Audio Mixer, Command Palette, and Shortcuts
+                    // Workspace layout switcher, Interchange (EDL/FCPXML/Chapters), Auto-Reframe, Mixer, Command Palette
                     ui.separator();
+                    ui.menu_button("Interchange", |ui| {
+                        if ui.button("Export CMX 3600 EDL (.edl)...").clicked() {
+                            let edl = export_edl(&self.project);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("timeline.edl")
+                                .add_filter("CMX 3600 EDL", &["edl"])
+                                .save_file()
+                            {
+                                if std::fs::write(&path, edl.as_bytes()).is_ok() {
+                                    self.status_toast = format!("Exported EDL to {}", path.display());
+                                }
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                let _ = crate::web::trigger_browser_download(
+                                    "timeline.edl",
+                                    "text/plain",
+                                    edl.as_bytes(),
+                                );
+                                self.status_toast = "Downloaded timeline.edl".into();
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Export FCPXML 1.9 (.fcpxml)...").clicked() {
+                            let xml = export_fcpxml(&self.project);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("timeline.fcpxml")
+                                .add_filter("Final Cut Pro XML", &["fcpxml", "xml"])
+                                .save_file()
+                            {
+                                if std::fs::write(&path, xml.as_bytes()).is_ok() {
+                                    self.status_toast =
+                                        format!("Exported FCPXML to {}", path.display());
+                                }
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                let _ = crate::web::trigger_browser_download(
+                                    "timeline.fcpxml",
+                                    "application/xml",
+                                    xml.as_bytes(),
+                                );
+                                self.status_toast = "Downloaded timeline.fcpxml".into();
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Import EDL / FCPXML...").clicked() {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("NLE Interchange (EDL / FCPXML)", &["edl", "fcpxml", "xml"])
+                                .pick_file()
+                            {
+                                if let Ok(text) = std::fs::read_to_string(&path) {
+                                    let lbl = path.display().to_string();
+                                    self.import_interchange_text(&lbl, &text);
+                                }
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                let tx = self.web_tx.clone();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    if let Some(file) = rfd::AsyncFileDialog::new()
+                                        .add_filter("NLE Interchange", &["edl", "fcpxml", "xml"])
+                                        .pick_file()
+                                        .await
+                                    {
+                                        let name = file.file_name();
+                                        let bytes = file.read().await;
+                                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                                        let _ = tx.send(WebMessage::ImportInterchange { name, text });
+                                    }
+                                });
+                            }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Export YouTube Chapters (.txt)...").clicked() {
+                            let ch = export_chapters_youtube(&self.project);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("chapters.txt")
+                                .add_filter("Text File", &["txt"])
+                                .save_file()
+                            {
+                                if std::fs::write(&path, ch.as_bytes()).is_ok() {
+                                    self.status_toast =
+                                        format!("Exported YouTube chapters to {}", path.display());
+                                }
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                let _ = crate::web::trigger_browser_download(
+                                    "chapters.txt",
+                                    "text/plain",
+                                    ch.as_bytes(),
+                                );
+                                self.status_toast = "Downloaded chapters.txt".into();
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Export FFmpeg Chapters Metadata...").clicked() {
+                            let meta = export_ffmpeg_chapters_metadata(&self.project);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("ffmetadata_chapters.txt")
+                                .add_filter("FFMETADATA", &["txt", "ffmeta"])
+                                .save_file()
+                            {
+                                if std::fs::write(&path, meta.as_bytes()).is_ok() {
+                                    self.status_toast =
+                                        format!("Exported FFmpeg chapters to {}", path.display());
+                                }
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                let _ = crate::web::trigger_browser_download(
+                                    "ffmetadata_chapters.txt",
+                                    "text/plain",
+                                    meta.as_bytes(),
+                                );
+                                self.status_toast = "Downloaded ffmetadata_chapters.txt".into();
+                            }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.menu_button("Auto-Reframe Sequence", |ui| {
+                            for &aspect in ReframeTargetAspect::ALL {
+                                if ui.button(aspect.label()).clicked() {
+                                    self.run_auto_reframe_project(aspect);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    });
                     ui.menu_button(format!("Layout: {}", self.workspace_layout.label()), |ui| {
                         for &lay in WorkspaceLayout::ALL {
                             if ui
@@ -3954,7 +4390,7 @@ fn default_autosave_path() -> PathBuf {
 }
 
 impl eframe::App for EditorApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(target_arch = "wasm32")]
         self.poll_web_tasks(ctx);
         self.poll_export_queue(ctx);
@@ -3963,7 +4399,7 @@ impl eframe::App for EditorApp {
         self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
         self.update_playback_clock(ctx);
-        self.refresh_preview_texture(ctx);
+        self.refresh_preview_texture(ctx, frame.gl());
 
         self.show_top_bar(ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -4170,6 +4606,59 @@ impl EditorApp {
                                 });
                         });
                     });
+
+                // Live 24-band Log-Frequency FFT Spectrum Analyzer
+                ui.add_space(6.0);
+                ui.separator();
+                let mix_slice = mix_audio_range(
+                    &self.project,
+                    &self.media_cache,
+                    self.playhead,
+                    512,
+                    self.project.sample_rate.max(8000),
+                );
+                let live_bars = compute_fft_spectrum(&mix_slice, self.project.sample_rate.max(8000), 24);
+                if self.fft_spectrum_bars.len() != live_bars.len() {
+                    self.fft_spectrum_bars = live_bars;
+                } else {
+                    for (cur, &tgt) in self.fft_spectrum_bars.iter_mut().zip(live_bars.iter()) {
+                        *cur = if tgt > *cur {
+                            tgt
+                        } else {
+                            (*cur * 0.80 + tgt * 0.20).clamp(0.0, 1.0)
+                        };
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Live FFT Spectrum (35 Hz – 18 kHz)").small().strong());
+                });
+                let (spec_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width().max(260.0), 62.0),
+                    egui::Sense::hover(),
+                );
+                let sp = ui.painter_at(spec_rect);
+                sp.rect_filled(spec_rect, 4.0, egui::Color32::from_rgb(16, 18, 24));
+                let n = self.fft_spectrum_bars.len().max(1);
+                let bar_w = (spec_rect.width() - 8.0) / n as f32;
+                for (i, &val) in self.fft_spectrum_bars.iter().enumerate() {
+                    let bh = (val.clamp(0.0, 1.0) * (spec_rect.height() - 6.0)).max(2.0);
+                    let bx = spec_rect.min.x + 4.0 + i as f32 * bar_w;
+                    let col = if val > 0.82 {
+                        egui::Color32::from_rgb(245, 85, 85)
+                    } else if val > 0.55 {
+                        egui::Color32::from_rgb(245, 200, 75)
+                    } else {
+                        egui::Color32::from_rgb(75, 205, 165)
+                    };
+                    sp.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(bx + 1.0, spec_rect.max.y - 3.0 - bh),
+                            egui::pos2(bx + (bar_w - 2.0).max(2.0), spec_rect.max.y - 3.0),
+                        ),
+                        1.5,
+                        col,
+                    );
+                }
                 if changed {
                     self.mark_dirty();
                 }
@@ -4229,6 +4718,18 @@ impl EditorApp {
                     ("open_shortcuts", "Customize Keyboard Shortcuts"),
                     ("add_marker", "Add Timeline Marker at Playhead (M)"),
                     ("split", "Split Selected Clip at Playhead (S)"),
+                    ("tool_select", "Timeline Tool: Select (V)"),
+                    ("tool_razor", "Timeline Tool: Razor Cut (C)"),
+                    ("tool_slip", "Timeline Tool: Slip Edit (Y)"),
+                    ("tool_slide", "Timeline Tool: Slide Edit (U)"),
+                    ("tool_roll", "Timeline Tool: Roll Edit (N)"),
+                    ("link_clips", "Link Selected Clips (Ctrl+L)"),
+                    ("unlink_clips", "Unlink Selected Clips"),
+                    ("reframe_9x16", "Auto-Reframe Sequence -> 9:16 Vertical"),
+                    ("reframe_1x1", "Auto-Reframe Sequence -> 1:1 Square"),
+                    ("purge_unused", "Media Bin: Purge Unused Assets"),
+                    ("toggle_gpu", "Toggle GPU Shader Compositor"),
+                    ("toggle_source_mon", "Toggle Source / Program Monitor"),
                 ];
 
                 let filtered: Vec<(&str, &str)> = commands
@@ -4320,6 +4821,27 @@ impl EditorApp {
                             self.mark_dirty();
                         }
                     }
+                }
+                "tool_select" => self.timeline_tool = TimelineTool::Select,
+                "tool_razor" => self.timeline_tool = TimelineTool::Razor,
+                "tool_slip" => self.timeline_tool = TimelineTool::Slip,
+                "tool_slide" => self.timeline_tool = TimelineTool::Slide,
+                "tool_roll" => self.timeline_tool = TimelineTool::Roll,
+                "link_clips" => self.link_selected_clips(),
+                "unlink_clips" => self.unlink_selected_clips(),
+                "reframe_9x16" => self.run_auto_reframe_project(ReframeTargetAspect::Portrait9x16),
+                "reframe_1x1" => self.run_auto_reframe_project(ReframeTargetAspect::Square1x1),
+                "purge_unused" => {
+                    self.push_undo();
+                    let n = self.project.purge_unused_assets();
+                    self.status_toast = format!("Purged {n} unused asset(s) from Media Bin.");
+                }
+                "toggle_gpu" => {
+                    self.gpu_compositor.enabled = !self.gpu_compositor.enabled;
+                    self.mark_dirty();
+                }
+                "toggle_source_mon" => {
+                    self.source_monitor.active = !self.source_monitor.active;
                 }
                 _ => {}
             }

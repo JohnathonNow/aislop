@@ -3480,3 +3480,766 @@ fn test_shortcuts_config_and_workspace_layouts() {
     assert_eq!(loaded.split_key, "Q");
     assert_eq!(loaded.bypass_fx_key, "F2");
 }
+
+#[test]
+fn test_video_stabilization_analysis_and_render() {
+    use rust_video_editor::compositor::analyze_video_stabilization;
+
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+    let fonts = FontRegistry::new();
+
+    // Create a synthetic 12-frame video with a bright textured box shaking back & forth
+    let mut frames = Vec::new();
+    for i in 0..12 {
+        let mut f = RgbaFrame::new(160, 90, [20, 24, 30, 255]);
+        let jitter_x: i32 = if i % 2 == 0 { -6 } else { 6 };
+        let jitter_y: i32 = if i % 3 == 0 { -4 } else { 4 };
+        for y in 20..70 {
+            for x in 40..120 {
+                let px = (x + jitter_x).clamp(0, 159) as u32;
+                let py = (y + jitter_y).clamp(0, 89) as u32;
+                let checker = (((x / 8) + (y / 8)) % 2) as u8 * 180 + 40;
+                f.set_pixel(px, py, [checker, checker, 220, 255]);
+            }
+        }
+        frames.push(std::sync::Arc::new(f));
+    }
+
+    let aid = project.alloc_id();
+    let asset = cache
+        .insert_predecoded_video(aid, "shaky.avi".into(), 160, 90, 12.0, 1.0, frames, None)
+        .unwrap();
+    project.assets.push(asset);
+
+    let v1 = project.first_track_of_kind(TrackKind::Video).unwrap();
+    let cid = project.alloc_id();
+    project.add_clip_to_track(
+        v1,
+        Clip::new(
+            cid,
+            "Shaky Clip",
+            0.0,
+            1.0,
+            ClipContent::Video {
+                asset_id: aid,
+                audio: AudioProperties::default(),
+            },
+        ),
+    );
+
+    let stab = analyze_video_stabilization(&project, &cache, cid, 0.7, 1.25, 12.0);
+    assert!(stab.is_active());
+    assert!(stab.samples.len() >= 10);
+    let (_, _, _, scale) = stab.evaluate_at(0.5);
+    assert!((1.0..=1.25).contains(&scale));
+
+    if let Some((_, c)) = project.find_clip_mut(cid) {
+        c.stabilization = stab;
+    }
+    let out = render_frame(&project, &cache, &fonts, 0.5, 160, 90);
+    assert_eq!(out.width, 160);
+    assert_eq!(out.height, 90);
+
+    // JSON round-trip preserves stabilization data
+    let bytes = project.to_json_bytes().unwrap();
+    let loaded = Project::from_json_bytes(&bytes).unwrap();
+    let (_, loaded_clip) = loaded.find_clip(cid).unwrap();
+    assert!(loaded_clip.stabilization.is_active());
+}
+
+#[test]
+fn test_timeline_slip_slide_roll_and_close_gaps() {
+    let mut project = Project::default();
+    let v1 = project.first_track_of_kind(TrackKind::Video).unwrap();
+
+    let c1 = project.alloc_id();
+    let c2 = project.alloc_id();
+    let c3 = project.alloc_id();
+    project.add_clip_to_track(v1, Clip::new(c1, "A", 0.0, 2.0, ClipContent::Adjustment));
+    project.add_clip_to_track(v1, Clip::new(c2, "B", 2.0, 2.0, ClipContent::Adjustment));
+    project.add_clip_to_track(v1, Clip::new(c3, "C", 4.0, 2.0, ClipContent::Adjustment));
+
+    // Slip: shifts source_in without changing timeline start/duration
+    assert!(project.slip_clip(c2, 1.5, Some(10.0)));
+    let (_, b) = project.find_clip(c2).unwrap();
+    assert!((b.source_in - 1.5).abs() < 1e-6);
+    assert!((b.start_time - 2.0).abs() < 1e-6);
+    assert!((b.duration - 2.0).abs() < 1e-6);
+
+    // Slide: move B +0.5s -> A grows to 2.5s, B is at 2.5..4.5, C shrinks to 4.5..6.0
+    assert!(project.slide_clip(c2, 0.5));
+    assert!((project.find_clip(c1).unwrap().1.duration - 2.5).abs() < 1e-6);
+    assert!((project.find_clip(c2).unwrap().1.start_time - 2.5).abs() < 1e-6);
+    assert!((project.find_clip(c3).unwrap().1.start_time - 4.5).abs() < 1e-6);
+    assert!((project.find_clip(c3).unwrap().1.duration - 1.5).abs() < 1e-6);
+
+    // Roll edit between A and B by -0.5s -> A is 0..2.0, B is 2.0..4.5
+    assert!(project.roll_edit(c1, c2, -0.5));
+    assert!((project.find_clip(c1).unwrap().1.duration - 2.0).abs() < 1e-6);
+    assert!((project.find_clip(c2).unwrap().1.start_time - 2.0).abs() < 1e-6);
+    assert!((project.find_clip(c2).unwrap().1.duration - 2.5).abs() < 1e-6);
+
+    // Introduce gaps and close them
+    project.find_clip_mut(c2).unwrap().1.start_time = 5.0;
+    project.find_clip_mut(c3).unwrap().1.start_time = 10.0;
+    let moved = project.close_gaps_on_track(v1);
+    assert_eq!(moved, 2);
+    assert!((project.find_clip(c1).unwrap().1.start_time - 0.0).abs() < 1e-6);
+    assert!((project.find_clip(c2).unwrap().1.start_time - 2.0).abs() < 1e-6);
+    assert!((project.find_clip(c3).unwrap().1.start_time - 4.5).abs() < 1e-6);
+}
+
+#[test]
+fn test_source_monitor_subclips_and_three_point_editing() {
+    let mut project = Project::default();
+    let aid = project.alloc_id();
+    project.assets.push(MediaAsset {
+        id: aid,
+        name: "interview.mp4".into(),
+        path: PathBuf::from("interview.mp4"),
+        kind: MediaKind::Video,
+        duration: 20.0,
+        width: 1920,
+        height: 1080,
+        fps: 30.0,
+        has_audio: true,
+        procedural_tag: None,
+    });
+
+    // Save Subclip
+    let sub_id = project
+        .create_subclip("Best Answer", aid, 4.0, 7.5)
+        .expect("create subclip");
+    assert_eq!(project.subclips.len(), 1);
+    assert_eq!(project.subclips[0].id, sub_id);
+    assert!((project.subclips[0].out_time - project.subclips[0].in_time - 3.5).abs() < 1e-6);
+
+    let v1 = project.first_track_of_kind(TrackKind::Video).unwrap();
+    // Place an initial 10s base clip
+    let base_id = project
+        .insert_range_at(v1, aid, 0.0, 0.0, 10.0, false)
+        .expect("insert base");
+    assert!(project.find_clip(base_id).is_some());
+
+    // 3-point Overwrite [2.0..5.0] -> splits base clip into 0..2, new 2..5 (source_in 4.0), remnant 5..10
+    let ow_id = project
+        .insert_range_at(v1, aid, 2.0, 4.0, 7.0, false)
+        .expect("overwrite");
+    let track = project.tracks.iter().find(|t| t.id == v1).unwrap();
+    assert_eq!(track.clips.len(), 3);
+    assert!((project.find_clip(ow_id).unwrap().1.source_in - 4.0).abs() < 1e-6);
+
+    // 3-point Insert (ripple) at t=2.0 for 2.0s -> shifts existing clips >= 2.0 right by 2.0s
+    let ins_id = project
+        .insert_range_at(v1, aid, 2.0, 10.0, 12.0, true)
+        .expect("insert ripple");
+    let track = project.tracks.iter().find(|t| t.id == v1).unwrap();
+    assert_eq!(track.clips.len(), 4);
+    assert!((project.find_clip(ins_id).unwrap().1.start_time - 2.0).abs() < 1e-6);
+    assert!((project.find_clip(ow_id).unwrap().1.start_time - 4.0).abs() < 1e-6);
+}
+
+#[test]
+fn test_layer_parenting_clip_linking_and_track_mattes() {
+    use rust_video_editor::model::{GeneratorKind, TrackMatte, TrackMatteKind};
+
+    let mut project = Project::default();
+    let cache = MediaCache::new();
+    let fonts = FontRegistry::new();
+
+    let v1 = project.tracks[0].id;
+    let v2 = project.tracks[1].id;
+    let v3 = project.tracks[2].id;
+
+    // Parent clip moves from x=0.5 to x=0.75
+    let parent_id = project.alloc_id();
+    let mut parent = Clip::new(
+        parent_id,
+        "Parent",
+        0.0,
+        2.0,
+        ClipContent::Generator(GeneratorKind::SolidColor {
+            color: [220, 40, 40, 255],
+        }),
+    );
+    parent.transform.x = 0.70;
+    parent.transform.y = 0.60;
+    parent.transform.scale_x = 0.5;
+    parent.transform.scale_y = 0.5;
+    project.add_clip_to_track(v1, parent);
+
+    // Child clip inherits parent transform
+    let child_id = project.alloc_id();
+    let mut child = Clip::new(
+        child_id,
+        "Child",
+        0.0,
+        2.0,
+        ClipContent::Generator(GeneratorKind::SolidColor {
+            color: [40, 220, 60, 255],
+        }),
+    );
+    child.parent_clip_id = Some(parent_id);
+    child.transform.x = 0.60; // +0.10 offset from center -> scaled by 0.5 -> +0.05 -> 0.75
+    child.transform.y = 0.50;
+    project.add_clip_to_track(v2, child);
+
+    let wt = project.evaluate_world_transform(child_id, 0.5).unwrap();
+    assert!((wt.x - 0.75).abs() < 1e-4, "Expected child world x=0.75, got {}", wt.x);
+    assert!((wt.y - 0.60).abs() < 1e-4, "Expected child world y=0.60, got {}", wt.y);
+    assert!((wt.scale_x - 0.5).abs() < 1e-4);
+
+    // Clip Linking
+    let gid = project.link_clips(&[parent_id, child_id]).expect("link clips");
+    assert_eq!(project.linked_clip_ids(parent_id).len(), 2);
+    assert_eq!(project.find_clip(child_id).unwrap().1.linked_group_id, Some(gid));
+    assert_eq!(project.unlink_clips(&[parent_id, child_id]), 2);
+    assert_eq!(project.linked_clip_ids(parent_id), vec![parent_id]);
+
+    // Track Matte: use v3 (centered white circle on transparent background) as Alpha Matte for a full-frame blue clip on v2
+    let mut matte_proj = Project::default();
+    matte_proj.background_color = [0, 0, 0, 255];
+    let mv1 = matte_proj.tracks[0].id;
+    let mv2 = matte_proj.tracks[1].id;
+    let blue_id = matte_proj.alloc_id();
+    let mut blue_clip = Clip::new(
+        blue_id,
+        "Blue Fill",
+        0.0,
+        2.0,
+        ClipContent::Generator(GeneratorKind::SolidColor {
+            color: [30, 80, 240, 255],
+        }),
+    );
+    blue_clip.track_matte = TrackMatte {
+        source_track_id: Some(mv2),
+        kind: TrackMatteKind::Alpha,
+    };
+    matte_proj.add_clip_to_track(mv1, blue_clip);
+
+    let shape_id = matte_proj.alloc_id();
+    matte_proj.add_clip_to_track(
+        mv2,
+        Clip::new(
+            shape_id,
+            "Circle Matte",
+            0.0,
+            2.0,
+            ClipContent::Generator(GeneratorKind::default_shape()),
+        ),
+    );
+    // Hide matte track from final direct draw while still letting it mask mv1?
+    // Note: mv2 stays visible if unhidden; test apply_track_matte directly for exact pixel alpha verification
+    let mut layer = RgbaFrame::new(32, 32, [30, 80, 240, 255]);
+    let mut matte = RgbaFrame::new(32, 32, [0, 0, 0, 0]);
+    for y in 10..22 {
+        for x in 10..22 {
+            matte.set_pixel(x, y, [255, 255, 255, 255]);
+        }
+    }
+    rust_video_editor::compositor::apply_track_matte(&mut layer, &matte, TrackMatteKind::Alpha);
+    assert_eq!(layer.get_pixel(16, 16)[3], 255, "Inside matte should remain opaque");
+    assert_eq!(layer.get_pixel(2, 2)[3], 0, "Outside matte should become transparent");
+
+    let mut inv_layer = RgbaFrame::new(32, 32, [30, 80, 240, 255]);
+    rust_video_editor::compositor::apply_track_matte(
+        &mut inv_layer,
+        &matte,
+        TrackMatteKind::LumaInverted,
+    );
+    assert_eq!(inv_layer.get_pixel(16, 16)[3], 0, "Inverted luma matte masks bright interior");
+    assert_eq!(inv_layer.get_pixel(2, 2)[3], 255, "Inverted luma matte keeps dark exterior");
+
+    let rendered = render_frame(&matte_proj, &cache, &fonts, 0.5, 64, 36);
+    assert_eq!(rendered.width, 64);
+    let _ = v3;
+}
+
+#[test]
+fn test_3d_corner_pin_anchor_drop_shadow_and_motion_blur() {
+    use rust_video_editor::compositor::solve_homography_3x3;
+    use rust_video_editor::model::{ClipDropShadow, CornerPin, GeneratorKind, MotionKeyframe};
+
+    // 1. Homography exactness
+    let src = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+    let dst = [[10.0, 5.0], [90.0, 15.0], [95.0, 95.0], [5.0, 85.0]];
+    let h = solve_homography_3x3(src, dst).expect("solve homography");
+    for i in 0..4 {
+        let x = src[i][0];
+        let y = src[i][1];
+        let d = h[6] * x + h[7] * y + h[8];
+        let u = (h[0] * x + h[1] * y + h[2]) / d;
+        let v = (h[3] * x + h[4] * y + h[5]) / d;
+        assert!((u - dst[i][0]).abs() < 1e-3 && (v - dst[i][1]).abs() < 1e-3);
+    }
+
+    // 2. 3D Pitch/Yaw + CornerPin + Anchor + DropShadow + Motion Blur full render
+    let mut project = Project::default();
+    project.background_color = [240, 240, 240, 255];
+    let cache = MediaCache::new();
+    let fonts = FontRegistry::new();
+    let v1 = project.first_track_of_kind(TrackKind::Video).unwrap();
+
+    let cid = project.alloc_id();
+    let mut clip = Clip::new(
+        cid,
+        "3D Card",
+        0.0,
+        2.0,
+        ClipContent::Generator(GeneratorKind::SolidColor {
+            color: [40, 120, 240, 255],
+        }),
+    );
+    clip.transform.scale_x = 0.4;
+    clip.transform.scale_y = 0.4;
+    clip.anchor = [0.25, 0.25];
+    clip.corner_pin = CornerPin {
+        enabled: true,
+        pitch_deg: 20.0,
+        yaw_deg: -25.0,
+        ..CornerPin::default()
+    };
+    assert!(clip.corner_pin.is_active());
+    clip.drop_shadow = ClipDropShadow {
+        enabled: true,
+        color: [0, 0, 0, 255],
+        offset_x: 0.04,
+        offset_y: 0.04,
+        blur_px: 4.0,
+        opacity: 0.8,
+    };
+    clip.motion_blur_shutter_deg = 180.0;
+    clip.motion_blur_samples = 4;
+    clip.keyframes = vec![
+        MotionKeyframe {
+            time_offset: 0.0,
+            transform: Transform {
+                x: 0.25,
+                y: 0.5,
+                scale_x: 0.4,
+                scale_y: 0.4,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+            },
+            easing: Easing::Linear,
+        },
+        MotionKeyframe {
+            time_offset: 1.0,
+            transform: Transform {
+                x: 0.75,
+                y: 0.5,
+                scale_x: 0.4,
+                scale_y: 0.4,
+                rotation_deg: 0.0,
+                opacity: 1.0,
+            },
+            easing: Easing::Linear,
+        },
+    ];
+    project.add_clip_to_track(v1, clip);
+
+    let frame = render_frame(&project, &cache, &fonts, 0.5, 160, 90);
+    // Verify blue card pixels exist near center and darker shadow/background contrast exists
+    let center_px = frame.get_pixel(80, 45);
+    assert!(center_px[2] > center_px[0], "3D card should render blue pixels near center");
+}
+
+#[test]
+fn test_gpu_compositor_uniforms_and_shader_sources() {
+    use rust_video_editor::gpu_compositor::{
+        fragment_shader_source, vertex_shader_source, GpuCompositor, GpuCompositorStatus,
+        GpuGradeUniforms,
+    };
+    use rust_video_editor::model::{
+        ChromaKeyFilter, ClipMask, CropRect, MaskShape, VideoEffect, VideoEffectParams,
+    };
+
+    assert!(vertex_shader_source().contains("gl_Position"));
+    assert!(fragment_shader_source().contains("u_chroma_enabled"));
+    assert!(fragment_shader_source().contains("u_ab_split"));
+
+    let gpu = GpuCompositor::new();
+    assert!(matches!(gpu.status, GpuCompositorStatus::FallbackCpu { .. }));
+    assert!(GpuGradeUniforms::default().is_identity());
+
+    let effects = vec![
+        VideoEffect {
+            id: 1,
+            enabled: true,
+            mix: 1.0,
+            mix_keyframes: Vec::new(),
+            params: VideoEffectParams::BrightnessContrast {
+                brightness: 0.15,
+                contrast: 1.25,
+            },
+        },
+        VideoEffect {
+            id: 2,
+            enabled: true,
+            mix: 0.5,
+            mix_keyframes: Vec::new(),
+            params: VideoEffectParams::Grayscale,
+        },
+    ];
+    let mut ck = ChromaKeyFilter::default();
+    ck.enabled = true;
+    let crop = CropRect {
+        left: 0.1,
+        right: 0.1,
+        top: 0.0,
+        bottom: 0.0,
+    };
+    let mask = ClipMask {
+        shape: MaskShape::Ellipse,
+        ..ClipMask::default()
+    };
+    let (u, all_gpu) =
+        GpuGradeUniforms::from_effects(&effects, 0.0, Some(&ck), Some(&crop), Some(&mask));
+    assert!(all_gpu);
+    assert!(!u.is_identity());
+    assert!((u.brightness - 0.15).abs() < 1e-4);
+    assert!((u.contrast - 1.25).abs() < 1e-4);
+    assert!((u.grayscale - 0.5).abs() < 1e-4);
+    assert!(u.chroma_enabled);
+    assert_eq!(u.mask_mode, 2);
+}
+
+#[test]
+fn test_media_bin_folders_tags_and_unused_cleanup() {
+    let mut project = Project::default();
+    let v1 = project.first_track_of_kind(TrackKind::Video).unwrap();
+
+    let a_used = project.alloc_id();
+    let a_unused = project.alloc_id();
+    for (id, name) in [(a_used, "broll.mp4"), (a_unused, "scratch.mp4")] {
+        project.assets.push(MediaAsset {
+            id,
+            name: name.into(),
+            path: PathBuf::from(name),
+            kind: MediaKind::Video,
+            duration: 5.0,
+            width: 1280,
+            height: 720,
+            fps: 30.0,
+            has_audio: false,
+            procedural_tag: None,
+        });
+    }
+    let cid = project.alloc_id();
+    project.add_clip_to_track(
+        v1,
+        Clip::new(
+            cid,
+            "B-Roll",
+            0.0,
+            5.0,
+            ClipContent::Video {
+                asset_id: a_used,
+                audio: AudioProperties::default(),
+            },
+        ),
+    );
+
+    let bin_id = project.add_media_folder("B-Roll Shots", [100, 180, 255]);
+    project.set_asset_folder(a_used, Some(bin_id));
+    project.set_asset_color_label(a_used, [85, 165, 245]);
+    project.add_asset_tag(a_used, "drone");
+    project.add_asset_tag(a_used, "outdoor");
+    assert_eq!(project.asset_meta_or_default(a_used).tags.len(), 2);
+    project.remove_asset_tag(a_used, "DRONE");
+    assert_eq!(project.asset_meta_or_default(a_used).tags, vec!["outdoor"]);
+
+    assert_eq!(project.asset_usage_count(a_used), 1);
+    assert_eq!(project.asset_usage_count(a_unused), 0);
+    assert_eq!(project.clips_using_asset(a_used), vec![cid]);
+    assert_eq!(project.unused_asset_ids(), vec![a_unused]);
+
+    assert_eq!(project.purge_unused_assets(), 1);
+    assert_eq!(project.assets.len(), 1);
+    assert!(project.delete_media_folder(bin_id));
+    assert_eq!(project.asset_meta_or_default(a_used).folder_id, None);
+}
+
+#[test]
+fn test_spectral_denoise_deesser_and_fft_spectrum() {
+    use rust_video_editor::audio::{
+        apply_spectral_denoise_inplace, capture_noise_profile, compute_fft_spectrum, fft_radix2,
+        mix_audio_range,
+    };
+    use rust_video_editor::media::AudioBuffer;
+    use rust_video_editor::model::AudioEffects;
+
+    // 1. Radix-2 FFT forward + inverse round-trip
+    let mut re = [1.0_f32, -0.5, 0.25, 0.75, -0.25, 0.5, -1.0, 0.0];
+    let orig = re;
+    let mut im = [0.0_f32; 8];
+    fft_radix2(&mut re, &mut im, false);
+    fft_radix2(&mut re, &mut im, true);
+    for i in 0..8 {
+        assert!((re[i] - orig[i]).abs() < 1e-4, "FFT round-trip mismatch at {i}");
+    }
+
+    // 2. Capture noise profile & verify spectral subtraction lowers noise RMS
+    let sr = 48_000u32;
+    let n_frames = sr as usize; // 1 second
+    let mut noise_pcm = vec![0.0_f32; n_frames * 2];
+    let mut seed = 123456789u32;
+    for i in 0..n_frames {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let n = ((seed >> 16) as f32 / 32768.0 - 1.0) * 0.12;
+        noise_pcm[i * 2] = n;
+        noise_pcm[i * 2 + 1] = n;
+    }
+    let noise_buf = AudioBuffer::new(sr, 2, noise_pcm.clone());
+    let profile = capture_noise_profile(&noise_buf, 0.0, 0.5);
+    assert!(profile.iter().any(|&v| v > 0.01));
+
+    let rms_before: f32 =
+        (noise_pcm.iter().map(|s| s * s).sum::<f32>() / noise_pcm.len() as f32).sqrt();
+    let mut cleaned = noise_pcm.clone();
+    apply_spectral_denoise_inplace(&mut cleaned, 0.9, &profile);
+    let rms_after: f32 =
+        (cleaned.iter().map(|s| s * s).sum::<f32>() / cleaned.len() as f32).sqrt();
+    assert!(
+        rms_after < rms_before * 0.5,
+        "Spectral denoise should cut noise RMS significantly ({rms_before:.4} -> {rms_after:.4})"
+    );
+
+    // 3. Split-band De-Esser attenuates harsh 6.5 kHz sibilance
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+    let a1 = project.first_track_of_kind(TrackKind::Audio).unwrap();
+    let aid = project.alloc_id();
+    let mut sib_samples = vec![0.0_f32; (sr as usize / 2) * 2];
+    for i in 0..(sr as usize / 2) {
+        let t = i as f32 / sr as f32;
+        let v = (std::f32::consts::TAU * 6500.0 * t).sin() * 0.7;
+        sib_samples[i * 2] = v;
+        sib_samples[i * 2 + 1] = v;
+    }
+    cache
+        .audio
+        .insert(aid, std::sync::Arc::new(AudioBuffer::new(sr, 2, sib_samples)));
+    project.assets.push(MediaAsset {
+        id: aid,
+        name: "sib.wav".into(),
+        path: PathBuf::from("sib.wav"),
+        kind: MediaKind::Audio,
+        duration: 0.5,
+        width: 0,
+        height: 0,
+        fps: 0.0,
+        has_audio: true,
+        procedural_tag: None,
+    });
+    let cid = project.alloc_id();
+    project.add_clip_to_track(
+        a1,
+        Clip::new(
+            cid,
+            "Sibilant",
+            0.0,
+            0.5,
+            ClipContent::Audio {
+                asset_id: aid,
+                audio: AudioProperties::default(),
+            },
+        ),
+    );
+    let raw_mix = mix_audio_range(&project, &cache, 0.0, 8192, sr);
+    if let Some((_, c)) = project.find_clip_mut(cid) {
+        if let ClipContent::Audio { audio, .. } = &mut c.content {
+            audio.effects = AudioEffects {
+                deesser_amount: 0.95,
+                deesser_freq_hz: 6500.0,
+                ..AudioEffects::default()
+            };
+        }
+    }
+    let deess_mix = mix_audio_range(&project, &cache, 0.0, 8192, sr);
+    let raw_rms: f32 = raw_mix.iter().map(|s| s * s).sum::<f32>().sqrt();
+    let deess_rms: f32 = deess_mix.iter().map(|s| s * s).sum::<f32>().sqrt();
+    assert!(
+        deess_rms < raw_rms * 0.75,
+        "De-Esser should attenuate 6.5 kHz sibilance ({raw_rms:.3} -> {deess_rms:.3})"
+    );
+
+    // 4. Live FFT Spectrum Analyzer produces strong mid-band peak for 1 kHz sine wave
+    let mut sine = vec![0.0_f32; 1024 * 2];
+    for i in 0..1024 {
+        let v = (std::f32::consts::TAU * 1000.0 * (i as f32 / sr as f32)).sin() * 0.8;
+        sine[i * 2] = v;
+        sine[i * 2 + 1] = v;
+    }
+    let bars = compute_fft_spectrum(&sine, sr, 24);
+    assert_eq!(bars.len(), 24);
+    let max_bar = bars.iter().copied().fold(0.0_f32, f32::max);
+    assert!(max_bar > 0.7, "1 kHz sine wave should register high bar in FFT spectrum");
+}
+
+#[test]
+fn test_smart_auto_reframe_vertical_and_square() {
+    use rust_video_editor::compositor::{
+        analyze_reframe_path, apply_auto_reframe_to_clip, auto_reframe_project_to_aspect,
+        ReframeConfig,
+    };
+    use rust_video_editor::model::ReframeTargetAspect;
+
+    let mut project = Project::default();
+    let mut cache = MediaCache::new();
+
+    // 16:9 video with a high-contrast subject positioned on the right side (x ~ 0.78)
+    let mut frames = Vec::new();
+    for i in 0..10 {
+        let mut f = RgbaFrame::new(160, 90, [15, 15, 18, 255]);
+        let cx = 122 + (i % 3) as u32;
+        for y in 25..65 {
+            for x in (cx - 12)..(cx + 12) {
+                let c = if (x + y) % 2 == 0 { 250 } else { 20 };
+                f.set_pixel(x.min(159), y, [c, c, c, 255]);
+            }
+        }
+        frames.push(std::sync::Arc::new(f));
+    }
+    let aid = project.alloc_id();
+    let asset = cache
+        .insert_predecoded_video(aid, "wide.avi".into(), 160, 90, 10.0, 1.0, frames, None)
+        .unwrap();
+    project.assets.push(asset);
+
+    let v1 = project.first_track_of_kind(TrackKind::Video).unwrap();
+    let cid = project.alloc_id();
+    project.add_clip_to_track(
+        v1,
+        Clip::new(
+            cid,
+            "Wide Shot",
+            0.0,
+            1.0,
+            ClipContent::Video {
+                asset_id: aid,
+                audio: AudioProperties::default(),
+            },
+        ),
+    );
+
+    let path = analyze_reframe_path(&project, &cache, cid, ReframeConfig::default());
+    assert!(!path.is_empty());
+    let avg_cx: f32 = path.iter().map(|(_, p)| p[0]).sum::<f32>() / path.len() as f32;
+    assert!(avg_cx > 0.65, "Expected subject centroid on right side, got {avg_cx:.3}");
+
+    let kfs = apply_auto_reframe_to_clip(
+        &mut project,
+        &cache,
+        cid,
+        ReframeConfig {
+            target_aspect: ReframeTargetAspect::Portrait9x16,
+            ..ReframeConfig::default()
+        },
+    );
+    assert!(kfs >= 2);
+    let (_, c) = project.find_clip(cid).unwrap();
+    assert!(c.transform.scale_x > 2.5, "9:16 cover scale for 16:9 should be > 2.5");
+    assert!(c.transform.x < 0.5, "Pan X should shift left to center right-side subject");
+
+    let count = auto_reframe_project_to_aspect(&mut project, &cache, ReframeTargetAspect::Square1x1);
+    assert_eq!(count, 1);
+    assert_eq!((project.width, project.height), (1080, 1080));
+}
+
+#[test]
+fn test_edl_fcpxml_interchange_and_chapter_markers() {
+    use rust_video_editor::interchange::{
+        export_chapters_youtube, export_edl, export_fcpxml, export_ffmpeg_chapters_metadata,
+        import_edl, import_fcpxml,
+    };
+
+    let mut project = Project::default();
+    project.name = "Documentary Cut".into();
+    project.fps = 30.0;
+    let aid = project.alloc_id();
+    project.assets.push(MediaAsset {
+        id: aid,
+        name: "scene_01.mp4".into(),
+        path: PathBuf::from("/media/scene_01.mp4"),
+        kind: MediaKind::Video,
+        duration: 15.0,
+        width: 1920,
+        height: 1080,
+        fps: 30.0,
+        has_audio: true,
+        procedural_tag: None,
+    });
+
+    let v1 = project.first_track_of_kind(TrackKind::Video).unwrap();
+    let c1 = project.alloc_id();
+    let mut clip1 = Clip::new(
+        c1,
+        "Opening Shot",
+        0.0,
+        4.0,
+        ClipContent::Video {
+            asset_id: aid,
+            audio: AudioProperties::default(),
+        },
+    );
+    clip1.source_in = 1.0;
+    project.add_clip_to_track(v1, clip1);
+
+    let c2 = project.alloc_id();
+    let mut clip2 = Clip::new(
+        c2,
+        "Interview Close-Up",
+        4.0,
+        5.0,
+        ClipContent::Video {
+            asset_id: aid,
+            audio: AudioProperties::default(),
+        },
+    );
+    clip2.source_in = 6.0;
+    clip2.transition_in = ClipTransition {
+        kind: TransitionKind::CrossDissolve,
+        duration: 0.5,
+        easing: Easing::EaseInOut,
+    };
+    project.add_clip_to_track(v1, clip2);
+
+    project.add_marker(0.0, "Intro", None);
+    project.add_marker(4.0, "Main Interview", None);
+    project.add_marker(75.0, "Conclusion", None);
+
+    // 1. CMX 3600 EDL round-trip
+    let edl = export_edl(&project);
+    assert!(edl.contains("TITLE: Documentary Cut"));
+    assert!(edl.contains("* FROM CLIP NAME: Opening Shot"));
+    assert!(edl.contains("D    015"));
+    let from_edl = import_edl(&edl, 30.0).expect("import EDL");
+    assert_eq!(from_edl.name, "Documentary Cut");
+    assert_eq!(from_edl.markers.len(), 3);
+    let edl_vclips: usize = from_edl.tracks.iter().map(|t| t.clips.len()).sum();
+    assert_eq!(edl_vclips, 2);
+
+    // 2. FCPXML 1.9 round-trip
+    let xml = export_fcpxml(&project);
+    assert!(xml.contains("<fcpxml version=\"1.9\">"));
+    assert!(xml.contains("<asset-clip"));
+    assert!(xml.contains("<marker"));
+    let from_xml = import_fcpxml(&xml).expect("import FCPXML");
+    assert_eq!(from_xml.name, "Documentary Cut");
+    assert_eq!(from_xml.markers.len(), 3);
+    let xml_clips: usize = from_xml.tracks.iter().map(|t| t.clips.len()).sum();
+    assert_eq!(xml_clips, 2);
+
+    // 3. YouTube & FFmpeg Chapter Markers
+    let yt = export_chapters_youtube(&project);
+    assert!(yt.contains("00:00 Intro"));
+    assert!(yt.contains("00:04 Main Interview"));
+    assert!(yt.contains("01:15 Conclusion"));
+
+    let ffmeta = export_ffmpeg_chapters_metadata(&project);
+    assert!(ffmeta.starts_with(";FFMETADATA1"));
+    assert!(ffmeta.contains("[CHAPTER]"));
+    assert!(ffmeta.contains("title=Main Interview"));
+}

@@ -1,9 +1,10 @@
 use crate::audio::{
-    analyze_audio_loudness, compute_normalize_gain, detect_audio_beats,
+    analyze_audio_loudness, capture_noise_profile, compute_normalize_gain, detect_audio_beats,
     generate_auto_ducking_keyframes, trim_silence_from_clip,
 };
 use crate::compositor::{
-    apply_tracked_path_to_clip, track_point_in_video, MotionTrackConfig,
+    analyze_video_stabilization, apply_auto_reframe_to_clip, apply_tracked_path_to_clip,
+    track_point_in_video, MotionTrackConfig, ReframeConfig,
 };
 use crate::effects::eval_five_point_curve;
 use crate::media::detect_scene_cuts;
@@ -12,8 +13,9 @@ use crate::model::parse_cube_lut;
 use crate::model::{
     eval_cubic_bezier, BlendMode, ChromaKeyFilter, ClipContent, ClipId, ClipMask, ClipTransition,
     DrawingTool, Easing, EffectPreset, GeneratorKind, GeneratorShapeKind, LutPreset, MaskShape,
-    MirrorMode, SceneGroupId, TextAlign, TextAnimationKind, TrackId, TrackKind, TransitionKind,
-    VideoEffect, VideoEffectKind, VideoEffectParams, VisualizerStyle, SCENE_GROUP_PALETTE,
+    MirrorMode, ReframeTargetAspect, SceneGroupId, TextAlign, TextAnimationKind, TrackId,
+    TrackKind, TrackMatteKind, TransitionKind, VideoEffect, VideoEffectKind, VideoEffectParams,
+    VisualizerStyle, SCENE_GROUP_PALETTE,
 };
 use crate::ui::{CanvasMode, EditorApp};
 use eframe::egui;
@@ -87,6 +89,8 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     let mut detect_cuts_markers_req = false;
     let mut auto_split_cuts_req = false;
     let mut auto_sync_multicam_req = false;
+    let mut run_stabilize_req = false;
+    let mut run_auto_reframe_clip_req: Option<ReframeTargetAspect> = None;
     let mut start_mouse_track_requested = false;
     let mut stop_mouse_track_requested = false;
     let mut start_draw_record_requested = false;
@@ -584,6 +588,419 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                             auto_split_cuts_req = true;
                         }
                     });
+                });
+
+                // Item 31: Camera-Shake Video Stabilization
+                ui.separator();
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("Video Stabilization")
+                        .strong()
+                        .color(egui::Color32::from_rgb(130, 220, 255)),
+                )
+                .default_open(clip.stabilization.is_active())
+                .show(ui, |ui| {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut clip.stabilization.smoothness, 0.05..=1.0)
+                                .text("Smoothness")
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut clip.stabilization.max_zoom, 1.0..=1.5)
+                                .text("Max Auto-Zoom")
+                                .suffix("x")
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .small_button("Analyze & Stabilize")
+                            .on_hover_text("Estimate camera shake via multi-block motion analysis and smooth trajectory")
+                            .clicked()
+                        {
+                            run_stabilize_req = true;
+                        }
+                        if !clip.stabilization.samples.is_empty() {
+                            if ui
+                                .checkbox(&mut clip.stabilization.enabled, "Enabled")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui.small_button("Clear").clicked() {
+                                clip.stabilization.samples.clear();
+                                clip.stabilization.enabled = false;
+                                changed = true;
+                            }
+                        }
+                    });
+                    if !clip.stabilization.samples.is_empty() {
+                        let zoom = clip
+                            .stabilization
+                            .samples
+                            .first()
+                            .map(|s| s.scale)
+                            .unwrap_or(1.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} analyzed frames  |  Auto-Zoom: {:.2}x",
+                                clip.stabilization.samples.len(),
+                                zoom
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
+                });
+
+                // Item 39: Smart Auto-Reframe (16:9 -> 9:16 / 1:1 / 4:5)
+                ui.separator();
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("Smart Auto-Reframe (Social Aspect)")
+                        .strong()
+                        .color(egui::Color32::from_rgb(255, 190, 120)),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::ComboBox::from_id_salt("reframe_aspect_combo")
+                        .selected_text(app.reframe_target_aspect.label())
+                        .width(190.0)
+                        .show_ui(ui, |ui| {
+                            for &asp in ReframeTargetAspect::ALL {
+                                ui.selectable_value(
+                                    &mut app.reframe_target_aspect,
+                                    asp,
+                                    asp.label(),
+                                );
+                            }
+                        });
+                    if ui
+                        .small_button("Auto-Reframe This Clip")
+                        .on_hover_text("Track subject saliency/motion and generate smooth pan keyframes for target aspect")
+                        .clicked()
+                    {
+                        run_auto_reframe_clip_req = Some(app.reframe_target_aspect);
+                    }
+                });
+            }
+
+            // Items 34 & 35: Layer Parenting, Track Matte, 3D Corner-Pin, Anchor, Drop Shadow & Motion Blur
+            if clip.is_visual() {
+                ui.separator();
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("3D Perspective, Anchor, Shadow & Motion Blur")
+                        .strong()
+                        .color(egui::Color32::from_rgb(175, 185, 255)),
+                )
+                .default_open(
+                    clip.corner_pin.is_active()
+                        || clip.drop_shadow.enabled
+                        || clip.motion_blur_shutter_deg > 1.0,
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Anchor Pivot:").small());
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut clip.anchor[0])
+                                    .speed(0.01)
+                                    .range(0.0..=1.0)
+                                    .prefix("X:"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut clip.anchor[1])
+                                    .speed(0.01)
+                                    .range(0.0..=1.0)
+                                    .prefix("Y:"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if clip.anchor != [0.5, 0.5] && ui.small_button("Center").clicked() {
+                            clip.anchor = [0.5, 0.5];
+                            changed = true;
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut clip.corner_pin.enabled, "3D Tilt / Corner Pin")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if clip.corner_pin.is_active() && ui.small_button("Reset").clicked() {
+                            clip.corner_pin.reset();
+                            changed = true;
+                        }
+                    });
+                    if clip.corner_pin.enabled {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut clip.corner_pin.pitch_deg, -65.0..=65.0)
+                                    .text("3D Pitch")
+                                    .suffix("°"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut clip.corner_pin.yaw_deg, -65.0..=65.0)
+                                    .text("3D Yaw")
+                                    .suffix("°"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        egui::Grid::new("corner_pin_grid")
+                            .num_columns(3)
+                            .spacing([6.0, 4.0])
+                            .show(ui, |ui| {
+                                for (lbl, pt) in [
+                                    ("TL", &mut clip.corner_pin.tl),
+                                    ("TR", &mut clip.corner_pin.tr),
+                                    ("BR", &mut clip.corner_pin.br),
+                                    ("BL", &mut clip.corner_pin.bl),
+                                ] {
+                                    ui.label(egui::RichText::new(lbl).small());
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut pt[0])
+                                                .speed(0.01)
+                                                .range(-0.5..=1.5)
+                                                .prefix("x:"),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut pt[1])
+                                                .speed(0.01)
+                                                .range(-0.5..=1.5)
+                                                .prefix("y:"),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut clip.drop_shadow.enabled, "Clip Drop Shadow")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if clip.drop_shadow.enabled {
+                        ui.horizontal(|ui| {
+                            ui.label("Color:");
+                            if ui
+                                .color_edit_button_srgba_unmultiplied(&mut clip.drop_shadow.color)
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut clip.drop_shadow.opacity, 0.0..=1.0)
+                                        .text("Alpha")
+                                        .fixed_decimals(2),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut clip.drop_shadow.offset_x, -0.08..=0.08)
+                                    .text("Offset X")
+                                    .fixed_decimals(3),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut clip.drop_shadow.offset_y, -0.08..=0.08)
+                                    .text("Offset Y")
+                                    .fixed_decimals(3),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut clip.drop_shadow.blur_px, 0.0..=32.0)
+                                    .text("Blur")
+                                    .suffix(" px"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut clip.motion_blur_shutter_deg, 0.0..=360.0)
+                                .text("Motion Blur Shutter")
+                                .suffix("°"),
+                        )
+                        .on_hover_text("Multi-sample shutter-angle motion blur on keyframed / parented motion (180° = cinematic)")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if clip.motion_blur_shutter_deg > 1.0 {
+                        let mut smp = clip.motion_blur_samples as u32;
+                        if ui
+                            .add(egui::Slider::new(&mut smp, 2..=8).text("Blur Samples"))
+                            .changed()
+                        {
+                            clip.motion_blur_samples = smp as u8;
+                            changed = true;
+                        }
+                    }
+                });
+
+                // Item 34: Layer Parenting, Clip Linking & Track Matte
+                ui.separator();
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("Layer Parenting & Track Matte")
+                        .strong()
+                        .color(egui::Color32::from_rgb(135, 230, 200)),
+                )
+                .default_open(
+                    clip.parent_clip_id.is_some()
+                        || clip.track_matte.is_active()
+                        || clip.linked_group_id.is_some(),
+                )
+                .show(ui, |ui| {
+                    let parent_label = clip
+                        .parent_clip_id
+                        .and_then(|pid| app.project.find_clip(pid).map(|(_, c)| c.name.clone()))
+                        .unwrap_or_else(|| "None".to_string());
+                    egui::ComboBox::from_id_salt("parent_clip_combo")
+                        .selected_text(format!("Parent: {parent_label}"))
+                        .width(195.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(clip.parent_clip_id.is_none(), "None")
+                                .clicked()
+                            {
+                                clip.parent_clip_id = None;
+                                changed = true;
+                            }
+                            for tr in &app.project.tracks {
+                                for other in &tr.clips {
+                                    if other.id != clip_id && other.is_visual() {
+                                        if ui
+                                            .selectable_label(
+                                                clip.parent_clip_id == Some(other.id),
+                                                &other.name,
+                                            )
+                                            .clicked()
+                                        {
+                                            clip.parent_clip_id = Some(other.id);
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                    let matte_track_label = clip
+                        .track_matte
+                        .source_track_id
+                        .and_then(|tid| {
+                            app.project
+                                .tracks
+                                .iter()
+                                .find(|t| t.id == tid)
+                                .map(|t| t.name.clone())
+                        })
+                        .unwrap_or_else(|| "None".to_string());
+                    egui::ComboBox::from_id_salt("track_matte_src_combo")
+                        .selected_text(format!("Matte Track: {matte_track_label}"))
+                        .width(195.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(clip.track_matte.source_track_id.is_none(), "None")
+                                .clicked()
+                            {
+                                clip.track_matte.source_track_id = None;
+                                changed = true;
+                            }
+                            for tr in &app.project.tracks {
+                                if tr.kind == TrackKind::Video {
+                                    if ui
+                                        .selectable_label(
+                                            clip.track_matte.source_track_id == Some(tr.id),
+                                            &tr.name,
+                                        )
+                                        .clicked()
+                                    {
+                                        clip.track_matte.source_track_id = Some(tr.id);
+                                        if clip.track_matte.kind == TrackMatteKind::None {
+                                            clip.track_matte.kind = TrackMatteKind::Alpha;
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("track_matte_mode_combo")
+                        .selected_text(format!("Matte Mode: {}", clip.track_matte.kind.label()))
+                        .width(195.0)
+                        .show_ui(ui, |ui| {
+                            for &mk in TrackMatteKind::ALL {
+                                if ui
+                                    .selectable_label(clip.track_matte.kind == mk, mk.label())
+                                    .clicked()
+                                {
+                                    clip.track_matte.kind = mk;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    if clip.linked_group_id.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Linked Clip Group Active")
+                                    .small()
+                                    .color(egui::Color32::from_rgb(255, 215, 115)),
+                            );
+                            if ui.small_button("Unlink").clicked() {
+                                clip.linked_group_id = None;
+                                changed = true;
+                            }
+                        });
+                    }
                 });
             }
 
@@ -2141,6 +2558,75 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 changed = true;
                             }
                         }
+
+                        // Item 38: Spectral Audio Noise Reduction & Split-Band De-Esser
+                        ui.separator();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut audio.effects.denoise_strength, 0.0..=1.0)
+                                    .text("Spectral Denoise")
+                                    .fixed_decimals(2),
+                            )
+                            .on_hover_text("STFT spectral subtraction noise reduction")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if let Some(abuf) = app.media_cache.audio.get(&clip_asset_id) {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .small_button("Capture Noise Profile (0.5s)")
+                                    .on_hover_text("Samples 0.5s at the playhead as the room-tone noise floor for Spectral Denoise")
+                                    .clicked()
+                                {
+                                    let local_t = (playhead - clip.start_time).clamp(0.0, clip.duration);
+                                    let src_t = clip.source_in + local_t;
+                                    audio.effects.noise_profile =
+                                        capture_noise_profile(abuf, src_t, src_t + 0.5);
+                                    if audio.effects.denoise_strength < 0.05 {
+                                        audio.effects.denoise_strength = 0.55;
+                                    }
+                                    changed = true;
+                                }
+                                if audio.effects.has_noise_profile() {
+                                    ui.label(
+                                        egui::RichText::new("Profile OK")
+                                            .small()
+                                            .color(egui::Color32::from_rgb(120, 230, 155)),
+                                    );
+                                    if ui.small_button("Clr").clicked() {
+                                        audio.effects.noise_profile = [0.0; 32];
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut audio.effects.deesser_amount, 0.0..=1.0)
+                                    .text("De-Esser")
+                                    .fixed_decimals(2),
+                            )
+                            .on_hover_text("Split-band vocal sibilance attenuation")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if audio.effects.deesser_amount > 0.01 {
+                            if ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut audio.effects.deesser_freq_hz,
+                                        4000.0..=10000.0,
+                                    )
+                                    .text("De-Ess Freq")
+                                    .suffix(" Hz"),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
                         if audio.effects.is_active() && ui.small_button("Reset Audio FX").clicked() {
                             audio.effects.reset();
                             changed = true;
@@ -2591,6 +3077,42 @@ pub fn show_inspector(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     if auto_sync_multicam_req {
         app.auto_sync_multicam(clip_id);
+    }
+    if run_stabilize_req {
+        let (smoothness, max_zoom) = app
+            .project
+            .find_clip(clip_id)
+            .map(|(_, c)| (c.stabilization.smoothness, c.stabilization.max_zoom))
+            .unwrap_or((0.5, 1.2));
+        let stab = analyze_video_stabilization(
+            &app.project,
+            &app.media_cache,
+            clip_id,
+            smoothness,
+            max_zoom,
+            12.0,
+        );
+        let n = stab.samples.len();
+        app.push_undo();
+        if let Some((_, c)) = app.project.find_clip_mut(clip_id) {
+            c.stabilization = stab;
+        }
+        app.mark_dirty();
+        app.status_toast = format!("Video Stabilization complete ({n} smoothed camera samples).");
+    }
+    if let Some(target_aspect) = run_auto_reframe_clip_req {
+        app.push_undo();
+        let cfg = ReframeConfig {
+            target_aspect,
+            ..ReframeConfig::default()
+        };
+        let cache = std::sync::Arc::clone(&app.media_cache);
+        let kfs = apply_auto_reframe_to_clip(&mut app.project, &cache, clip_id, cfg);
+        app.mark_dirty();
+        app.status_toast = format!(
+            "Auto-Reframed clip to {} ({kfs} pan keyframes).",
+            target_aspect.label()
+        );
     }
     if delete_requested {
         app.push_undo();

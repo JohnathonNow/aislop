@@ -7,6 +7,32 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
     // Top preview mode toolbar
     ui.horizontal(|ui| {
         if ui
+            .selectable_label(!app.source_monitor.active, "Program")
+            .on_hover_text("View composited Timeline Program Monitor")
+            .clicked()
+        {
+            app.source_monitor.active = false;
+        }
+        if ui
+            .selectable_label(app.source_monitor.active, "Source")
+            .on_hover_text("Scrub Media Bin assets, mark In/Out, save Subclips & 3-point Insert/Overwrite")
+            .clicked()
+        {
+            app.source_monitor.active = true;
+            if app.source_monitor.asset_id.is_none() {
+                if let Some(first) = app.project.assets.first() {
+                    app.open_in_source_monitor(first.id);
+                }
+            }
+        }
+        ui.separator();
+
+        if app.source_monitor.active {
+            show_source_monitor_bar(app, ui);
+            return;
+        }
+
+        if ui
             .selectable_label(
                 app.canvas_mode == CanvasMode::SelectAndMove
                     && !app.mouse_recorder.active
@@ -207,6 +233,24 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                     }
                 });
             if ui
+                .selectable_label(app.gpu_compositor.enabled, "GPU")
+                .on_hover_text(match &app.gpu_compositor.status {
+                    crate::gpu_compositor::GpuCompositorStatus::Available { renderer } => {
+                        format!("GPU Shader Compositor Active: {renderer}")
+                    }
+                    crate::gpu_compositor::GpuCompositorStatus::FallbackCpu { reason } => {
+                        format!("GPU Fallback to CPU ({reason})")
+                    }
+                    crate::gpu_compositor::GpuCompositorStatus::Disabled => {
+                        "GPU Shader Compositor Disabled (CPU mode)".to_string()
+                    }
+                })
+                .clicked()
+            {
+                app.gpu_compositor.enabled = !app.gpu_compositor.enabled;
+                app.mark_dirty();
+            }
+            if ui
                 .selectable_label(app.show_video_scopes, "Scopes")
                 .on_hover_text("Toggle live RGB Histogram, Luma Waveform & Vectorscope monitor")
                 .clicked()
@@ -265,6 +309,11 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
     });
 
     ui.separator();
+
+    if app.source_monitor.active {
+        show_source_monitor_viewport(app, ui);
+        return;
+    }
 
     // Reserve space for transport controls at bottom of preview area
     let transport_height = 54.0;
@@ -1528,4 +1577,192 @@ fn draw_video_scopes_panel(app: &mut EditorApp, ui: &mut egui::Ui, rect: egui::R
             }
         }
     }
+}
+
+/// Top bar controls when Source Monitor mode is active (Item 33).
+fn show_source_monitor_bar(app: &mut EditorApp, ui: &mut egui::Ui) {
+    let assets = app.project.assets.clone();
+    let cur_name = app
+        .source_monitor
+        .asset_id
+        .and_then(|aid| app.project.get_asset(aid))
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| "(Select Asset)".to_string());
+
+    egui::ComboBox::from_id_salt("source_mon_asset")
+        .selected_text(cur_name)
+        .width(155.0)
+        .show_ui(ui, |ui| {
+            for a in &assets {
+                if ui
+                    .selectable_label(app.source_monitor.asset_id == Some(a.id), &a.name)
+                    .clicked()
+                {
+                    app.open_in_source_monitor(a.id);
+                }
+            }
+        });
+
+    let has_asset = app.source_monitor.asset_id.is_some();
+    if ui
+        .add_enabled(has_asset, egui::Button::new("Mark In").small())
+        .clicked()
+    {
+        app.source_monitor.in_point = Some(app.source_monitor.playhead);
+        if let Some(o) = app.source_monitor.out_point {
+            if o <= app.source_monitor.playhead + 0.05 {
+                app.source_monitor.out_point = Some(app.source_monitor.playhead + 0.5);
+            }
+        }
+    }
+    if ui
+        .add_enabled(has_asset, egui::Button::new("Mark Out").small())
+        .clicked()
+    {
+        app.source_monitor.out_point = Some(app.source_monitor.playhead);
+        if let Some(i) = app.source_monitor.in_point {
+            if i >= app.source_monitor.playhead - 0.05 {
+                app.source_monitor.in_point = Some((app.source_monitor.playhead - 0.5).max(0.0));
+            }
+        }
+    }
+    if ui
+        .add_enabled(has_asset, egui::Button::new("Save Subclip").small())
+        .on_hover_text("Save the marked In–Out range as a reusable Subclip in the Media Bin")
+        .clicked()
+    {
+        app.save_source_monitor_subclip();
+    }
+    ui.separator();
+    if ui
+        .add_enabled(
+            has_asset,
+            egui::Button::new(
+                egui::RichText::new("Insert (Ripple)")
+                    .small()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(egui::Color32::from_rgb(46, 138, 96)),
+        )
+        .on_hover_text("3-point Insert: inserts In–Out range at timeline playhead and shifts downstream clips right")
+        .clicked()
+    {
+        app.source_monitor_insert_or_overwrite(true);
+    }
+    if ui
+        .add_enabled(
+            has_asset,
+            egui::Button::new(
+                egui::RichText::new("Overwrite")
+                    .small()
+                    .color(egui::Color32::WHITE),
+            )
+            .fill(egui::Color32::from_rgb(56, 112, 198)),
+        )
+        .on_hover_text("3-point Overwrite: places In–Out range at timeline playhead, trimming/replacing overlapping clips")
+        .clicked()
+    {
+        app.source_monitor_insert_or_overwrite(false);
+    }
+}
+
+/// Source Monitor video preview & In/Out scrubber (Item 33).
+fn show_source_monitor_viewport(app: &mut EditorApp, ui: &mut egui::Ui) {
+    let Some(asset_id) = app.source_monitor.asset_id else {
+        ui.centered_and_justified(|ui| {
+            ui.label(
+                egui::RichText::new(
+                    "Source Monitor — click 'Source' on any Media Bin asset to preview, mark In/Out, create Subclips, or 3-point Insert/Overwrite.",
+                )
+                .weak(),
+            );
+        });
+        return;
+    };
+    let Some(asset) = app.project.get_asset(asset_id).cloned() else {
+        return;
+    };
+
+    let dur = asset.duration.max(0.1);
+    app.source_monitor.playhead = app.source_monitor.playhead.clamp(0.0, dur);
+    let avail = ui.available_size();
+    let vp_h = (avail.y - 62.0).max(120.0);
+    let (vp_rect, _) = ui.allocate_exact_size(egui::vec2(avail.x, vp_h), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(vp_rect, 4.0, egui::Color32::from_rgb(12, 14, 19));
+
+    if asset.kind != crate::model::MediaKind::Audio {
+        let frame_key = (asset.id, (app.source_monitor.playhead * 30.0).round() as i64);
+        if app.source_monitor.last_rendered != Some(frame_key)
+            || app.source_monitor.texture.is_none()
+        {
+            if let Some(frame) = app.media_cache.get_visual_frame_with_proxy(
+                &asset,
+                app.source_monitor.playhead,
+                640,
+                360,
+                app.project.use_proxies,
+            ) {
+                let ci = egui::ColorImage::from_rgba_unmultiplied(
+                    [frame.width as usize, frame.height as usize],
+                    &frame.data,
+                );
+                app.source_monitor.texture = Some(ui.ctx().load_texture(
+                    "source_monitor_tex",
+                    ci,
+                    egui::TextureOptions::LINEAR,
+                ));
+                app.source_monitor.last_rendered = Some(frame_key);
+            }
+        }
+        if let Some(tex) = &app.source_monitor.texture {
+            let sz = tex.size_vec2();
+            let ar = (sz.x / sz.y.max(1.0)).max(0.1);
+            let iw = (vp_rect.width() - 16.0).max(32.0);
+            let ih = (vp_rect.height() - 16.0).max(32.0);
+            let (dw, dh) = if iw / ih > ar {
+                (ih * ar, ih)
+            } else {
+                (iw, iw / ar)
+            };
+            let dest = egui::Rect::from_center_size(vp_rect.center(), egui::vec2(dw, dh));
+            ui.painter().image(
+                tex.id(),
+                dest,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        }
+    } else {
+        ui.painter().text(
+            vp_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("Audio Source: {} ({:.2}s)", asset.name, dur),
+            egui::FontId::proportional(15.0),
+            egui::Color32::from_rgb(130, 225, 155),
+        );
+    }
+
+    // Source scrubber & In/Out readout
+    ui.add_space(4.0);
+    let in_t = app.source_monitor.in_point.unwrap_or(0.0).clamp(0.0, dur);
+    let out_t = app.source_monitor.out_point.unwrap_or(dur).clamp(in_t, dur);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!(
+                "SRC {}  |  In: {}  Out: {}  Dur: {:.2}s",
+                format_timecode(app.source_monitor.playhead),
+                format_timecode(in_t),
+                format_timecode(out_t),
+                (out_t - in_t).max(0.0)
+            ))
+            .monospace()
+            .small(),
+        );
+    });
+    ui.add(
+        egui::Slider::new(&mut app.source_monitor.playhead, 0.0..=dur)
+            .suffix("s")
+            .fixed_decimals(2),
+    );
 }

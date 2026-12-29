@@ -2,6 +2,8 @@ pub mod audio;
 pub mod compositor;
 pub mod effects;
 pub mod export;
+pub mod gpu_compositor;
+pub mod interchange;
 pub mod media;
 pub mod model;
 pub mod subtitles;

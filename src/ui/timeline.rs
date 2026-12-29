@@ -2,7 +2,7 @@ use crate::model::{
     ClipContent, ClipId, ClipTransition, Easing, EffectPreset, MarkerId, SceneGroupId, TrackId,
     TrackKind, TransitionKind, VideoEffectKind,
 };
-use crate::ui::EditorApp;
+use crate::ui::{EditorApp, TimelineTool};
 use eframe::egui;
 use std::collections::HashMap;
 
@@ -11,6 +11,9 @@ pub enum ClipDragMode {
     Move,
     TrimLeft,
     TrimRight,
+    Slip,
+    Slide,
+    Roll,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +49,8 @@ pub struct TimelineDragState {
     pub orig_duration: f64,
     pub orig_source_in: f64,
     pub last_trim_end: f64,
+    pub last_drag_dt: f64,
+    pub roll_partner_clip: Option<(ClipId, bool)>,
     pub drag_origin_x: f32,
     pub multi_orig_starts: HashMap<ClipId, f64>,
     pub marquee_origin: Option<egui::Pos2>,
@@ -92,6 +97,8 @@ enum PendingTimelineAction {
     DetachAudio(ClipId),
     DecomposeCompound(ClipId),
     SelectTrack(TrackId),
+    CloseTrackGaps(TrackId),
+    RazorCut(ClipId, f64),
     DeleteMarker(MarkerId),
 }
 
@@ -167,6 +174,51 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
             };
             if ui.small_button(lbl).clicked() {
                 app.project.set_all_scene_groups_collapsed(any_expanded);
+            }
+        }
+
+        ui.separator();
+
+        // Item 32: Timeline Editing Tool Palette (Select / Razor / Slip / Slide / Roll)
+        for &tool in TimelineTool::ALL {
+            if ui
+                .selectable_label(app.timeline_tool == tool, tool.label())
+                .on_hover_text(tool.tooltip())
+                .clicked()
+            {
+                app.timeline_tool = tool;
+            }
+        }
+
+        ui.separator();
+
+        if ui
+            .add_enabled(
+                app.selected_clips.len() >= 2,
+                egui::Button::new("Link").small(),
+            )
+            .on_hover_text("Link selected clips together (Ctrl+L)")
+            .clicked()
+        {
+            app.link_selected_clips();
+        }
+        if ui
+            .small_button("Close Gaps")
+            .on_hover_text("Pack clips contiguously on the selected track (or first video track)")
+            .clicked()
+        {
+            let target_tid = app
+                .selected_track
+                .or_else(|| {
+                    app.selected_clip
+                        .and_then(|cid| app.project.find_clip(cid).map(|(tid, _)| tid))
+                })
+                .or_else(|| app.project.tracks.first().map(|t| t.id));
+            if let Some(tid) = target_tid {
+                app.push_undo();
+                let moved = app.project.close_gaps_on_track(tid);
+                app.mark_dirty();
+                app.status_toast = format!("Closed gaps on track ({moved} clip(s) shifted).");
             }
         }
 
@@ -1216,6 +1268,12 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                     );
                                     ui.close_menu();
                                 }
+                                ui.separator();
+                                if ui.button("Close All Gaps on Track").clicked() {
+                                    pending_actions
+                                        .push(PendingTimelineAction::CloseTrackGaps(track_id));
+                                    ui.close_menu();
+                                }
                             });
                             if can_delete_track
                                 && ui
@@ -1600,9 +1658,21 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                             };
                             painter.rect_stroke(clip_rect, 4.0, border, egui::StrokeKind::Inside);
 
-                            // Clip title text + speed/reverse/freeze badges (clipped to clip rect)
+                            // Clip title text + speed/reverse/freeze/link/stab badges (clipped to clip rect)
                             let clip_painter = painter.with_clip_rect(clip_rect.shrink(3.0));
                             let mut title_display = clip.name.clone();
+                            if clip.linked_group_id.is_some() {
+                                title_display.push_str(" [LNK]");
+                            }
+                            if clip.stabilization.is_active() {
+                                title_display.push_str(" [STAB]");
+                            }
+                            if clip.corner_pin.is_active() {
+                                title_display.push_str(" [3D]");
+                            }
+                            if clip.track_matte.is_active() {
+                                title_display.push_str(" [MATTE]");
+                            }
                             if clip.freeze_frame.is_some() {
                                 title_display.push_str(" [FREEZE]");
                             } else {
@@ -1622,14 +1692,23 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 egui::Color32::WHITE,
                             );
 
-                            // Interactive clip drag + left/right edge trim + Shift multi-select + right-click menu
+                            // Interactive clip drag + left/right edge trim + Razor/Slip/Slide/Roll tools + right-click menu
                             let resp = ui.interact(
                                 clip_rect,
                                 ui.id().with(("clip_rect", clip.id)),
                                 egui::Sense::click_and_drag(),
                             );
                             if resp.clicked() {
-                                if ui.input(|i| i.modifiers.shift) {
+                                if app.timeline_tool == TimelineTool::Razor && !effective_locked {
+                                    let cut_t = resp
+                                        .interact_pointer_pos()
+                                        .map(|p| {
+                                            ((p.x - lane_rect.min.x) / pps).max(0.0) as f64
+                                        })
+                                        .unwrap_or(app.playhead);
+                                    pending_actions
+                                        .push(PendingTimelineAction::RazorCut(clip.id, cut_t));
+                                } else if ui.input(|i| i.modifiers.shift) {
                                     app.toggle_select_clip(clip.id);
                                 } else {
                                     app.select_single_clip(clip.id);
@@ -1864,7 +1943,7 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 });
                             }
 
-                            if !effective_locked {
+                            if !effective_locked && app.timeline_tool != TimelineTool::Razor {
                                 if resp.drag_started() {
                                     app.push_undo();
                                     let ptr_x = resp
@@ -1872,12 +1951,54 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         .map(|p| p.x)
                                         .unwrap_or(clip_rect.center().x);
                                     let edge = 8.0_f32.min(clip_rect.width() * 0.25);
-                                    let mode = if (ptr_x - clip_rect.min.x).abs() <= edge {
-                                        ClipDragMode::TrimLeft
-                                    } else if (ptr_x - clip_rect.max.x).abs() <= edge {
-                                        ClipDragMode::TrimRight
-                                    } else {
-                                        ClipDragMode::Move
+                                    let mut roll_partner = None;
+                                    let mode = match app.timeline_tool {
+                                        TimelineTool::Slip => ClipDragMode::Slip,
+                                        TimelineTool::Slide => ClipDragMode::Slide,
+                                        TimelineTool::Roll => {
+                                            let near_left = (ptr_x - clip_rect.min.x).abs()
+                                                < (ptr_x - clip_rect.max.x).abs();
+                                            if let Some(tr) = app
+                                                .project
+                                                .tracks
+                                                .iter()
+                                                .find(|t| t.id == track_id)
+                                            {
+                                                if near_left {
+                                                    roll_partner = tr
+                                                        .clips
+                                                        .iter()
+                                                        .find(|c| {
+                                                            c.id != clip.id
+                                                                && (c.end_time() - clip.start_time)
+                                                                    .abs()
+                                                                    <= 0.08
+                                                        })
+                                                        .map(|c| (c.id, true));
+                                                } else {
+                                                    roll_partner = tr
+                                                        .clips
+                                                        .iter()
+                                                        .find(|c| {
+                                                            c.id != clip.id
+                                                                && (c.start_time - clip.end_time())
+                                                                    .abs()
+                                                                    <= 0.08
+                                                        })
+                                                        .map(|c| (c.id, false));
+                                                }
+                                            }
+                                            ClipDragMode::Roll
+                                        }
+                                        TimelineTool::Select | TimelineTool::Razor => {
+                                            if (ptr_x - clip_rect.min.x).abs() <= edge {
+                                                ClipDragMode::TrimLeft
+                                            } else if (ptr_x - clip_rect.max.x).abs() <= edge {
+                                                ClipDragMode::TrimRight
+                                            } else {
+                                                ClipDragMode::Move
+                                            }
+                                        }
                                     };
                                     app.timeline_drag.clip_id = Some(clip.id);
                                     app.timeline_drag.mode = Some(mode);
@@ -1885,14 +2006,30 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                     app.timeline_drag.orig_duration = clip.duration;
                                     app.timeline_drag.orig_source_in = clip.source_in;
                                     app.timeline_drag.last_trim_end = clip.end_time();
+                                    app.timeline_drag.last_drag_dt = 0.0;
+                                    app.timeline_drag.roll_partner_clip = roll_partner;
                                     app.timeline_drag.drag_origin_x = ptr_x;
                                     app.timeline_drag.multi_orig_starts.clear();
-                                    if mode == ClipDragMode::Move && app.selected_clips.len() > 1 {
-                                        for &sid in &app.selected_clips {
-                                            if let Some((_, sc)) = app.project.find_clip(sid) {
-                                                app.timeline_drag
-                                                    .multi_orig_starts
-                                                    .insert(sid, sc.start_time);
+                                    if mode == ClipDragMode::Move {
+                                        let mut move_set: Vec<ClipId> =
+                                            if app.selected_clips.len() > 1 {
+                                                app.selected_clips.iter().copied().collect()
+                                            } else {
+                                                vec![clip.id]
+                                            };
+                                        // Automatically include linked clips in synchronized move
+                                        for linked_id in app.project.linked_clip_ids(clip.id) {
+                                            if !move_set.contains(&linked_id) {
+                                                move_set.push(linked_id);
+                                            }
+                                        }
+                                        if move_set.len() > 1 {
+                                            for sid in move_set {
+                                                if let Some((_, sc)) = app.project.find_clip(sid) {
+                                                    app.timeline_drag
+                                                        .multi_orig_starts
+                                                        .insert(sid, sc.start_time);
+                                                }
                                             }
                                         }
                                     }
@@ -2020,6 +2157,45 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
                                                             .max(0.0);
                                                 }
                                                 app.mark_dirty();
+                                            }
+                                            Some(ClipDragMode::Slip) => {
+                                                let asset_dur = match &clip.content {
+                                                    ClipContent::Video { asset_id, .. }
+                                                    | ClipContent::Audio { asset_id, .. } => app
+                                                        .project
+                                                        .get_asset(*asset_id)
+                                                        .map(|a| a.duration),
+                                                    _ => None,
+                                                };
+                                                let step_dt = dt - app.timeline_drag.last_drag_dt;
+                                                app.timeline_drag.last_drag_dt = dt;
+                                                if app.project.slip_clip(clip.id, -step_dt, asset_dur)
+                                                {
+                                                    app.mark_dirty();
+                                                }
+                                            }
+                                            Some(ClipDragMode::Slide) => {
+                                                let step_dt = dt - app.timeline_drag.last_drag_dt;
+                                                app.timeline_drag.last_drag_dt = dt;
+                                                if app.project.slide_clip(clip.id, step_dt) {
+                                                    app.mark_dirty();
+                                                }
+                                            }
+                                            Some(ClipDragMode::Roll) => {
+                                                let step_dt = dt - app.timeline_drag.last_drag_dt;
+                                                app.timeline_drag.last_drag_dt = dt;
+                                                if let Some((partner_id, partner_is_left)) =
+                                                    app.timeline_drag.roll_partner_clip
+                                                {
+                                                    let (l_id, r_id) = if partner_is_left {
+                                                        (partner_id, clip.id)
+                                                    } else {
+                                                        (clip.id, partner_id)
+                                                    };
+                                                    if app.project.roll_edit(l_id, r_id, step_dt) {
+                                                        app.mark_dirty();
+                                                    }
+                                                }
                                             }
                                             None => {}
                                         }
@@ -2466,6 +2642,20 @@ pub fn show_timeline(app: &mut EditorApp, ui: &mut egui::Ui) {
             }
             PendingTimelineAction::SelectTrack(tid) => {
                 app.select_track(tid);
+            }
+            PendingTimelineAction::CloseTrackGaps(tid) => {
+                app.push_undo();
+                let n = app.project.close_gaps_on_track(tid);
+                app.mark_dirty();
+                app.status_toast = format!("Closed gaps on track ({n} clip(s) shifted).");
+            }
+            PendingTimelineAction::RazorCut(cid, cut_t) => {
+                app.push_undo();
+                if let Some(new_id) = app.project.split_clip(cid, cut_t) {
+                    app.select_single_clip(new_id);
+                    app.mark_dirty();
+                    app.status_toast = format!("Razor cut clip at {:.2}s.", cut_t);
+                }
             }
             PendingTimelineAction::DeleteMarker(mid) => {
                 app.push_undo();

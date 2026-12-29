@@ -89,3 +89,33 @@
 
 30. [x] **Command Palette, Custom Keyboard Shortcuts & Workspace Layouts**
     - Added searchable `Ctrl+K` Command Palette (`show_command_palette_window`), persistent remappable `ShortcutConfig` modal (`Keys`, supporting `A`–`Z`, `0`–`9`, `F1`–`F12`), and 4 switchable `WorkspaceLayout` presets (*Editing*, *Color*, *Audio*, *Compact*) (`src/ui/mod.rs`).
+
+31. [x] **Video Stabilization (Camera Shake Analysis & Auto-Zoom Smoothing)**
+    - Added `VideoStabilization` & `StabilizationSample` with pure-Rust 3x3-block SAD motion estimation (`analyze_video_stabilization`), Gaussian trajectory smoothing, automatic border-hiding zoom crop, compositor integration, and Video Inspector controls (`src/model.rs`, `src/compositor.rs`, `src/ui/inspector.rs`).
+
+32. [x] **Professional Timeline Trim Tools (Razor, Slip, Slide, Roll & Close Gaps)**
+    - Added `TimelineTool` palette (`Select (V)`, `Razor (C)`, `Slip (Y)`, `Slide (U)`, `Roll (N)`), `slip_clip` / `slide_clip` / `roll_edit` / `close_gaps_on_track` operations, interactive timeline drag & click-to-cut handling, and per-track "Close All Gaps" (`src/model.rs`, `src/ui/timeline.rs`, `src/ui/mod.rs`).
+
+33. [x] **Source Monitor, 3-Point Editing (Insert / Overwrite) & Subclips**
+    - Added `SourceMonitorState` (`Program` / `Source` monitor switcher), `Subclip` storage & Media Bin panel, source `In`/`Out` marking, and 3-point `insert_range_at` Insert (ripple) & Overwrite editing (`src/model.rs`, `src/ui/preview.rs`, `src/ui/media_bin.rs`, `src/ui/mod.rs`).
+
+34. [x] **Track Mattes (Alpha / Luma Matte), Clip Linking & Layer Parenting**
+    - Added hierarchical parent-child transform inheritance (`Clip::parent_clip_id` & `evaluate_world_transform`), synchronized Video+Audio clip linking (`linked_group_id`, `Ctrl+L`), and `TrackMatte` (`Alpha`, `AlphaInverted`, `Luma`, `LumaInverted` via `apply_track_matte`) (`src/model.rs`, `src/compositor.rs`, `src/ui/timeline.rs`, `src/ui/inspector.rs`, `src/ui/mod.rs`).
+
+35. [x] **3D Corner-Pin Perspective, Custom Anchor Points, Drop Shadow & Motion Blur**
+    - Added adjustable `Clip::anchor` pivot points, 4-point projective homography `CornerPin` (`solve_homography_3x3`) & 3D pitch/yaw tilt, `ClipDropShadow` (separable box-blurred shadow layer), and multi-sample shutter-angle motion blur (`motion_blur_shutter_deg`) (`src/model.rs`, `src/compositor.rs`, `src/ui/inspector.rs`).
+
+36. [x] **GPU-Accelerated Compositing & Effects Pipeline (`glow` OpenGL / WebGL2)**
+    - Added `src/gpu_compositor.rs` (`GpuCompositor`, `GpuGradeUniforms`, OpenGL 3.3 Core / WebGL2 ES 3.00 shaders) for GPU color grading, chroma key, crop/masks & A/B split with automatic CPU fallback and live `GPU` toggle/status in the preview bar (`src/gpu_compositor.rs`, `src/ui/preview.rs`, `src/ui/mod.rs`).
+
+37. [x] **Media Bin Folders, Tags, Search/Filter & Unused-Media Cleanup**
+    - Added `MediaBinFolder` & `MediaAssetMeta` (folder assignment, color labels, custom tags), Media Bin search/type/bin filters, List/Grid toggle, usage counts (`×N` / `unused`), "Select Clips Using Asset", and one-click "Purge Unused" (`src/model.rs`, `src/ui/media_bin.rs`, `src/ui/mod.rs`).
+
+38. [x] **Spectral Audio Noise Reduction, De-Esser & Live FFT Spectrum Analyzer**
+    - Added pure-Rust Radix-2 FFT (`fft_radix2`), 32-band STFT noise-profile capture (`capture_noise_profile`) & spectral subtraction denoiser (`apply_spectral_denoise_inplace`), split-band vocal De-Esser in `AudioEffects`, and a live 24-band log-frequency FFT spectrum analyzer (`compute_fft_spectrum`) in the Audio Mixer Console (`src/audio.rs`, `src/model.rs`, `src/ui/inspector.rs`, `src/ui/mod.rs`).
+
+39. [x] **Smart Auto-Reframe for Vertical/Square Social Exports (16:9 -> 9:16 / 1:1)**
+    - Added `ReframeTargetAspect` & `ReframeConfig`, edge+motion saliency centroid tracking (`analyze_reframe_path`), per-clip pan/cover-scale keyframe generation (`apply_auto_reframe_to_clip`), and full-sequence `auto_reframe_project_to_aspect` in the Inspector, Interchange menu & Command Palette (`src/model.rs`, `src/compositor.rs`, `src/ui/inspector.rs`, `src/ui/mod.rs`).
+
+40. [x] **NLE Interchange (EDL / FCPXML Import & Export) & Chapter Markers**
+    - Added `src/interchange.rs` with CMX 3600 `.edl` import/export, Final Cut Pro `.fcpxml` 1.9 import/export, YouTube chapter list export (`export_chapters_youtube`), and FFmpeg `;FFMETADATA1` chapter metadata export (`export_ffmpeg_chapters_metadata`) wired into the top-bar `Interchange` menu (`src/interchange.rs`, `src/lib.rs`, `src/ui/mod.rs`).

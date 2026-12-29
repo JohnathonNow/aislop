@@ -593,8 +593,19 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Project Media Bin").strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let unused_count = app.project.unused_asset_ids().len();
+            if unused_count > 0
+                && ui
+                    .small_button(format!("Purge ({unused_count})"))
+                    .on_hover_text("Remove media assets not referenced by any clip on the timeline")
+                    .clicked()
+            {
+                app.push_undo();
+                let n = app.project.purge_unused_assets();
+                app.status_toast = format!("Purged {n} unused asset(s).");
+            }
             if ui
-                .small_button("Gen Proxies")
+                .small_button("Proxies")
                 .on_hover_text("Generate lightweight 270p proxies for faster preview scrubbing (exports always use full-res)")
                 .clicked()
             {
@@ -602,12 +613,170 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
             }
         });
     });
+
+    // Item 37: Search, Media Kind Filter, Folder Bar & List/Grid Toggle
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut app.media_search_query)
+                .hint_text("Search media / #tag...")
+                .desired_width(ui.available_width() - 44.0),
+        );
+        if ui
+            .selectable_label(app.media_bin_grid_view, if app.media_bin_grid_view { "Grid" } else { "List" })
+            .on_hover_text("Toggle compact grid vs detailed list view")
+            .clicked()
+        {
+            app.media_bin_grid_view = !app.media_bin_grid_view;
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        if ui.selectable_label(app.media_kind_filter.is_none(), "All").clicked() {
+            app.media_kind_filter = None;
+        }
+        for (lbl, kind) in [
+            ("VID", MediaKind::Video),
+            ("IMG", MediaKind::Image),
+            ("AUD", MediaKind::Audio),
+        ] {
+            if ui
+                .selectable_label(app.media_kind_filter == Some(kind), lbl)
+                .clicked()
+            {
+                app.media_kind_filter = Some(kind);
+            }
+        }
+    });
+
+    // Virtual Folders / Bins bar
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .selectable_label(app.media_folder_filter.is_none(), "All Bins")
+            .clicked()
+        {
+            app.media_folder_filter = None;
+        }
+        let folders = app.project.media_folders.clone();
+        for f in &folders {
+            let col = egui::Color32::from_rgb(f.color[0], f.color[1], f.color[2]);
+            let sel = app.media_folder_filter == Some(f.id);
+            if ui
+                .selectable_label(sel, egui::RichText::new(&f.name).color(col).small())
+                .clicked()
+            {
+                app.media_folder_filter = Some(f.id);
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut app.new_folder_name)
+                .hint_text("New bin name...")
+                .desired_width(ui.available_width() - 58.0),
+        );
+        if ui.small_button("+ Bin").clicked() {
+            let name = app.new_folder_name.trim().to_string();
+            if !name.is_empty() {
+                app.push_undo();
+                let palette = [
+                    [110, 185, 255],
+                    [115, 225, 160],
+                    [250, 195, 95],
+                    [235, 130, 215],
+                ];
+                let col = palette[app.project.media_folders.len() % palette.len()];
+                let fid = app.project.add_media_folder(name, col);
+                app.media_folder_filter = Some(fid);
+                app.new_folder_name.clear();
+            }
+        }
+    });
     ui.add_space(4.0);
 
-    let assets: Vec<_> = app.project.assets.clone();
+    // Subclips quick section (Item 33)
+    if !app.project.subclips.is_empty() {
+        let subclips = app.project.subclips.clone();
+        egui::CollapsingHeader::new(
+            egui::RichText::new(format!("Subclips ({})", subclips.len()))
+                .small()
+                .strong()
+                .color(egui::Color32::from_rgb(255, 205, 120)),
+        )
+        .default_open(true)
+        .show(ui, |ui| {
+            let mut remove_sub: Option<u64> = None;
+            for sc in subclips {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} ({:.1}s–{:.1}s)",
+                            sc.name, sc.in_time, sc.out_time
+                        ))
+                        .small(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("x").clicked() {
+                            remove_sub = Some(sc.id);
+                        }
+                        if ui.small_button("+ TL").clicked() {
+                            app.source_monitor.asset_id = Some(sc.asset_id);
+                            app.source_monitor.in_point = Some(sc.in_time);
+                            app.source_monitor.out_point = Some(sc.out_time);
+                            app.source_monitor_insert_or_overwrite(false);
+                        }
+                    });
+                });
+            }
+            if let Some(sid) = remove_sub {
+                app.push_undo();
+                app.project.subclips.retain(|s| s.id != sid);
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    let q = app.media_search_query.trim().to_ascii_lowercase();
+    let folders = app.project.media_folders.clone();
+    let assets: Vec<_> = app
+        .project
+        .assets
+        .iter()
+        .filter(|a| {
+            if let Some(kf) = app.media_kind_filter {
+                let matches_kind = match kf {
+                    MediaKind::Video => {
+                        matches!(a.kind, MediaKind::Video | MediaKind::ProceduralDemo)
+                    }
+                    other => a.kind == other,
+                };
+                if !matches_kind {
+                    return false;
+                }
+            }
+            let meta = app.project.asset_meta_or_default(a.id);
+            if let Some(ff) = app.media_folder_filter {
+                if meta.folder_id != Some(ff) {
+                    return false;
+                }
+            }
+            if !q.is_empty() {
+                let q_clean = q.trim_start_matches('#');
+                let in_name = a.name.to_ascii_lowercase().contains(q_clean);
+                let in_tags = meta
+                    .tags
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase().contains(q_clean));
+                if !in_name && !in_tags {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
     if assets.is_empty() {
         ui.label(
-            egui::RichText::new("No media imported yet.\nImport video, audio, or images above.")
+            egui::RichText::new("No matching media.\nImport video, audio, or images above, or clear filters.")
                 .small()
                 .weak(),
         );
@@ -625,8 +794,19 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
                         }
                     };
                     let proxy_st = app.media_cache.get_proxy_status(asset.id);
+                    let usage = app.project.asset_usage_count(asset.id);
+                    let meta = app.project.asset_meta_or_default(asset.id);
+                    let fill_col = if meta.color_label != [0, 0, 0] {
+                        egui::Color32::from_rgb(
+                            (meta.color_label[0] as u16 / 5 + 24) as u8,
+                            (meta.color_label[1] as u16 / 5 + 26) as u8,
+                            (meta.color_label[2] as u16 / 5 + 34) as u8,
+                        )
+                    } else {
+                        egui::Color32::from_rgb(30, 33, 42)
+                    };
                     egui::Frame::group(ui.style())
-                        .fill(egui::Color32::from_rgb(30, 33, 42))
+                        .fill(fill_col)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -636,17 +816,30 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
                                         .color(badge_color),
                                 );
                                 ui.label(egui::RichText::new(&asset.name).strong());
+                                if usage > 0 {
+                                    ui.label(
+                                        egui::RichText::new(format!("×{usage}"))
+                                            .small()
+                                            .color(egui::Color32::from_rgb(145, 215, 255)),
+                                    );
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new("unused")
+                                            .small()
+                                            .color(egui::Color32::from_gray(125)),
+                                    );
+                                }
                                 match &proxy_st {
                                     ProxyStatus::Ready { width, height, .. } => {
                                         ui.label(
-                                            egui::RichText::new(format!("PROXY {width}x{height}"))
+                                            egui::RichText::new(format!("P:{width}x{height}"))
                                                 .small()
                                                 .color(egui::Color32::from_rgb(110, 225, 165)),
                                         );
                                     }
                                     ProxyStatus::Generating => {
                                         ui.label(
-                                            egui::RichText::new("Indexing...")
+                                            egui::RichText::new("Idx...")
                                                 .small()
                                                 .color(egui::Color32::from_rgb(245, 200, 90)),
                                         );
@@ -654,7 +847,7 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
                                     _ => {}
                                 }
                             });
-                            ui.horizontal(|ui| {
+                            if !app.media_bin_grid_view {
                                 let info = if asset.width > 0 {
                                     format!(
                                         "{}x{}  {:.1}s",
@@ -663,27 +856,110 @@ pub fn show_media_bin(app: &mut EditorApp, ui: &mut egui::Ui) {
                                 } else {
                                     format!("{:.1}s audio", asset.duration)
                                 };
-                                ui.label(egui::RichText::new(info).small().weak());
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("+ Timeline").clicked() {
-                                            app.add_asset_to_timeline(asset.id, app.playhead);
-                                        }
-                                        if asset.kind != MediaKind::Audio
-                                            && matches!(proxy_st, ProxyStatus::None | ProxyStatus::Failed(_))
-                                            && ui
-                                                .small_button("Proxy")
-                                                .on_hover_text("Generate lightweight proxy for this asset")
-                                                .clicked()
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new(info).small().weak());
+                                    for tag in &meta.tags {
+                                        ui.label(
+                                            egui::RichText::new(format!("#{tag}"))
+                                                .small()
+                                                .color(egui::Color32::from_rgb(190, 220, 145)),
+                                        );
+                                    }
+                                });
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.small_button("+ TL").on_hover_text("Add full clip to timeline").clicked() {
+                                    app.add_asset_to_timeline(asset.id, app.playhead);
+                                }
+                                if ui
+                                    .small_button("Source")
+                                    .on_hover_text("Open in Source Monitor to mark In/Out, create Subclips, or 3-point Insert/Overwrite")
+                                    .clicked()
+                                {
+                                    app.open_in_source_monitor(asset.id);
+                                }
+                                if usage > 0
+                                    && ui
+                                        .small_button("Sel")
+                                        .on_hover_text("Select all timeline clips using this asset")
+                                        .clicked()
+                                {
+                                    let cids = app.project.clips_using_asset(asset.id);
+                                    app.selected_clips = cids.iter().copied().collect();
+                                    app.selected_clip = cids.first().copied();
+                                }
+                                ui.menu_button("Org", |ui| {
+                                    ui.label(egui::RichText::new("Assign Bin").small().weak());
+                                    if ui
+                                        .selectable_label(meta.folder_id.is_none(), "(Root)")
+                                        .clicked()
+                                    {
+                                        app.project.set_asset_folder(asset.id, None);
+                                        ui.close_menu();
+                                    }
+                                    for f in &folders {
+                                        if ui
+                                            .selectable_label(meta.folder_id == Some(f.id), &f.name)
+                                            .clicked()
                                         {
-                                            app.media_cache
-                                                .start_proxy_generation_async(asset.clone());
-                                            app.project.use_proxies = true;
-                                            app.mark_dirty();
+                                            app.project.set_asset_folder(asset.id, Some(f.id));
+                                            ui.close_menu();
                                         }
-                                    },
-                                );
+                                    }
+                                    ui.separator();
+                                    ui.label(egui::RichText::new("Color Label").small().weak());
+                                    ui.horizontal(|ui| {
+                                        for c in [
+                                            [0, 0, 0],
+                                            [230, 85, 85],
+                                            [90, 195, 115],
+                                            [85, 165, 245],
+                                            [240, 195, 75],
+                                            [195, 115, 235],
+                                        ] {
+                                            let col = if c == [0, 0, 0] {
+                                                egui::Color32::from_gray(70)
+                                            } else {
+                                                egui::Color32::from_rgb(c[0], c[1], c[2])
+                                            };
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                egui::vec2(14.0, 14.0),
+                                                egui::Sense::click(),
+                                            );
+                                            ui.painter().rect_filled(r, 3.0, col);
+                                            if resp.clicked() {
+                                                app.project.set_asset_color_label(asset.id, c);
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                    ui.separator();
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut app.new_tag_input)
+                                                .hint_text("tag...")
+                                                .desired_width(80.0),
+                                        );
+                                        if ui.small_button("+Tag").clicked() {
+                                            let t = app.new_tag_input.clone();
+                                            app.project.add_asset_tag(asset.id, t);
+                                            app.new_tag_input.clear();
+                                        }
+                                    });
+                                    if asset.kind != MediaKind::Audio
+                                        && matches!(
+                                            proxy_st,
+                                            ProxyStatus::None | ProxyStatus::Failed(_)
+                                        )
+                                        && ui.button("Generate Proxy").clicked()
+                                    {
+                                        app.media_cache
+                                            .start_proxy_generation_async(asset.clone());
+                                        app.project.use_proxies = true;
+                                        app.mark_dirty();
+                                        ui.close_menu();
+                                    }
+                                });
                             });
                         });
                     ui.add_space(4.0);

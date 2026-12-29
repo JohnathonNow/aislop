@@ -3088,6 +3088,14 @@ impl MasterAudioBus {
     }
 }
 
+fn default_deesser_freq() -> f32 {
+    6500.0
+}
+
+fn default_noise_profile() -> [f32; 32] {
+    [0.0; 32]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AudioEffects {
     /// Low shelf gain in dB (`-12.0..=+12.0`) around 200 Hz
@@ -3132,6 +3140,18 @@ pub struct AudioEffects {
     /// Pitch shift in semitones (`-12.0..=+12.0`)
     #[serde(default)]
     pub pitch_semitones: f32,
+    /// Spectral subtraction noise reduction strength (`0.0` = off, `0.0..=1.0`)
+    #[serde(default)]
+    pub denoise_strength: f32,
+    /// Captured 32-band STFT noise-floor magnitude profile (used by spectral denoiser)
+    #[serde(default = "default_noise_profile")]
+    pub noise_profile: [f32; 32],
+    /// Split-band vocal De-Esser reduction amount (`0.0` = off, `0.0..=1.0`)
+    #[serde(default)]
+    pub deesser_amount: f32,
+    /// De-Esser sibilance center frequency in Hz (`4000.0..=10000.0`, default `6500.0`)
+    #[serde(default = "default_deesser_freq")]
+    pub deesser_freq_hz: f32,
 }
 
 impl Default for AudioEffects {
@@ -3151,11 +3171,19 @@ impl Default for AudioEffects {
             reverb_room: 0.55,
             reverb_mix: 0.0,
             pitch_semitones: 0.0,
+            denoise_strength: 0.0,
+            noise_profile: [0.0; 32],
+            deesser_amount: 0.0,
+            deesser_freq_hz: default_deesser_freq(),
         }
     }
 }
 
 impl AudioEffects {
+    pub fn has_noise_profile(&self) -> bool {
+        self.noise_profile.iter().any(|&v| v > 1e-6)
+    }
+
     pub fn is_active(&self) -> bool {
         self.eq_low_db.abs() > 0.05
             || self.eq_mid_db.abs() > 0.05
@@ -3167,6 +3195,8 @@ impl AudioEffects {
             || (self.delay_mix > 0.01 && self.delay_ms >= 5.0)
             || self.reverb_mix > 0.01
             || self.pitch_semitones.abs() > 0.05
+            || self.denoise_strength > 0.01
+            || self.deesser_amount > 0.01
     }
 
     pub fn reset(&mut self) {
@@ -3556,6 +3586,351 @@ fn default_playback_rate() -> f64 {
     1.0
 }
 
+fn default_anchor() -> [f32; 2] {
+    [0.5, 0.5]
+}
+
+fn default_motion_blur_samples() -> u8 {
+    4
+}
+
+/// Per-frame baked camera stabilization compensation sample.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StabilizationSample {
+    pub time_offset: f64,
+    /// Normalized horizontal compensation shift (`-0.25..=0.25`).
+    pub dx: f32,
+    /// Normalized vertical compensation shift (`-0.25..=0.25`).
+    pub dy: f32,
+    /// Counter-rotation in degrees.
+    pub rotation_deg: f32,
+    /// Auto-zoom scale multiplier (`>= 1.0`) to hide stabilized edge borders.
+    pub scale: f32,
+}
+
+/// Camera-shake video stabilization settings & analyzed compensation trajectory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoStabilization {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Smoothing strength `0.0..=1.0` (higher = smoother camera path, slightly larger auto-zoom).
+    #[serde(default = "default_stab_smoothness")]
+    pub smoothness: f32,
+    /// Maximum auto-zoom factor (`1.0..=1.5`) allowed to crop black borders.
+    #[serde(default = "default_stab_max_zoom")]
+    pub max_zoom: f32,
+    #[serde(default)]
+    pub samples: Vec<StabilizationSample>,
+}
+
+fn default_stab_smoothness() -> f32 {
+    0.5
+}
+
+fn default_stab_max_zoom() -> f32 {
+    1.20
+}
+
+impl Default for VideoStabilization {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            smoothness: default_stab_smoothness(),
+            max_zoom: default_stab_max_zoom(),
+            samples: Vec::new(),
+        }
+    }
+}
+
+impl VideoStabilization {
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.samples.is_empty()
+    }
+
+    /// Evaluates interpolated `(dx, dy, rotation_deg, scale)` at clip-local time `local_t`.
+    pub fn evaluate_at(&self, local_t: f64) -> (f32, f32, f32, f32) {
+        if !self.enabled || self.samples.is_empty() {
+            return (0.0, 0.0, 0.0, 1.0);
+        }
+        let t = local_t.max(0.0);
+        if t <= self.samples[0].time_offset {
+            let s = &self.samples[0];
+            return (s.dx, s.dy, s.rotation_deg, s.scale.max(1.0));
+        }
+        let last = &self.samples[self.samples.len() - 1];
+        if t >= last.time_offset {
+            return (last.dx, last.dy, last.rotation_deg, last.scale.max(1.0));
+        }
+        let idx = self.samples.partition_point(|s| s.time_offset <= t);
+        let a = &self.samples[idx - 1];
+        let b = &self.samples[idx];
+        let span = (b.time_offset - a.time_offset).max(1e-6);
+        let u = ((t - a.time_offset) / span).clamp(0.0, 1.0) as f32;
+        (
+            a.dx + (b.dx - a.dx) * u,
+            a.dy + (b.dy - a.dy) * u,
+            a.rotation_deg + (b.rotation_deg - a.rotation_deg) * u,
+            (a.scale + (b.scale - a.scale) * u).max(1.0),
+        )
+    }
+}
+
+/// Track Matte compositing mode (uses another video track's alpha or luma as a dynamic mask).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TrackMatteKind {
+    #[default]
+    None,
+    Alpha,
+    AlphaInverted,
+    Luma,
+    LumaInverted,
+}
+
+impl TrackMatteKind {
+    pub const ALL: &'static [TrackMatteKind] = &[
+        TrackMatteKind::None,
+        TrackMatteKind::Alpha,
+        TrackMatteKind::AlphaInverted,
+        TrackMatteKind::Luma,
+        TrackMatteKind::LumaInverted,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Alpha => "Alpha Matte",
+            Self::AlphaInverted => "Alpha Inverted",
+            Self::Luma => "Luma Matte",
+            Self::LumaInverted => "Luma Inverted",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TrackMatte {
+    #[serde(default)]
+    pub source_track_id: Option<TrackId>,
+    #[serde(default)]
+    pub kind: TrackMatteKind,
+}
+
+impl TrackMatte {
+    pub fn is_active(&self) -> bool {
+        self.kind != TrackMatteKind::None && self.source_track_id.is_some()
+    }
+}
+
+/// 4-point perspective Corner Pin + 3D Pitch/Yaw tilt transform.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CornerPin {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Normalized `[x, y]` corner coordinates relative to clip bounds (default `[0,0], [1,0], [1,1], [0,1]`).
+    #[serde(default = "default_cp_tl")]
+    pub tl: [f32; 2],
+    #[serde(default = "default_cp_tr")]
+    pub tr: [f32; 2],
+    #[serde(default = "default_cp_br")]
+    pub br: [f32; 2],
+    #[serde(default = "default_cp_bl")]
+    pub bl: [f32; 2],
+    /// 3D tilt around horizontal X axis in degrees (`-65..=65`).
+    #[serde(default)]
+    pub pitch_deg: f32,
+    /// 3D turn around vertical Y axis in degrees (`-65..=65`).
+    #[serde(default)]
+    pub yaw_deg: f32,
+}
+
+fn default_cp_tl() -> [f32; 2] {
+    [0.0, 0.0]
+}
+fn default_cp_tr() -> [f32; 2] {
+    [1.0, 0.0]
+}
+fn default_cp_br() -> [f32; 2] {
+    [1.0, 1.0]
+}
+fn default_cp_bl() -> [f32; 2] {
+    [0.0, 1.0]
+}
+
+impl Default for CornerPin {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tl: [0.0, 0.0],
+            tr: [1.0, 0.0],
+            br: [1.0, 1.0],
+            bl: [0.0, 1.0],
+            pitch_deg: 0.0,
+            yaw_deg: 0.0,
+        }
+    }
+}
+
+impl CornerPin {
+    pub fn is_active(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let corners_moved = (self.tl[0] - 0.0).abs() > 1e-3
+            || (self.tl[1] - 0.0).abs() > 1e-3
+            || (self.tr[0] - 1.0).abs() > 1e-3
+            || (self.tr[1] - 0.0).abs() > 1e-3
+            || (self.br[0] - 1.0).abs() > 1e-3
+            || (self.br[1] - 1.0).abs() > 1e-3
+            || (self.bl[0] - 0.0).abs() > 1e-3
+            || (self.bl[1] - 1.0).abs() > 1e-3;
+        corners_moved || self.pitch_deg.abs() > 0.1 || self.yaw_deg.abs() > 0.1
+    }
+
+    pub fn reset(&mut self) {
+        let en = self.enabled;
+        *self = Self::default();
+        self.enabled = en;
+    }
+
+    /// Computes effective destination quad `[TL, TR, BR, BL]` in normalized `[0..1]` space,
+    /// combining corner pins with 3D pitch/yaw perspective projection.
+    pub fn effective_quad(&self) -> [[f32; 2]; 4] {
+        let raw = [self.tl, self.tr, self.br, self.bl];
+        if self.pitch_deg.abs() < 0.05 && self.yaw_deg.abs() < 0.05 {
+            return raw;
+        }
+        let pitch = self.pitch_deg.clamp(-70.0, 70.0).to_radians();
+        let yaw = self.yaw_deg.clamp(-70.0, 70.0).to_radians();
+        let (sp, cp) = pitch.sin_cos();
+        let (sy, cy) = yaw.sin_cos();
+        let focal = 2.2_f32;
+        let mut out = [[0.0_f32; 2]; 4];
+        for (i, p) in raw.iter().enumerate() {
+            let x0 = p[0] - 0.5;
+            let y0 = p[1] - 0.5;
+            // Rotate around Y (yaw) then X (pitch)
+            let x1 = x0 * cy;
+            let z1 = -x0 * sy;
+            let y2 = y0 * cp - z1 * sp;
+            let z2 = y0 * sp + z1 * cp;
+            let denom = (focal + z2).max(0.35);
+            let proj = focal / denom;
+            out[i] = [x1 * proj + 0.5, y2 * proj + 0.5];
+        }
+        out
+    }
+}
+
+/// Per-clip drop shadow composited behind visual clips (images, PIPs, text, shapes).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClipDropShadow {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_clip_shadow_color")]
+    pub color: [u8; 4],
+    /// Horizontal offset normalized to canvas width (`-0.1..=0.1`).
+    #[serde(default = "default_shadow_off")]
+    pub offset_x: f32,
+    /// Vertical offset normalized to canvas height (`-0.1..=0.1`).
+    #[serde(default = "default_shadow_off")]
+    pub offset_y: f32,
+    /// Softness / blur radius in pixels (at 1080p reference, scaled proportionally).
+    #[serde(default = "default_shadow_blur")]
+    pub blur_px: f32,
+    #[serde(default = "default_shadow_opacity")]
+    pub opacity: f32,
+}
+
+fn default_clip_shadow_color() -> [u8; 4] {
+    [0, 0, 0, 255]
+}
+fn default_shadow_off() -> f32 {
+    0.012
+}
+fn default_shadow_blur() -> f32 {
+    12.0
+}
+fn default_shadow_opacity() -> f32 {
+    0.65
+}
+
+impl Default for ClipDropShadow {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: default_clip_shadow_color(),
+            offset_x: default_shadow_off(),
+            offset_y: default_shadow_off(),
+            blur_px: default_shadow_blur(),
+            opacity: default_shadow_opacity(),
+        }
+    }
+}
+
+/// Target social/delivery aspect ratios for Smart Auto-Reframe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ReframeTargetAspect {
+    Portrait9x16,
+    Square1x1,
+    Portrait4x5,
+    Landscape16x9,
+}
+
+impl ReframeTargetAspect {
+    pub const ALL: &'static [ReframeTargetAspect] = &[
+        ReframeTargetAspect::Portrait9x16,
+        ReframeTargetAspect::Square1x1,
+        ReframeTargetAspect::Portrait4x5,
+        ReframeTargetAspect::Landscape16x9,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Portrait9x16 => "9:16 Vertical (1080x1920)",
+            Self::Square1x1 => "1:1 Square (1080x1080)",
+            Self::Portrait4x5 => "4:5 Feed (1080x1350)",
+            Self::Landscape16x9 => "16:9 Widescreen (1920x1080)",
+        }
+    }
+
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Portrait9x16 => (1080, 1920),
+            Self::Square1x1 => (1080, 1080),
+            Self::Portrait4x5 => (1080, 1350),
+            Self::Landscape16x9 => (1920, 1080),
+        }
+    }
+}
+
+/// Reusable trimmed segment of a Media Bin asset (created via Source Monitor).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Subclip {
+    pub id: u64,
+    pub name: String,
+    pub asset_id: AssetId,
+    pub in_time: f64,
+    pub out_time: f64,
+}
+
+/// Virtual folder/bin for organizing Media Bin assets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaBinFolder {
+    pub id: u64,
+    pub name: String,
+    pub color: [u8; 3],
+}
+
+/// Per-asset organizational metadata (folder assignment, color label, custom tags).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MediaAssetMeta {
+    #[serde(default)]
+    pub folder_id: Option<u64>,
+    #[serde(default)]
+    pub color_label: [u8; 3],
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     pub id: ClipId,
@@ -3582,6 +3957,9 @@ pub struct Clip {
     #[serde(default)]
     pub freeze_frame: Option<f64>,
     pub transform: Transform,
+    /// Normalized anchor/pivot point `[ax, ay]` (`[0.5, 0.5]` = center) used for scale & rotation.
+    #[serde(default = "default_anchor")]
+    pub anchor: [f32; 2],
     pub keyframes: Vec<MotionKeyframe>,
     /// Marks whether this clip is armed for mouse-tracking motion recording
     pub mouse_track_armed: bool,
@@ -3599,6 +3977,30 @@ pub struct Clip {
     pub crop: CropRect,
     #[serde(default)]
     pub mask: ClipMask,
+    /// Optional baked camera-shake video stabilization trajectory.
+    #[serde(default)]
+    pub stabilization: VideoStabilization,
+    /// Optional parent clip ID whose animated transform this clip dynamically inherits.
+    #[serde(default)]
+    pub parent_clip_id: Option<ClipId>,
+    /// Optional linked clip group ID (linked video+audio clips move & delete together).
+    #[serde(default)]
+    pub linked_group_id: Option<u64>,
+    /// Optional Track Matte referencing another video track's alpha or luminance.
+    #[serde(default)]
+    pub track_matte: TrackMatte,
+    /// Optional 4-point perspective Corner Pin & 3D Pitch/Yaw tilt.
+    #[serde(default)]
+    pub corner_pin: CornerPin,
+    /// Optional per-clip drop shadow composited behind the clip.
+    #[serde(default)]
+    pub drop_shadow: ClipDropShadow,
+    /// Shutter angle in degrees (`0.0` = off, `180.0` = cinematic) for keyframed motion blur.
+    #[serde(default)]
+    pub motion_blur_shutter_deg: f32,
+    /// Sub-frame sample count (`2..=8`) used when `motion_blur_shutter_deg > 0`.
+    #[serde(default = "default_motion_blur_samples")]
+    pub motion_blur_samples: u8,
     pub content: ClipContent,
 }
 
@@ -3623,6 +4025,7 @@ impl Clip {
             reverse: false,
             freeze_frame: None,
             transform: Transform::default(),
+            anchor: default_anchor(),
             keyframes: Vec::new(),
             mouse_track_armed: false,
             transition_in: ClipTransition::default(),
@@ -3632,6 +4035,14 @@ impl Clip {
             blend_mode: BlendMode::Normal,
             crop: CropRect::default(),
             mask: ClipMask::default(),
+            stabilization: VideoStabilization::default(),
+            parent_clip_id: None,
+            linked_group_id: None,
+            track_matte: TrackMatte::default(),
+            corner_pin: CornerPin::default(),
+            drop_shadow: ClipDropShadow::default(),
+            motion_blur_shutter_deg: 0.0,
+            motion_blur_samples: default_motion_blur_samples(),
             content,
         }
     }
@@ -3990,6 +4401,15 @@ pub struct Project {
     pub sample_rate: u32,
     pub background_color: [u8; 4],
     pub assets: Vec<MediaAsset>,
+    /// Virtual folders/bins for organizing Media Bin assets.
+    #[serde(default)]
+    pub media_folders: Vec<MediaBinFolder>,
+    /// Per-asset folder assignment, color label, and custom tags.
+    #[serde(default)]
+    pub asset_meta: std::collections::HashMap<AssetId, MediaAssetMeta>,
+    /// Reusable trimmed Subclips created from the Source Monitor.
+    #[serde(default)]
+    pub subclips: Vec<Subclip>,
     pub tracks: Vec<Track>,
     #[serde(default)]
     pub scene_groups: Vec<SceneGroup>,
@@ -4018,6 +4438,9 @@ impl Default for Project {
             sample_rate: 48_000,
             background_color: [16, 18, 24, 255],
             assets: Vec::new(),
+            media_folders: Vec::new(),
+            asset_meta: std::collections::HashMap::new(),
+            subclips: Vec::new(),
             tracks: Vec::new(),
             scene_groups: Vec::new(),
             markers: Vec::new(),
@@ -5197,6 +5620,513 @@ impl Project {
 
     pub fn to_json_bytes(&self) -> anyhow::Result<Vec<u8>> {
         Ok(serde_json::to_vec_pretty(self)?)
+    }
+
+    // -----------------------------------------------------------------------
+    // Item 32: Professional Timeline Trim Tools (Slip, Slide, Roll, Close Gaps)
+    // -----------------------------------------------------------------------
+
+    fn find_clip_indices(&self, clip_id: ClipId) -> Option<(usize, usize)> {
+        for (ti, t) in self.tracks.iter().enumerate() {
+            if let Some(ci) = t.clips.iter().position(|c| c.id == clip_id) {
+                return Some((ti, ci));
+            }
+        }
+        None
+    }
+
+    /// Slip edit: shifts `source_in` by `delta_source` without moving the clip on the timeline.
+    pub fn slip_clip(&mut self, clip_id: ClipId, delta_source: f64, asset_duration: Option<f64>) -> bool {
+        let Some((_, clip)) = self.find_clip_mut(clip_id) else {
+            return false;
+        };
+        let mut new_in = (clip.source_in + delta_source).max(0.0);
+        if let Some(ad) = asset_duration {
+            let max_in = (ad - clip.duration * clip.playback_rate.clamp(0.1, 8.0)).max(0.0);
+            new_in = new_in.min(max_in);
+        }
+        if (new_in - clip.source_in).abs() < 1e-6 {
+            return false;
+        }
+        clip.source_in = new_in;
+        true
+    }
+
+    /// Slide edit: moves `clip_id` by `delta_time` while extending/trimming immediately adjacent
+    /// predecessor/successor clips on the same track so overall track timing stays locked.
+    pub fn slide_clip(&mut self, clip_id: ClipId, delta_time: f64) -> bool {
+        if delta_time.abs() < 1e-6 {
+            return false;
+        }
+        let Some((ti, ci)) = self.find_clip_indices(clip_id) else {
+            return false;
+        };
+        let track = &mut self.tracks[ti];
+        let orig_start = track.clips[ci].start_time;
+        let orig_end = track.clips[ci].end_time();
+
+        let prev_idx = track
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|&(i, c)| i != ci && c.end_time() <= orig_start + 0.05)
+            .max_by(|a, b| a.1.end_time().total_cmp(&b.1.end_time()))
+            .map(|(i, _)| i);
+        let next_idx = track
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|&(i, c)| i != ci && c.start_time >= orig_end - 0.05)
+            .min_by(|a, b| a.1.start_time.total_cmp(&b.1.start_time))
+            .map(|(i, _)| i);
+
+        // Clamp delta so neither clip shrinks below 0.05s or goes before t=0
+        let mut dt = delta_time;
+        if orig_start + dt < 0.0 {
+            dt = -orig_start;
+        }
+        if let Some(pi) = prev_idx {
+            let prev = &track.clips[pi];
+            if (prev.end_time() - orig_start).abs() <= 0.05 {
+                let min_dt = -(prev.duration - 0.05).max(0.0);
+                if dt < min_dt {
+                    dt = min_dt;
+                }
+            }
+        }
+        if let Some(ni) = next_idx {
+            let next = &track.clips[ni];
+            if (next.start_time - orig_end).abs() <= 0.05 {
+                let max_dt = (next.duration - 0.05).max(0.0);
+                if dt > max_dt {
+                    dt = max_dt;
+                }
+            }
+        }
+        if dt.abs() < 1e-6 {
+            return false;
+        }
+
+        track.clips[ci].start_time = (orig_start + dt).max(0.0);
+        if let Some(pi) = prev_idx {
+            if (track.clips[pi].end_time() - orig_start).abs() <= 0.05 {
+                track.clips[pi].duration = (track.clips[pi].duration + dt).max(0.05);
+            }
+        }
+        if let Some(ni) = next_idx {
+            if (track.clips[ni].start_time - orig_end).abs() <= 0.05 {
+                let old_dur = track.clips[ni].duration;
+                let new_dur = (old_dur - dt).max(0.05);
+                let actual_dt = old_dur - new_dur;
+                track.clips[ni].start_time = (track.clips[ni].start_time + actual_dt).max(0.0);
+                track.clips[ni].source_in = (track.clips[ni].source_in + actual_dt).max(0.0);
+                track.clips[ni].duration = new_dur;
+            }
+        }
+        track
+            .clips
+            .sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
+        true
+    }
+
+    /// Roll edit: moves the shared edit point between `left_clip_id` and `right_clip_id` by `delta_time`.
+    pub fn roll_edit(&mut self, left_clip_id: ClipId, right_clip_id: ClipId, delta_time: f64) -> bool {
+        if delta_time.abs() < 1e-6 || left_clip_id == right_clip_id {
+            return false;
+        }
+        let Some((ti_l, ci_l)) = self.find_clip_indices(left_clip_id) else {
+            return false;
+        };
+        let Some((ti_r, ci_r)) = self.find_clip_indices(right_clip_id) else {
+            return false;
+        };
+        if ti_l != ti_r {
+            return false;
+        }
+        let track = &mut self.tracks[ti_l];
+        let min_dt = -(track.clips[ci_l].duration - 0.05).max(0.0);
+        let max_dt = (track.clips[ci_r].duration - 0.05).max(0.0);
+        let dt = delta_time.clamp(min_dt, max_dt);
+        if dt.abs() < 1e-6 {
+            return false;
+        }
+        track.clips[ci_l].duration = (track.clips[ci_l].duration + dt).max(0.05);
+        track.clips[ci_r].start_time = (track.clips[ci_r].start_time + dt).max(0.0);
+        track.clips[ci_r].source_in = (track.clips[ci_r].source_in + dt).max(0.0);
+        track.clips[ci_r].duration = (track.clips[ci_r].duration - dt).max(0.05);
+        true
+    }
+
+    /// Packs all clips on `track_id` back-to-back starting at `0.0`, removing empty gaps.
+    /// Returns the number of clips shifted.
+    pub fn close_gaps_on_track(&mut self, track_id: TrackId) -> usize {
+        let Some(track) = self.tracks.iter_mut().find(|t| t.id == track_id) else {
+            return 0;
+        };
+        track
+            .clips
+            .sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
+        let mut cursor = 0.0_f64;
+        let mut moved = 0usize;
+        for clip in &mut track.clips {
+            if (clip.start_time - cursor).abs() > 1e-4 {
+                clip.start_time = cursor;
+                moved += 1;
+            }
+            cursor = clip.end_time();
+        }
+        moved
+    }
+
+    // -----------------------------------------------------------------------
+    // Item 33: Source Monitor Subclips & 3-Point Editing (Insert / Overwrite)
+    // -----------------------------------------------------------------------
+
+    pub fn create_subclip(
+        &mut self,
+        name: impl Into<String>,
+        asset_id: AssetId,
+        in_time: f64,
+        out_time: f64,
+    ) -> Option<u64> {
+        let asset = self.get_asset(asset_id)?;
+        let a_in = in_time.clamp(0.0, asset.duration.max(0.05));
+        let a_out = out_time.clamp(a_in + 0.05, asset.duration.max(a_in + 0.05));
+        let id = self.alloc_id();
+        self.subclips.push(Subclip {
+            id,
+            name: name.into(),
+            asset_id,
+            in_time: a_in,
+            out_time: a_out,
+        });
+        Some(id)
+    }
+
+    /// Performs a 3-point Insert (`ripple = true`) or Overwrite (`ripple = false`) edit of
+    /// `[source_in, source_out]` from `asset_id` onto `track_id` at `timeline_time`.
+    pub fn insert_range_at(
+        &mut self,
+        track_id: TrackId,
+        asset_id: AssetId,
+        timeline_time: f64,
+        source_in: f64,
+        source_out: f64,
+        ripple: bool,
+    ) -> Option<ClipId> {
+        let asset = self.get_asset(asset_id)?.clone();
+        let t_in = timeline_time.max(0.0);
+        let s_in = source_in.max(0.0);
+        let dur = (source_out - s_in).max(0.1);
+        let t_out = t_in + dur;
+
+        let track_idx = self.tracks.iter().position(|t| t.id == track_id)?;
+        let track_kind = self.tracks[track_idx].kind;
+        let content = match (track_kind, asset.kind) {
+            (TrackKind::Audio, _) => ClipContent::Audio {
+                asset_id,
+                audio: AudioProperties::default(),
+            },
+            (TrackKind::Video, MediaKind::Image) => ClipContent::Image { asset_id },
+            (TrackKind::Video, MediaKind::Video | MediaKind::ProceduralDemo) => ClipContent::Video {
+                asset_id,
+                audio: AudioProperties::default(),
+            },
+            (TrackKind::Video, MediaKind::Audio) => return None,
+        };
+
+        if ripple {
+            // Split any clip straddling t_in first, then shift everything >= t_in right by `dur`.
+            let straddling: Option<ClipId> = self.tracks[track_idx]
+                .clips
+                .iter()
+                .find(|c| c.start_time < t_in - 1e-4 && c.end_time() > t_in + 1e-4)
+                .map(|c| c.id);
+            if let Some(cid) = straddling {
+                self.split_clip(cid, t_in);
+            }
+            for c in &mut self.tracks[track_idx].clips {
+                if c.start_time >= t_in - 1e-4 {
+                    c.start_time += dur;
+                }
+            }
+        } else {
+            // Overwrite: trim, split, or remove clips overlapping [t_in, t_out]
+            let mut next_clips = Vec::with_capacity(self.tracks[track_idx].clips.len() + 2);
+            let existing = std::mem::take(&mut self.tracks[track_idx].clips);
+            for mut c in existing {
+                let cs = c.start_time;
+                let ce = c.end_time();
+                if ce <= t_in + 1e-4 || cs >= t_out - 1e-4 {
+                    next_clips.push(c);
+                } else if cs < t_in - 1e-4 && ce > t_out + 1e-4 {
+                    // Straddles entire overwrite range -> left + right remnants
+                    let mut right = c.clone();
+                    right.id = self.alloc_id();
+                    let right_offset = t_out - cs;
+                    right.start_time = t_out;
+                    right.duration = (ce - t_out).max(0.05);
+                    right.source_in += right_offset * right.playback_rate.clamp(0.1, 8.0);
+                    c.duration = (t_in - cs).max(0.05);
+                    next_clips.push(c);
+                    next_clips.push(right);
+                } else if cs < t_in - 1e-4 {
+                    // Trim right end of overlapping predecessor
+                    c.duration = (t_in - cs).max(0.05);
+                    next_clips.push(c);
+                } else if ce > t_out + 1e-4 {
+                    // Trim left end of overlapping successor
+                    let cut = t_out - cs;
+                    c.start_time = t_out;
+                    c.duration = (ce - t_out).max(0.05);
+                    c.source_in += cut * c.playback_rate.clamp(0.1, 8.0);
+                    next_clips.push(c);
+                }
+                // else completely covered -> dropped
+            }
+            self.tracks[track_idx].clips = next_clips;
+        }
+
+        let new_id = self.alloc_id();
+        let mut clip = Clip::new(new_id, asset.name, t_in, dur, content);
+        clip.source_in = s_in;
+        self.add_clip_to_track(track_id, clip);
+        Some(new_id)
+    }
+
+    // -----------------------------------------------------------------------
+    // Item 34: Layer Parenting & Clip Linking
+    // -----------------------------------------------------------------------
+
+    /// Evaluates a clip's world transform by recursively composing any `parent_clip_id` chain
+    /// (with cycle protection up to depth 8).
+    pub fn evaluate_world_transform(&self, clip_id: ClipId, timeline_time: f64) -> Option<Transform> {
+        let (_, clip) = self.find_clip(clip_id)?;
+        let mut chain = Vec::new();
+        let mut cur = clip;
+        let mut visited = Vec::new();
+        for _ in 0..8 {
+            if visited.contains(&cur.id) {
+                break;
+            }
+            visited.push(cur.id);
+            chain.push(cur);
+            match cur.parent_clip_id {
+                Some(pid) => match self.find_clip(pid) {
+                    Some((_, parent)) => cur = parent,
+                    None => break,
+                },
+                None => break,
+            }
+        }
+        // Start from root-most parent and fold down to child
+        let mut acc = chain[0].evaluate_transform(timeline_time);
+        if chain.len() == 1 {
+            return Some(acc);
+        }
+        let root = chain[chain.len() - 1];
+        let mut world = root.evaluate_transform(timeline_time);
+        for parent_idx in (0..chain.len() - 1).rev() {
+            let child = chain[parent_idx];
+            let ct = child.evaluate_transform(timeline_time);
+            // Child position is offset from canvas center (0.5, 0.5), rotated & scaled by parent delta
+            let dx = (ct.x - 0.5) * world.scale_x;
+            let dy = (ct.y - 0.5) * world.scale_y;
+            let rad = world.rotation_deg.to_radians();
+            let (s, c) = rad.sin_cos();
+            let rx = dx * c - dy * s;
+            let ry = dx * s + dy * c;
+            world = Transform {
+                x: world.x + rx,
+                y: world.y + ry,
+                scale_x: world.scale_x * ct.scale_x,
+                scale_y: world.scale_y * ct.scale_y,
+                rotation_deg: world.rotation_deg + ct.rotation_deg,
+                opacity: (world.opacity * ct.opacity).clamp(0.0, 1.0),
+            };
+        }
+        acc = world;
+        Some(acc)
+    }
+
+    /// Assigns a shared `linked_group_id` to all specified clips (`>= 2`).
+    pub fn link_clips(&mut self, clip_ids: &[ClipId]) -> Option<u64> {
+        if clip_ids.len() < 2 {
+            return None;
+        }
+        let gid = self.alloc_id();
+        let mut count = 0usize;
+        for track in &mut self.tracks {
+            for clip in &mut track.clips {
+                if clip_ids.contains(&clip.id) {
+                    clip.linked_group_id = Some(gid);
+                    count += 1;
+                }
+            }
+        }
+        (count >= 2).then_some(gid)
+    }
+
+    /// Clears `linked_group_id` on the specified clips.
+    pub fn unlink_clips(&mut self, clip_ids: &[ClipId]) -> usize {
+        let mut count = 0usize;
+        for track in &mut self.tracks {
+            for clip in &mut track.clips {
+                if clip_ids.contains(&clip.id) && clip.linked_group_id.take().is_some() {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Returns all clip IDs sharing `clip_id`'s `linked_group_id` (or just `[clip_id]`).
+    pub fn linked_clip_ids(&self, clip_id: ClipId) -> Vec<ClipId> {
+        let Some((_, c)) = self.find_clip(clip_id) else {
+            return Vec::new();
+        };
+        let Some(gid) = c.linked_group_id else {
+            return vec![clip_id];
+        };
+        let mut out = Vec::new();
+        for track in &self.tracks {
+            for clip in &track.clips {
+                if clip.linked_group_id == Some(gid) {
+                    out.push(clip.id);
+                }
+            }
+        }
+        out
+    }
+
+    // -----------------------------------------------------------------------
+    // Item 37: Media Bin Folders, Tags & Unused-Media Cleanup
+    // -----------------------------------------------------------------------
+
+    pub fn add_media_folder(&mut self, name: impl Into<String>, color: [u8; 3]) -> u64 {
+        let id = self.alloc_id();
+        self.media_folders.push(MediaBinFolder {
+            id,
+            name: name.into(),
+            color,
+        });
+        id
+    }
+
+    pub fn delete_media_folder(&mut self, folder_id: u64) -> bool {
+        let before = self.media_folders.len();
+        self.media_folders.retain(|f| f.id != folder_id);
+        if self.media_folders.len() == before {
+            return false;
+        }
+        for meta in self.asset_meta.values_mut() {
+            if meta.folder_id == Some(folder_id) {
+                meta.folder_id = None;
+            }
+        }
+        true
+    }
+
+    pub fn asset_meta_or_default(&self, asset_id: AssetId) -> MediaAssetMeta {
+        self.asset_meta.get(&asset_id).cloned().unwrap_or_default()
+    }
+
+    pub fn set_asset_folder(&mut self, asset_id: AssetId, folder_id: Option<u64>) {
+        self.asset_meta.entry(asset_id).or_default().folder_id = folder_id;
+    }
+
+    pub fn set_asset_color_label(&mut self, asset_id: AssetId, color: [u8; 3]) {
+        self.asset_meta.entry(asset_id).or_default().color_label = color;
+    }
+
+    pub fn add_asset_tag(&mut self, asset_id: AssetId, tag: impl Into<String>) {
+        let t = tag.into().trim().to_string();
+        if t.is_empty() {
+            return;
+        }
+        let meta = self.asset_meta.entry(asset_id).or_default();
+        if !meta.tags.iter().any(|existing| existing.eq_ignore_ascii_case(&t)) {
+            meta.tags.push(t);
+        }
+    }
+
+    pub fn remove_asset_tag(&mut self, asset_id: AssetId, tag: &str) {
+        if let Some(meta) = self.asset_meta.get_mut(&asset_id) {
+            meta.tags.retain(|t| !t.eq_ignore_ascii_case(tag));
+        }
+    }
+
+    fn count_asset_in_tracks(tracks: &[Track], asset_id: AssetId) -> usize {
+        let mut count = 0usize;
+        for track in tracks {
+            for clip in &track.clips {
+                match &clip.content {
+                    ClipContent::Video { asset_id: aid, .. }
+                    | ClipContent::Image { asset_id: aid }
+                    | ClipContent::Audio { asset_id: aid, .. } => {
+                        if *aid == asset_id {
+                            count += 1;
+                        }
+                    }
+                    ClipContent::Compound(data) => {
+                        count += Self::count_asset_in_tracks(&data.tracks, asset_id);
+                    }
+                    ClipContent::Multicam(mc) => {
+                        count += mc.angles.iter().filter(|a| a.asset_id == asset_id).count();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        count
+    }
+
+    pub fn asset_usage_count(&self, asset_id: AssetId) -> usize {
+        Self::count_asset_in_tracks(&self.tracks, asset_id)
+    }
+
+    pub fn clips_using_asset(&self, asset_id: AssetId) -> Vec<ClipId> {
+        let mut out = Vec::new();
+        for track in &self.tracks {
+            for clip in &track.clips {
+                let uses = match &clip.content {
+                    ClipContent::Video { asset_id: aid, .. }
+                    | ClipContent::Image { asset_id: aid }
+                    | ClipContent::Audio { asset_id: aid, .. } => *aid == asset_id,
+                    ClipContent::Compound(data) => {
+                        Self::count_asset_in_tracks(&data.tracks, asset_id) > 0
+                    }
+                    ClipContent::Multicam(mc) => mc.angles.iter().any(|a| a.asset_id == asset_id),
+                    _ => false,
+                };
+                if uses {
+                    out.push(clip.id);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn unused_asset_ids(&self) -> Vec<AssetId> {
+        self.assets
+            .iter()
+            .filter(|a| self.asset_usage_count(a.id) == 0)
+            .map(|a| a.id)
+            .collect()
+    }
+
+    pub fn purge_unused_assets(&mut self) -> usize {
+        let unused = self.unused_asset_ids();
+        if unused.is_empty() {
+            return 0;
+        }
+        let n = unused.len();
+        self.assets.retain(|a| !unused.contains(&a.id));
+        self.subclips.retain(|s| !unused.contains(&s.asset_id));
+        for id in &unused {
+            self.asset_meta.remove(id);
+        }
+        n
     }
 
     pub fn from_json_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
