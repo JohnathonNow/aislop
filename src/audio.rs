@@ -1794,7 +1794,8 @@ pub fn encode_audio_buffer_to_wav(buf: &AudioBuffer) -> anyhow::Result<Vec<u8>> 
     Ok(cursor.into_inner())
 }
 
-/// Live microphone voiceover recorder (captures via `ffmpeg` / `arecord` on desktop).
+/// Live microphone voiceover recorder (captures via `ffmpeg` / `arecord` on desktop,
+/// or `navigator.mediaDevices.getUserMedia` + `MediaRecorder` in WebAssembly).
 pub struct VoiceoverRecorder {
     pub active: bool,
     pub start_timeline_time: f64,
@@ -1802,6 +1803,14 @@ pub struct VoiceoverRecorder {
     child: Option<std::process::Child>,
     #[cfg(not(target_arch = "wasm32"))]
     temp_wav: Option<std::path::PathBuf>,
+    #[cfg(target_arch = "wasm32")]
+    pub session_id: u64,
+    #[cfg(target_arch = "wasm32")]
+    pub awaiting_permission: bool,
+    #[cfg(target_arch = "wasm32")]
+    pub finalizing_session: Option<u64>,
+    #[cfg(target_arch = "wasm32")]
+    web_handle: Option<crate::web::BrowserVoiceoverHandle>,
 }
 
 impl Default for VoiceoverRecorder {
@@ -1813,6 +1822,14 @@ impl Default for VoiceoverRecorder {
             child: None,
             #[cfg(not(target_arch = "wasm32"))]
             temp_wav: None,
+            #[cfg(target_arch = "wasm32")]
+            session_id: 0,
+            #[cfg(target_arch = "wasm32")]
+            awaiting_permission: false,
+            #[cfg(target_arch = "wasm32")]
+            finalizing_session: None,
+            #[cfg(target_arch = "wasm32")]
+            web_handle: None,
         }
     }
 }
@@ -1820,6 +1837,43 @@ impl Default for VoiceoverRecorder {
 impl VoiceoverRecorder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_waiting_for_permission(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.active && self.awaiting_permission
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            false
+        }
+    }
+
+    pub fn is_recording(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.active && !self.awaiting_permission
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.active
+        }
+    }
+
+    pub fn is_finalizing(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.finalizing_session.is_some()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            false
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.active || self.is_finalizing()
     }
 
     /// Starts microphone recording into a temporary WAV file at `timeline_time`.
@@ -1927,16 +1981,65 @@ impl VoiceoverRecorder {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn start(&mut self, timeline_time: f64, _ffmpeg_path: Option<&std::path::Path>) -> anyhow::Result<()> {
-        self.start_timeline_time = timeline_time.max(0.0);
+    pub fn start_web<F>(&mut self, timeline_time: f64, on_event: F) -> anyhow::Result<u64>
+    where
+        F: Fn(crate::web::BrowserVoiceoverEvent) + 'static,
+    {
+        if self.active {
+            return Ok(self.session_id);
+        }
+        let next_id = self.session_id.wrapping_add(1).max(1);
+        let start_t = timeline_time.max(0.0);
+        let handle = crate::web::start_browser_voiceover(next_id, start_t, on_event)
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+        self.session_id = next_id;
+        self.start_timeline_time = start_t;
         self.active = true;
-        Ok(())
+        self.awaiting_permission = true;
+        self.finalizing_session = None;
+        self.web_handle = Some(handle);
+        Ok(next_id)
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn stop(&mut self) -> anyhow::Result<(f64, Vec<u8>)> {
+    pub fn mark_web_started(&mut self, session_id: u64, actual_start_time: f64) -> bool {
+        if self.active && self.session_id == session_id {
+            self.awaiting_permission = false;
+            self.start_timeline_time = actual_start_time.max(0.0);
+            if let Some(ref handle) = self.web_handle {
+                handle.set_start_time(self.start_timeline_time);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn stop_web(&mut self) -> crate::web::BrowserVoiceoverStopOutcome {
         self.active = false;
-        anyhow::bail!("Browser voiceover capture delivers audio asynchronously via WebMessage")
+        self.awaiting_permission = false;
+        if let Some(handle) = self.web_handle.take() {
+            let outcome = handle.stop();
+            if outcome == crate::web::BrowserVoiceoverStopOutcome::Stopping {
+                self.finalizing_session = Some(self.session_id);
+            }
+            outcome
+        } else {
+            crate::web::BrowserVoiceoverStopOutcome::CancelledBeforeStart
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn clear_web_session(&mut self, session_id: u64) {
+        if self.session_id == session_id {
+            self.active = false;
+            self.awaiting_permission = false;
+            self.web_handle = None;
+        }
+        if self.finalizing_session == Some(session_id) {
+            self.finalizing_session = None;
+        }
     }
 }
 

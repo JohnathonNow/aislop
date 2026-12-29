@@ -230,41 +230,541 @@ async fn decode_video_from_url(
 
 #[cfg(target_arch = "wasm32")]
 async fn decode_audio_via_webaudio(bytes: &[u8]) -> Option<AudioBuffer> {
-    let ctx = web_sys::AudioContext::new().ok()?;
-    let uint8 = js_sys::Uint8Array::from(bytes);
-    let array_buf = uint8.buffer();
-    let promise = ctx.decode_audio_data(&array_buf).ok()?;
-    let decoded_js = JsFuture::from(promise).await.ok()?;
-    let abuf: web_sys::AudioBuffer = decoded_js.dyn_into().ok()?;
-    let sr = abuf.sample_rate().round().max(8000.0) as u32;
-    let ch = abuf.number_of_channels().clamp(1, 2) as usize;
-    let len = abuf.length() as usize;
-    if len == 0 {
-        let _ = ctx.close();
-        return None;
+    decode_audio_via_webaudio_result(bytes).await.ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn decode_audio_via_webaudio_result(bytes: &[u8]) -> Result<AudioBuffer, String> {
+    let ctx = web_sys::AudioContext::new()
+        .map_err(|e| format!("Failed to create AudioContext: {}", format_js_error(&e)))?;
+    let res = async {
+        let uint8 = js_sys::Uint8Array::from(bytes);
+        let array_buf = uint8.buffer();
+        let promise = ctx
+            .decode_audio_data(&array_buf)
+            .map_err(|e| format!("decodeAudioData call failed: {}", format_js_error(&e)))?;
+        let decoded_js = JsFuture::from(promise).await.map_err(|e| {
+            format!(
+                "Browser could not decode recorded audio: {}",
+                format_js_error(&e)
+            )
+        })?;
+        let abuf: web_sys::AudioBuffer = decoded_js
+            .dyn_into()
+            .map_err(|_| "Decoded result is not an AudioBuffer".to_string())?;
+        let sr = abuf.sample_rate().round().max(8000.0) as u32;
+        let ch = abuf.number_of_channels().clamp(1, 2) as usize;
+        let len = abuf.length() as usize;
+        if len == 0 {
+            return Err("Decoded audio contained zero samples".to_string());
+        }
+
+        let left = abuf
+            .get_channel_data(0)
+            .map_err(|e| format!("Failed to read audio channel 0: {}", format_js_error(&e)))?;
+        let right = if ch >= 2 {
+            abuf.get_channel_data(1).ok()
+        } else {
+            None
+        };
+
+        let mut interleaved = Vec::with_capacity(len * ch);
+        for i in 0..len {
+            interleaved.push(left.get(i).copied().unwrap_or(0.0));
+            if ch >= 2 {
+                interleaved.push(
+                    right
+                        .as_ref()
+                        .and_then(|r| r.get(i).copied())
+                        .unwrap_or(0.0),
+                );
+            }
+        }
+        Ok(AudioBuffer::new(sr, ch as u16, interleaved))
     }
+    .await;
+    let _ = ctx.close();
+    res
+}
 
-    let left = abuf.get_channel_data(0).ok()?;
-    let right = if ch >= 2 {
-        abuf.get_channel_data(1).ok()
-    } else {
-        None
-    };
+#[cfg(target_arch = "wasm32")]
+fn format_js_error(val: &wasm_bindgen::JsValue) -> String {
+    if let Some(s) = val.as_string() {
+        return s;
+    }
+    let name = js_sys::Reflect::get(val, &"name".into())
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let msg = js_sys::Reflect::get(val, &"message".into())
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    match name.as_str() {
+        "NotAllowedError" | "PermissionDeniedError" => {
+            "Microphone permission denied. Please allow microphone access in your browser."
+                .to_string()
+        }
+        "NotFoundError" | "DevicesNotFoundError" => {
+            "No microphone found. Please connect a microphone and try again.".to_string()
+        }
+        "NotReadableError" | "TrackStartError" => {
+            "Microphone is already in use or could not be opened by the browser.".to_string()
+        }
+        "OverconstrainedError" => "Requested microphone constraints could not be satisfied.".to_string(),
+        _ if !name.is_empty() && !msg.is_empty() => format!("{name}: {msg}"),
+        _ if !msg.is_empty() => msg,
+        _ if !name.is_empty() => name,
+        _ => format!("{val:?}"),
+    }
+}
 
-    let mut interleaved = Vec::with_capacity(len * ch);
-    for i in 0..len {
-        interleaved.push(left.get(i).copied().unwrap_or(0.0));
-        if ch >= 2 {
-            interleaved.push(
-                right
-                    .as_ref()
-                    .and_then(|r| r.get(i).copied())
-                    .unwrap_or(0.0),
-            );
+#[cfg(target_arch = "wasm32")]
+fn stop_media_stream(stream: &wasm_bindgen::JsValue) {
+    if let Ok(get_tracks) = js_sys::Reflect::get(stream, &"getTracks".into())
+        .and_then(|v| v.dyn_into::<js_sys::Function>())
+    {
+        if let Ok(tracks_val) = get_tracks.call0(stream) {
+            let tracks = js_sys::Array::from(&tracks_val);
+            for track in tracks.iter() {
+                if let Ok(stop_fn) = js_sys::Reflect::get(&track, &"stop".into())
+                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+                {
+                    let _ = stop_fn.call0(&track);
+                }
+            }
         }
     }
-    let _ = ctx.close();
-    Some(AudioBuffer::new(sr, ch as u16, interleaved))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn stop_mediarecorder_if_active(recorder: &wasm_bindgen::JsValue) {
+    let state = js_sys::Reflect::get(recorder, &"state".into())
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    if state == "recording" || state == "paused" {
+        if let Ok(stop_fn) = js_sys::Reflect::get(recorder, &"stop".into())
+            .and_then(|v| v.dyn_into::<js_sys::Function>())
+        {
+            let _ = stop_fn.call0(recorder);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub enum BrowserVoiceoverEvent {
+    Started {
+        session_id: u64,
+    },
+    Finished {
+        session_id: u64,
+        start_time: f64,
+        wav_bytes: Vec<u8>,
+    },
+    Error {
+        session_id: u64,
+        error: String,
+    },
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserVoiceoverStopOutcome {
+    Stopping,
+    CancelledBeforeStart,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct VoiceoverSessionInner {
+    cancelled: bool,
+    stopping: bool,
+    start_time: f64,
+    stream: Option<wasm_bindgen::JsValue>,
+    recorder: Option<wasm_bindgen::JsValue>,
+}
+
+#[cfg(target_arch = "wasm32")]
+pub struct BrowserVoiceoverHandle {
+    inner: std::rc::Rc<std::cell::RefCell<VoiceoverSessionInner>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl BrowserVoiceoverHandle {
+    pub fn set_start_time(&self, start_time: f64) {
+        self.inner.borrow_mut().start_time = start_time.max(0.0);
+    }
+
+    pub fn stop(&self) -> BrowserVoiceoverStopOutcome {
+        let mut st = self.inner.borrow_mut();
+        if let Some(rec) = st.recorder.clone() {
+            st.stopping = true;
+            drop(st);
+            stop_mediarecorder_if_active(&rec);
+            BrowserVoiceoverStopOutcome::Stopping
+        } else {
+            st.cancelled = true;
+            BrowserVoiceoverStopOutcome::CancelledBeforeStart
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for BrowserVoiceoverHandle {
+    fn drop(&mut self) {
+        let mut st = self.inner.borrow_mut();
+        if st.stopping {
+            return;
+        }
+        st.cancelled = true;
+        let recorder = st.recorder.take();
+        let stream = st.stream.take();
+        drop(st);
+        if let Some(rec) = recorder {
+            stop_mediarecorder_if_active(&rec);
+        }
+        if let Some(s) = stream {
+            stop_media_stream(&s);
+        }
+    }
+}
+
+/// Starts live microphone recording in the browser via `navigator.mediaDevices.getUserMedia`
+/// and `MediaRecorder`, decoding the captured audio via Web Audio API and encoding standard
+/// 16-bit PCM WAV bytes on stop.
+#[cfg(target_arch = "wasm32")]
+pub fn start_browser_voiceover<F>(
+    session_id: u64,
+    initial_start_time: f64,
+    on_event: F,
+) -> Result<BrowserVoiceoverHandle, String>
+where
+    F: Fn(BrowserVoiceoverEvent) + 'static,
+{
+    let window = web_sys::window().ok_or_else(|| "No browser window available".to_string())?;
+    let navigator = js_sys::Reflect::get(&window, &"navigator".into())
+        .map_err(|_| "Browser navigator is unavailable".to_string())?;
+    let media_devices = js_sys::Reflect::get(&navigator, &"mediaDevices".into())
+        .map_err(|_| "navigator.mediaDevices is unavailable".to_string())?;
+    if media_devices.is_undefined() || media_devices.is_null() {
+        return Err(
+            "Microphone recording requires HTTPS or localhost (navigator.mediaDevices is unavailable)."
+                .to_string(),
+        );
+    }
+    let get_user_media: js_sys::Function =
+        js_sys::Reflect::get(&media_devices, &"getUserMedia".into())
+            .map_err(|_| "navigator.mediaDevices.getUserMedia is unavailable".to_string())?
+            .dyn_into()
+            .map_err(|_| "navigator.mediaDevices.getUserMedia is not supported".to_string())?;
+
+    let media_recorder_ctor = js_sys::Reflect::get(&window, &"MediaRecorder".into())
+        .map_err(|_| "MediaRecorder is not available in this browser".to_string())?;
+    if media_recorder_ctor.is_undefined() || media_recorder_ctor.is_null() {
+        return Err("This browser does not support MediaRecorder audio capture.".to_string());
+    }
+    let ctor_fn: js_sys::Function = media_recorder_ctor
+        .clone()
+        .dyn_into()
+        .map_err(|_| "MediaRecorder is not a constructor".to_string())?;
+
+    // Initiate getUserMedia synchronously inside the user-click call stack so browsers
+    // with strict user-gesture checks (e.g. Safari) accept the microphone permission prompt.
+    let constraints = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&constraints, &"audio".into(), &wasm_bindgen::JsValue::TRUE);
+    let _ = js_sys::Reflect::set(&constraints, &"video".into(), &wasm_bindgen::JsValue::FALSE);
+    let gum_promise_val = get_user_media
+        .call1(&media_devices, &constraints)
+        .map_err(|e| format_js_error(&e))?;
+    let gum_promise: js_sys::Promise = gum_promise_val
+        .dyn_into()
+        .map_err(|_| "getUserMedia did not return a Promise".to_string())?;
+
+    let inner = std::rc::Rc::new(std::cell::RefCell::new(VoiceoverSessionInner {
+        cancelled: false,
+        stopping: false,
+        start_time: initial_start_time.max(0.0),
+        stream: None,
+        recorder: None,
+    }));
+    let handle = BrowserVoiceoverHandle {
+        inner: inner.clone(),
+    };
+
+    wasm_bindgen_futures::spawn_local(async move {
+        let stream = match JsFuture::from(gum_promise).await {
+            Ok(s) => s,
+            Err(e) => {
+                if !inner.borrow().cancelled {
+                    on_event(BrowserVoiceoverEvent::Error {
+                        session_id,
+                        error: format_js_error(&e),
+                    });
+                }
+                return;
+            }
+        };
+
+        // If user cancelled while waiting for microphone permission, release the mic immediately.
+        if inner.borrow().cancelled {
+            stop_media_stream(&stream);
+            return;
+        }
+
+        // Choose best browser-supported audio MIME type
+        let candidates = [
+            "audio/webm;codecs=opus",
+            "audio/webm",
+            "audio/mp4;codecs=mp4a.40.2",
+            "audio/mp4",
+            "audio/ogg;codecs=opus",
+            "audio/ogg",
+        ];
+        let is_supported_fn = js_sys::Reflect::get(&media_recorder_ctor, &"isTypeSupported".into())
+            .ok()
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+        let mut chosen_mime: Option<String> = None;
+        if let Some(check_fn) = is_supported_fn {
+            for &cand in &candidates {
+                if let Ok(res) = check_fn.call1(&media_recorder_ctor, &cand.into()) {
+                    if res.as_bool().unwrap_or(false) {
+                        chosen_mime = Some(cand.to_string());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let args = js_sys::Array::new();
+        args.push(&stream);
+        if let Some(ref mime) = chosen_mime {
+            let opts = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&opts, &"mimeType".into(), &mime.clone().into());
+            args.push(&opts);
+        }
+
+        let recorder = match js_sys::Reflect::construct(&ctor_fn, &args) {
+            Ok(rec) => rec,
+            Err(e) => {
+                stop_media_stream(&stream);
+                on_event(BrowserVoiceoverEvent::Error {
+                    session_id,
+                    error: format!("Failed to create MediaRecorder: {}", format_js_error(&e)),
+                });
+                return;
+            }
+        };
+
+        let chunks = js_sys::Array::new();
+        let chunks_cb = chunks.clone();
+        let on_data = Closure::wrap(Box::new(move |ev: web_sys::Event| {
+            if let Ok(data) = js_sys::Reflect::get(&ev, &"data".into()) {
+                let size = js_sys::Reflect::get(&data, &"size".into())
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                if size > 0.0 {
+                    chunks_cb.push(&data);
+                }
+            }
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        let _ = js_sys::Reflect::set(
+            &recorder,
+            &"ondataavailable".into(),
+            on_data.as_ref().unchecked_ref(),
+        );
+
+        let mut on_stop_holder: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
+        let mut on_err_holder: Option<Closure<dyn FnMut(web_sys::Event)>> = None;
+        let stop_promise = js_sys::Promise::new(&mut |resolve, reject| {
+            let mut resolve_opt = Some(resolve);
+            let cb_stop = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+                if let Some(res_fn) = resolve_opt.take() {
+                    let _ = res_fn.call0(&wasm_bindgen::JsValue::NULL);
+                }
+            }) as Box<dyn FnMut(web_sys::Event)>);
+            let _ = js_sys::Reflect::set(
+                &recorder,
+                &"onstop".into(),
+                cb_stop.as_ref().unchecked_ref(),
+            );
+            on_stop_holder = Some(cb_stop);
+
+            let mut reject_opt = Some(reject);
+            let cb_err = Closure::wrap(Box::new(move |ev: web_sys::Event| {
+                if let Some(rej_fn) = reject_opt.take() {
+                    let err_val = js_sys::Reflect::get(&ev, &"error".into())
+                        .ok()
+                        .filter(|v| !v.is_undefined() && !v.is_null())
+                        .unwrap_or_else(|| ev.into());
+                    let msg = format_js_error(&err_val);
+                    let _ = rej_fn.call1(
+                        &wasm_bindgen::JsValue::NULL,
+                        &wasm_bindgen::JsValue::from_str(&msg),
+                    );
+                }
+            }) as Box<dyn FnMut(web_sys::Event)>);
+            let _ = js_sys::Reflect::set(
+                &recorder,
+                &"onerror".into(),
+                cb_err.as_ref().unchecked_ref(),
+            );
+            on_err_holder = Some(cb_err);
+        });
+
+        // Start MediaRecorder with 250ms timeslice so chunks flush smoothly
+        let start_res = js_sys::Reflect::get(&recorder, &"start".into())
+            .and_then(|v| v.dyn_into::<js_sys::Function>().map_err(|_| wasm_bindgen::JsValue::from_str("MediaRecorder.start is not callable")))
+            .and_then(|start_fn| start_fn.call1(&recorder, &wasm_bindgen::JsValue::from_f64(250.0)));
+        if let Err(e) = start_res {
+            let _ = js_sys::Reflect::set(&recorder, &"ondataavailable".into(), &wasm_bindgen::JsValue::NULL);
+            let _ = js_sys::Reflect::set(&recorder, &"onstop".into(), &wasm_bindgen::JsValue::NULL);
+            let _ = js_sys::Reflect::set(&recorder, &"onerror".into(), &wasm_bindgen::JsValue::NULL);
+            drop(on_stop_holder);
+            drop(on_err_holder);
+            drop(on_data);
+            stop_media_stream(&stream);
+            on_event(BrowserVoiceoverEvent::Error {
+                session_id,
+                error: format!("MediaRecorder.start failed: {}", format_js_error(&e)),
+            });
+            return;
+        }
+
+        {
+            let mut st = inner.borrow_mut();
+            st.stream = Some(stream.clone());
+            st.recorder = Some(recorder.clone());
+        }
+        on_event(BrowserVoiceoverEvent::Started { session_id });
+
+        // Wait until user clicks Stop (or microphone ends / errors)
+        let stop_res = JsFuture::from(stop_promise).await;
+
+        // Clean up event handlers & release microphone immediately
+        let _ = js_sys::Reflect::set(&recorder, &"ondataavailable".into(), &wasm_bindgen::JsValue::NULL);
+        let _ = js_sys::Reflect::set(&recorder, &"onstop".into(), &wasm_bindgen::JsValue::NULL);
+        let _ = js_sys::Reflect::set(&recorder, &"onerror".into(), &wasm_bindgen::JsValue::NULL);
+        drop(on_stop_holder);
+        drop(on_err_holder);
+        drop(on_data);
+        stop_media_stream(&stream);
+
+        let (cancelled, start_time) = {
+            let mut st = inner.borrow_mut();
+            st.stream = None;
+            st.recorder = None;
+            (st.cancelled, st.start_time)
+        };
+        if cancelled {
+            return;
+        }
+
+        if let Err(e) = stop_res {
+            on_event(BrowserVoiceoverEvent::Error {
+                session_id,
+                error: format!("Voiceover recording error: {}", format_js_error(&e)),
+            });
+            return;
+        }
+
+        if chunks.length() == 0 {
+            on_event(BrowserVoiceoverEvent::Error {
+                session_id,
+                error: "Voiceover recording was empty (check microphone permissions/device)."
+                    .to_string(),
+            });
+            return;
+        }
+
+        let actual_mime = js_sys::Reflect::get(&recorder, &"mimeType".into())
+            .ok()
+            .and_then(|v| v.as_string())
+            .filter(|s| !s.is_empty())
+            .or(chosen_mime);
+        let props = web_sys::BlobPropertyBag::new();
+        if let Some(ref mime) = actual_mime {
+            props.set_type(mime);
+        }
+        let blob = match web_sys::Blob::new_with_blob_sequence_and_options(&chunks, &props) {
+            Ok(b) => b,
+            Err(e) => {
+                on_event(BrowserVoiceoverEvent::Error {
+                    session_id,
+                    error: format!("Failed to assemble voiceover Blob: {}", format_js_error(&e)),
+                });
+                return;
+            }
+        };
+
+        let ab_val = match JsFuture::from(blob.array_buffer()).await {
+            Ok(v) => v,
+            Err(e) => {
+                on_event(BrowserVoiceoverEvent::Error {
+                    session_id,
+                    error: format!("Failed to read recorded audio bytes: {}", format_js_error(&e)),
+                });
+                return;
+            }
+        };
+        let recorded_bytes = js_sys::Uint8Array::new(&ab_val).to_vec();
+        if recorded_bytes.is_empty() {
+            on_event(BrowserVoiceoverEvent::Error {
+                session_id,
+                error: "Voiceover recording was empty (check microphone permissions/device)."
+                    .to_string(),
+            });
+            return;
+        }
+
+        let ext_hint = actual_mime.as_deref().map(|m| {
+            if m.contains("mp4") {
+                "m4a"
+            } else if m.contains("ogg") {
+                "ogg"
+            } else if m.contains("wav") {
+                "wav"
+            } else {
+                "webm"
+            }
+        });
+
+        let decoded_buf = match decode_audio_via_webaudio_result(&recorded_bytes).await {
+            Ok(buf) => buf,
+            Err(webaudio_err) => {
+                match crate::media::decode_audio_bytes(recorded_bytes, ext_hint) {
+                    Ok(buf) => buf,
+                    Err(symphonia_err) => {
+                        on_event(BrowserVoiceoverEvent::Error {
+                            session_id,
+                            error: format!(
+                                "Could not decode recorded microphone audio ({webaudio_err}; {symphonia_err})"
+                            ),
+                        });
+                        return;
+                    }
+                }
+            }
+        };
+
+        match crate::audio::encode_audio_buffer_to_wav(&decoded_buf) {
+            Ok(wav_bytes) => {
+                on_event(BrowserVoiceoverEvent::Finished {
+                    session_id,
+                    start_time,
+                    wav_bytes,
+                });
+            }
+            Err(e) => {
+                on_event(BrowserVoiceoverEvent::Error {
+                    session_id,
+                    error: format!("Failed to encode recorded voiceover WAV: {e}"),
+                });
+            }
+        }
+    });
+
+    Ok(handle)
 }
 
 /// Triggers a browser file download from an in-memory byte slice using a temporary Blob URL.

@@ -116,9 +116,30 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
                     .color(egui::Color32::from_rgb(255, 155, 225)),
             );
         } else if app.voiceover_recorder.active {
-            if theme::record_stop_button(ui, "Stop Voiceover").clicked() {
+            let label = if app.voiceover_recorder.is_waiting_for_permission() {
+                "Cancel Mic..."
+            } else {
+                "Stop Voiceover"
+            };
+            if theme::record_stop_button(ui, label).clicked() {
                 app.toggle_voiceover_recording();
             }
+            if app.voiceover_recorder.is_recording() {
+                let elapsed = (app.playhead - app.voiceover_recorder.start_timeline_time).max(0.0);
+                ui.label(
+                    egui::RichText::new(format!("REC {elapsed:.1}s"))
+                        .small()
+                        .strong()
+                        .color(egui::Color32::from_rgb(255, 115, 115)),
+                );
+            }
+        } else if app.voiceover_recorder.is_finalizing() {
+            ui.label(
+                egui::RichText::new("Processing VO...")
+                    .small()
+                    .strong()
+                    .color(egui::Color32::from_rgb(255, 195, 110)),
+            );
         } else {
             let track_target = app
                 .selected_clip
@@ -491,7 +512,7 @@ pub fn show_preview(app: &mut EditorApp, ui: &mut egui::Ui) {
     // Border around canvas (pulsing/accented when recording mouse tracking, timed drawing, or picking chroma color!)
     let border_stroke = if app.chroma_picker_clip.is_some() {
         egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(80, 235, 135))
-    } else if app.mouse_recorder.active {
+    } else if app.mouse_recorder.active || app.voiceover_recorder.is_recording() {
         egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(245, 55, 65))
     } else if app.drawing_recorder.active {
         egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(235, 55, 165))

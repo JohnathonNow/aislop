@@ -275,6 +275,9 @@ pub enum WebMessage {
     LoadCubeLut { clip_id: Option<ClipId>, track_id: Option<TrackId>, effect_idx: usize, text: String },
     BrowserExportReady { filename: String, mime: String, bytes: Vec<u8> },
     BrowserExportError(String),
+    VoiceoverStarted { session_id: u64 },
+    VoiceoverRecorded { session_id: u64, start_time: f64, wav_bytes: Vec<u8> },
+    VoiceoverError { session_id: u64, error: String },
 }
 
 /// Bounded LRU cache of composited preview frames keyed by `(project_revision, frame_idx, width, height)`.
@@ -553,6 +556,8 @@ pub struct EditorApp {
     pub web_tx: std::sync::mpsc::Sender<WebMessage>,
     #[cfg(target_arch = "wasm32")]
     pub web_rx: std::sync::mpsc::Receiver<WebMessage>,
+    #[cfg(target_arch = "wasm32")]
+    pub egui_ctx: Option<egui::Context>,
 }
 
 impl EditorApp {
@@ -721,6 +726,8 @@ impl EditorApp {
             web_tx,
             #[cfg(target_arch = "wasm32")]
             web_rx,
+            #[cfg(target_arch = "wasm32")]
+            egui_ctx: None,
         }
     }
 
@@ -1229,60 +1236,119 @@ impl EditorApp {
         self.audio_player.play_pcm(snippet, sr, self.master_volume);
     }
 
+    fn finish_voiceover_import(&mut self, start_t: f64, wav_bytes: Vec<u8>) {
+        let id = self.project.alloc_id();
+        let name = format!("Voiceover_{}.wav", self.project.assets.len() + 1);
+        match self.cache_mut().import_bytes(id, name.clone(), wav_bytes) {
+            Ok(asset) => {
+                let dur = asset.duration.max(0.2);
+                self.push_undo();
+                self.project.assets.push(asset);
+                let tid = self
+                    .project
+                    .first_track_of_kind(TrackKind::Audio)
+                    .unwrap_or_else(|| self.project.add_track("Voiceover", TrackKind::Audio));
+                let cid = self.project.alloc_id();
+                let clip = Clip::new(
+                    cid,
+                    name,
+                    start_t,
+                    dur,
+                    ClipContent::Audio {
+                        asset_id: id,
+                        audio: AudioProperties::default(),
+                    },
+                );
+                self.project.add_clip_to_track(tid, clip);
+                self.select_single_clip(cid);
+                self.mark_dirty();
+                self.status_toast =
+                    format!("Recorded voiceover ({dur:.2}s) at {start_t:.2}s.");
+            }
+            Err(e) => self.status_toast = format!("Voiceover import failed: {e}"),
+        }
+    }
+
     pub fn toggle_voiceover_recording(&mut self) {
-        if self.voiceover_recorder.active {
-            self.stop_playback();
-            match self.voiceover_recorder.stop() {
-                Ok((start_t, wav_bytes)) => {
-                    let id = self.project.alloc_id();
-                    let name = format!("Voiceover_{}.wav", self.project.assets.len() + 1);
-                    match self.cache_mut().import_bytes(id, name.clone(), wav_bytes) {
-                        Ok(asset) => {
-                            let dur = asset.duration.max(0.2);
-                            self.push_undo();
-                            self.project.assets.push(asset);
-                            let tid = self
-                                .project
-                                .first_track_of_kind(TrackKind::Audio)
-                                .unwrap_or_else(|| self.project.add_track("Voiceover", TrackKind::Audio));
-                            let cid = self.project.alloc_id();
-                            let clip = Clip::new(
-                                cid,
-                                name,
-                                start_t,
-                                dur,
-                                ClipContent::Audio {
-                                    asset_id: id,
-                                    audio: AudioProperties::default(),
-                                },
-                            );
-                            self.project.add_clip_to_track(tid, clip);
-                            self.select_single_clip(cid);
-                            self.mark_dirty();
-                            self.status_toast =
-                                format!("Recorded voiceover ({dur:.2}s) at {start_t:.2}s.");
-                        }
-                        Err(e) => self.status_toast = format!("Voiceover import failed: {e}"),
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.voiceover_recorder.active {
+                self.stop_playback();
+                match self.voiceover_recorder.stop() {
+                    Ok((start_t, wav_bytes)) => {
+                        self.finish_voiceover_import(start_t, wav_bytes);
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("Voiceover stopped: {e}");
                     }
                 }
-                Err(e) => {
-                    self.status_toast = format!("Voiceover stopped: {e}");
+            } else {
+                let ffmpeg = self.media_cache.ffmpeg_path.clone();
+                match self
+                    .voiceover_recorder
+                    .start(self.playhead, ffmpeg.as_deref())
+                {
+                    Ok(()) => {
+                        self.is_playing = true;
+                        self.shuttle_rate = 1.0;
+                        self.last_frame_instant = Instant::now();
+                        self.status_toast =
+                            "Recording voiceover from microphone... Click Stop Voiceover when done."
+                                .into();
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("Voiceover failed: {e}");
+                    }
                 }
             }
-        } else {
-            let ffmpeg = self.media_cache.ffmpeg_path.clone();
-            match self
-                .voiceover_recorder
-                .start(self.playhead, ffmpeg.as_deref())
-            {
-                Ok(()) => {
-                    self.is_playing = true;
-                    self.shuttle_rate = 1.0;
-                    self.last_frame_instant = Instant::now();
-                    self.status_toast = "Recording voiceover from microphone... Click Stop VO when done.".into();
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.voiceover_recorder.active {
+                self.stop_playback();
+                match self.voiceover_recorder.stop_web() {
+                    crate::web::BrowserVoiceoverStopOutcome::Stopping => {
+                        self.status_toast = "Processing recorded voiceover...".into();
+                    }
+                    crate::web::BrowserVoiceoverStopOutcome::CancelledBeforeStart => {
+                        self.status_toast = "Voiceover recording cancelled.".into();
+                    }
                 }
-                Err(e) => {
-                    self.status_toast = format!("Voiceover failed: {e}");
+            } else if self.voiceover_recorder.is_finalizing() {
+                self.status_toast = "Still finishing previous voiceover recording...".into();
+            } else {
+                let tx = self.web_tx.clone();
+                let egui_ctx = self.egui_ctx.clone();
+                match self.voiceover_recorder.start_web(self.playhead, move |ev| {
+                    let msg = match ev {
+                        crate::web::BrowserVoiceoverEvent::Started { session_id } => {
+                            WebMessage::VoiceoverStarted { session_id }
+                        }
+                        crate::web::BrowserVoiceoverEvent::Finished {
+                            session_id,
+                            start_time,
+                            wav_bytes,
+                        } => WebMessage::VoiceoverRecorded {
+                            session_id,
+                            start_time,
+                            wav_bytes,
+                        },
+                        crate::web::BrowserVoiceoverEvent::Error { session_id, error } => {
+                            WebMessage::VoiceoverError { session_id, error }
+                        }
+                    };
+                    let _ = tx.send(msg);
+                    if let Some(ref ctx) = egui_ctx {
+                        ctx.request_repaint();
+                    }
+                }) {
+                    Ok(_) => {
+                        self.status_toast = "Requesting microphone access...".into();
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("Voiceover failed: {e}");
+                    }
                 }
             }
         }
@@ -1480,6 +1546,10 @@ impl EditorApp {
         }
         if self.drawing_recorder.active {
             self.stop_drawing_recording();
+            return;
+        }
+        if self.voiceover_recorder.active {
+            self.toggle_voiceover_recording();
             return;
         }
         if self.is_playing {
@@ -2478,6 +2548,45 @@ impl EditorApp {
                     self.status_toast = format!("Browser export error: {err}");
                     ctx.request_repaint();
                 }
+                WebMessage::VoiceoverStarted { session_id } => {
+                    if self.voiceover_recorder.mark_web_started(session_id, self.playhead) {
+                        self.is_playing = true;
+                        self.shuttle_rate = 1.0;
+                        self.last_frame_instant = Instant::now();
+                        self.status_toast =
+                            "Recording voiceover from microphone... Click Stop Voiceover when done."
+                                .into();
+                        ctx.request_repaint();
+                    }
+                }
+                WebMessage::VoiceoverRecorded {
+                    session_id,
+                    start_time,
+                    wav_bytes,
+                } => {
+                    if self.voiceover_recorder.active
+                        && self.voiceover_recorder.session_id == session_id
+                    {
+                        self.stop_playback();
+                    }
+                    self.voiceover_recorder.clear_web_session(session_id);
+                    self.finish_voiceover_import(start_time, wav_bytes);
+                    ctx.request_repaint();
+                }
+                WebMessage::VoiceoverError { session_id, error } => {
+                    let was_active = self.voiceover_recorder.active
+                        && self.voiceover_recorder.session_id == session_id;
+                    let was_finalizing =
+                        self.voiceover_recorder.finalizing_session == Some(session_id);
+                    self.voiceover_recorder.clear_web_session(session_id);
+                    if was_active {
+                        self.stop_playback();
+                    }
+                    if was_active || was_finalizing {
+                        self.status_toast = format!("Voiceover failed: {error}");
+                        ctx.request_repaint();
+                    }
+                }
                 WebMessage::ImportSubtitles { name, bytes } => {
                     let text = String::from_utf8_lossy(&bytes);
                     self.import_subtitles_text(&name, &text);
@@ -2511,6 +2620,10 @@ impl EditorApp {
                     }
                 }
             }
+        }
+
+        if self.voiceover_recorder.is_busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
         if let Some(mut exporter) = self.web_exporter.take() {
@@ -2865,6 +2978,9 @@ impl EditorApp {
                         self.stop_drawing_recording();
                     }
                 }
+            } else if self.voiceover_recorder.is_recording() {
+                // Allow playhead to advance freely past the end of the timeline (or on an empty
+                // timeline) while narrating a voiceover instead of stopping or looping.
             } else {
                 let (start_bound, end_bound) = if self.project.has_work_area() {
                     self.project.effective_work_area()
@@ -4549,7 +4665,12 @@ fn default_autosave_path() -> PathBuf {
 impl eframe::App for EditorApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(target_arch = "wasm32")]
-        self.poll_web_tasks(ctx);
+        {
+            if self.egui_ctx.is_none() {
+                self.egui_ctx = Some(ctx.clone());
+            }
+            self.poll_web_tasks(ctx);
+        }
         self.poll_export_queue(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.maybe_autosave();
