@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+    <title>Rust Video Editor</title>
+    
+<script type="module">
+import init, * as bindings from './rust-video-editor-06df2c81fb314bcb.js';
+
+window.wasmBindings = bindings;
+
+let wasm;
+try {
+
+    wasm = await init({ module_or_path: './rust-video-editor-a4cf3b9fc7e27cd7_bg.wasm' });
+} catch (error) {
+    dispatchEvent(new CustomEvent("TrunkApplicationStartupFailed", {detail: {error}}));
+    throw error;
+}
+
+
+dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
+
+</script>
+    <style>
+        html,
+        body {
+            overflow: hidden;
+            margin: 0 !important;
+            padding: 0 !important;
+            height: 100%;
+            width: 100%;
+            background: #16181f;
+            color: #d6dce8;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            touch-action: none;
+        }
+
+        canvas {
+            margin: 0;
+            display: block;
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+
+        #loading_text {
+            position: absolute;
+            inset: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 14px;
+            text-align: center;
+            z-index: 10;
+            pointer-events: none;
+        }
+
+        .spinner {
+            width: 34px;
+            height: 34px;
+            border: 3px solid rgba(130, 200, 255, 0.2);
+            border-top-color: #82c8ff;
+            border-radius: 50%;
+            animation: spin 0.9s linear infinite;
+        }
+
+        @keyframes spin {
+            to {
+                transform: rotate(360deg);
+            }
+        }
+    </style>
+<link rel="modulepreload" href="./rust-video-editor-06df2c81fb314bcb.js" crossorigin="anonymous" integrity="sha384-vpZ1Q4XS0odccVhVF/M5NCDN0huKPC6UEemRUOB5lLbLFPPejlnR61SahrgPxJBK"><link rel="preload" href="./rust-video-editor-a4cf3b9fc7e27cd7_bg.wasm" crossorigin="anonymous" integrity="sha384-7RUwH82Xku4jsIK+nJv194ItkjO2q9qouY7cg5VLYlEuElznBZDh0ikisLVIceeM" as="fetch" type="application/wasm"></head>
+<body>
+    <canvas id="the_canvas_id"></canvas>
+    <div id="loading_text">
+        <div class="spinner"></div>
+        <div>Loading Rust Video Editor (WebAssembly)...</div>
+    </div>
+</body>
+</html>
